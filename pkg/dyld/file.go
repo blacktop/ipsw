@@ -131,6 +131,11 @@ type File struct {
 	// sortedImages is Images sorted by LoadAddress for O(log N) binary search
 	sortedImages []*CacheImage
 
+	// offsetIndex and slideIndex are Mappings and MappingsWithSlideInfo sorted by
+	// Address for O(log N) binary search. Open builds them; a nil index (no
+	// Open, or overlapping ranges) leaves its lookups scanning the map.
+	offsetIndex, slideIndex []flatMapping
+
 	imageSegmentsMu     sync.Mutex
 	imageSegmentsNext   int
 	imageSegmentsClosed bool
@@ -385,6 +390,9 @@ func Open(name string) (*File, error) {
 	sort.Slice(ff.sortedImages, func(i, j int) bool {
 		return ff.sortedImages[i].LoadAddress < ff.sortedImages[j].LoadAddress
 	})
+
+	// Every member is parsed by now: index their mappings for O(log N) address lookups
+	ff.indexMappings()
 
 	return ff, nil
 }

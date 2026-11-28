@@ -87,3 +87,49 @@ func TestGetMappingForVMAddressMissError(t *testing.T) {
 		t.Fatalf("mapping=%v err=%v", mapping, err)
 	}
 }
+
+func addMapping(f *File, uuid types.UUID, address, size, fileOffset uint64) {
+	f.Mappings[uuid] = append(f.Mappings[uuid], &CacheMapping{CacheMappingInfo: CacheMappingInfo{Address: address, Size: size, FileOffset: fileOffset}})
+	f.MappingsWithSlideInfo[uuid] = append(f.MappingsWithSlideInfo[uuid], &CacheMappingWithSlideInfo{CacheMappingAndSlideInfo: CacheMappingAndSlideInfo{Address: address, Size: size, FileOffset: fileOffset}})
+}
+
+func TestIndexMappings(t *testing.T) {
+	first, second := types.UUID{1}, types.UUID{2}
+	f := &File{Mappings: map[types.UUID]cacheMappings{}, MappingsWithSlideInfo: map[types.UUID]cacheMappingsWithSlideInfo{}}
+	// Two members whose ranges interleave and touch.
+	addMapping(f, first, 0x1000, 0x1000, 0x100)
+	addMapping(f, second, 0x2000, 0x2000, 0x200)
+	addMapping(f, first, 0x4000, 0x1000, 0x1100)
+	f.indexMappings()
+	if f.offsetIndex == nil || f.slideIndex == nil {
+		t.Fatal("disjoint mappings were not indexed")
+	}
+	for _, tt := range []struct {
+		address uint64
+		uuid    types.UUID
+		offset  uint64
+		found   bool
+	}{
+		{address: 0xfff},
+		{0x1000, first, 0x100, true},
+		{0x2000, second, 0x200, true},
+		{0x4fff, first, 0x20ff, true},
+		{address: 0x5000},
+	} {
+		uuid, offset, err := f.GetOffset(tt.address)
+		if uuid != tt.uuid || offset != tt.offset || (err == nil) != tt.found {
+			t.Errorf("GetOffset(%#x) = %v, %#x, %v; want %v, %#x, found=%v", tt.address, uuid, offset, err, tt.uuid, tt.offset, tt.found)
+		}
+		uuid, mapping := f.mappingForVMAddress(tt.address)
+		if uuid != tt.uuid || (mapping != nil) != tt.found || (tt.found && tt.address-mapping.Address+mapping.FileOffset != tt.offset) {
+			t.Errorf("mappingForVMAddress(%#x) = %v, %+v; want %v, found=%v", tt.address, uuid, mapping, tt.uuid, tt.found)
+		}
+	}
+
+	// Overlapping ranges have no single owner, so neither registry is indexed.
+	addMapping(f, second, 0x4800, 0x1000, 0)
+	f.indexMappings()
+	if f.offsetIndex != nil || f.slideIndex != nil {
+		t.Fatal("overlapping mappings were indexed")
+	}
+}
