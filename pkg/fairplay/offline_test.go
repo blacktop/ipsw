@@ -51,13 +51,16 @@ func TestOfflineStatusUsesNeutralErrors(t *testing.T) {
 			t.Fatalf("status %d: got %v, want %v", status, got, want)
 		}
 	}
-	rejected := map[int32]error{19: ErrOfflineOutputRejected, 20: ErrOfflineInputRejected}
-	for status, want := range rejected {
+	named := map[int32]error{19: ErrOfflineOutputRejected, 20: ErrOfflineInputRejected,
+		21: ErrOfflineIPALayout, 22: ErrOfflineLicenseFormat, 23: ErrOfflineAuthorizationContents,
+		24: ErrOfflineLicenseRecord, 25: ErrOfflineLicenseMismatch, 26: ErrOfflineAppContent,
+		27: ErrOfflineResultCheck}
+	for status, want := range named {
 		if got := offlineStatus(status); !errors.Is(got, want) {
 			t.Fatalf("status %d: got %v, want %v", status, got, want)
 		}
 	}
-	for _, status := range []int32{-1, 9, 18, 21, 99} {
+	for _, status := range []int32{-1, 9, 18, 28, 99} {
 		if err := offlineStatus(status); err == nil || !strings.Contains(err.Error(), "unknown status") {
 			t.Fatalf("status %d: got %v, want an unknown status", status, err)
 		}

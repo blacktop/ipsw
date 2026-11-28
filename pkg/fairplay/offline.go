@@ -43,6 +43,20 @@ var (
 	ErrOfflineBuffer = errors.New("authorization capture buffer is too small")
 )
 
+// ABI statuses 21 to 27 name why a decryption stopped.
+var (
+	ErrOfflineIPALayout     = errors.New("IPA is damaged or its layout is not supported")
+	ErrOfflineLicenseFormat = errors.New("IPA's license format is not supported " +
+		"by this version of ipsw")
+	ErrOfflineAuthorizationContents = errors.New("authorization file contents were not accepted; " +
+		"export it again")
+	ErrOfflineLicenseRecord = errors.New("authorization has a record for the IPA's Apple ID " +
+		"that does not fit this IPA")
+	ErrOfflineLicenseMismatch = errors.New("authorization does not unlock this IPA's license")
+	ErrOfflineAppContent      = errors.New("the app's binaries could not be decrypted")
+	ErrOfflineResultCheck     = errors.New("the decrypted app failed its final check")
+)
+
 // Result describes successful offline publication.
 type Result struct {
 	// ParentSyncUnconfirmed means publication succeeded without confirmed directory durability.
@@ -99,11 +113,25 @@ func offlineStatus(status int32) error {
 		return ErrOfflinePanic
 	case 8:
 		return ErrOfflineBuffer
-	// 9 to 18 belong to the online entries and never come from these calls.
+	// 9 to 18 and 28 onward belong to the online entries and never come from these calls.
 	case 19:
 		return ErrOfflineOutputRejected
 	case 20:
 		return ErrOfflineInputRejected
+	case 21:
+		return ErrOfflineIPALayout
+	case 22:
+		return ErrOfflineLicenseFormat
+	case 23:
+		return ErrOfflineAuthorizationContents
+	case 24:
+		return ErrOfflineLicenseRecord
+	case 25:
+		return ErrOfflineLicenseMismatch
+	case 26:
+		return ErrOfflineAppContent
+	case 27:
+		return ErrOfflineResultCheck
 	default:
 		return fmt.Errorf("offline decryption returned an unknown status (%d)", status)
 	}
