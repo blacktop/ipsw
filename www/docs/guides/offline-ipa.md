@@ -9,9 +9,10 @@ App Store apps ship encrypted, so tools such as `ipsw class-dump` and
 decrypt it.
 
 :::info
-Downloading and exporting need an Apple Silicon Mac that is signed in to the
-App Store with the Apple ID that owns the app. Exporting needs macOS 26 or
-later. Downloads work for free apps only.
+Exporting needs an Apple Silicon Mac that is signed in to the App Store with
+the Apple ID that owns the app, on macOS 26 or later. Downloading also works
+on Linux (arm64 and x86-64). So does decrypting, with the file exported on
+that Mac. Downloads work for free apps only.
 :::
 
 ## Quick start
@@ -100,9 +101,10 @@ from `~/.config/ipsw/fairplay/authorization.fpauth` unless you pass
 
 ## Decrypt on another machine
 
-The authorization file is not tied to the Mac that exported it. Copy it and
-the IPA to another Apple Silicon Mac or to a Linux machine (arm64 or x86-64)
-and decrypt there. Only the decryption runs on Linux.
+The authorization file is not tied to the Mac that exported it. Copy it, and
+the IPA unless you download it there, to another Apple Silicon Mac or to a
+Linux machine (arm64 or x86-64) and decrypt there. The export cannot run on
+Linux, so a Linux machine always needs the file from a Mac.
 
 Restore the permissions after copying, then decrypt as above
 
@@ -112,19 +114,30 @@ Restore the permissions after copying, then decrypt as above
 ❯ ipsw macho decrypt-ipa ./Example.ipa --output ./decrypted
 ```
 
+On Linux, `ipsw download ipa` downloads without the file. With `--decrypt` and
+no file, the download still succeeds and the IPA is kept; run the command
+again once the file is in place to decrypt it.
+
 ## Troubleshooting
 
 The decryption errors are short on purpose: they name no path and no account.
 
 | Message | What to do |
 | --- | --- |
-| `matching license record was not found` | The export has no record for the IPA's Apple ID, or lacks the key this download needs. Export on a Mac signed in to the App Store with the Apple ID that owns the app. If the Apple ID is right, export again. |
+| `matching license record was not found` | The authorization file was not exported by an Apple ID that can open this IPA. Export it on a Mac signed in to the App Store with the Apple ID that owns the app. |
+| `authorization has a record for the IPA's Apple ID that does not fit this IPA` | Export the file again on a Mac signed in with the IPA's Apple ID. If the message repeats, open an issue and include it. |
+| `authorization does not unlock this IPA's license` | Export the file again. If the message repeats, download the IPA again; if it still repeats, open an issue and include it. |
+| `authorization file contents were not accepted; export it again` | Export the file again on the Mac and copy it unchanged. |
+| `IPA is damaged or its layout is not supported` | Download the IPA again. If the message repeats, open an issue with the app's name and version. |
+| `IPA's license format is not supported by this version of ipsw` | Update `ipsw`. If the latest release prints it, open an issue with the app's name and version. |
+| `the app's binaries could not be decrypted` or `the decrypted app failed its final check` | Nothing was written. Open an issue with the message and the app's name and version. |
 | `output location was rejected` | The directory that will contain the output must be a real directory, owned by you and not writable by your group or by others. On macOS `/tmp` and `/var` are symbolic links, so `--output /tmp/result` is refused; a directory you created inside `/tmp` works as the parent. |
 | `input IPA was rejected` | The IPA must be a regular file, not a symbolic link, and no larger than 4 GiB. |
 | `authorization access or file permissions were rejected` | The authorization file needs mode `0600` and its directory mode `0700`, exactly. Neither may be a symbolic link. |
 | `offline operation could not read or write its files` | The IPA, the authorization file or the directory that will contain the output is missing. |
-| `platform or input format is not supported` | The authorization file is damaged, or the IPA uses a license version that is not supported. `export-auth` reports it on Linux. |
-| `offline processing failed` | A failure with no message of its own. Update `ipsw` first: early releases of this feature reported it for every decryption. |
+| `platform or input format is not supported` | This version of `ipsw` cannot read the authorization file. Update `ipsw` on both machines and export the file again. `export-auth` reports it on Linux. |
+| `offline processing failed` | A failure with no message of its own. Update `ipsw`; if it repeats, open an issue with the app's name and version. |
+| `Apple did not accept the Apple ID or password` | Check both and run the command again. Apple does not say which one was wrong, and a saved sign-in stays as it was. |
 | `authorization.fpauth already exists; existing files are never overwritten` | Move the old file away, or export to another directory with `--output`. |
 | `authorization export requires an interactive terminal for sudo approval` | Run `export-auth` in a terminal, not from a script or a job runner. |
 | `the environment variable … is set; unset it and try again` | Downloads refuse to run while `APPSTORE_GUID`, `APPSTORE_PROXY`, `APPSTORE_REDOWNLOAD`, `APPSTORE_UA` or `IPSW_ANISETTE_URL` is set. |

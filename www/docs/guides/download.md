@@ -588,7 +588,7 @@ Output downloadable items as JSON
 Download App Packages from the iOS App Store
 
 :::info
-Release builds for Apple Silicon Macs download apps directly from the App Store. This works for free apps only, and the first download fetches Apple's support files (about 300 MB) and asks you to sign in.
+Release builds for Apple Silicon Macs and for Linux (arm64 and x86-64) download apps directly from the App Store. This works for free apps only, and the first download fetches Apple's support files (about 300 MB) and asks you to sign in.
 :::
 
 Download an app by bundle ID
@@ -622,6 +622,43 @@ Sign in ahead of time, for example from a script. The session is saved in the Ke
 
 ```bash
 ❯ security find-generic-password -s appleid -w | ipsw download ipa signin --username user@example.com --password-stdin
+```
+
+### On Linux
+
+Downloading needs nothing from a Mac.
+
+Decrypting does. `--decrypt` needs the authorization file `authorization.fpauth`, and only a Mac can create it: one that is signed in to the App Store with the Apple ID that owns the app. Export the file on that Mac, once
+
+```bash
+❯ ipsw macho export-auth
+```
+
+On the Linux computer, make the folder the file goes in
+
+```bash
+❯ mkdir -p ~/.config/ipsw/fairplay
+❯ chmod 700 ~/.config/ipsw/fairplay
+```
+
+Copy `~/.config/ipsw/fairplay/authorization.fpauth` from the Mac to the same path on the Linux computer, and keep it private there
+
+```bash
+❯ chmod 600 ~/.config/ipsw/fairplay/authorization.fpauth
+```
+
+Without that file the IPA is still downloaded and kept, and `ipsw` ends with an error that names the missing file. Once the file is in place, run the same command again: the IPA already in the output folder is decrypted, not downloaded again. The [IPA decryption guide](/docs/guides/offline-ipa) covers the export in detail.
+
+`ipsw` checks the servers it talks to against the system's CA certificates. A minimal container image may not have them; install its `ca-certificates` package first.
+
+A download keeps the app in the temporary folder (`TMPDIR`, or `/tmp`) until it is finished. That folder must be writable and have room for the app. In a container it has to be on the container's own filesystem or on a volume: a folder shared from the host does not work, and a read-only container needs a volume there.
+
+In a container, keep `~/.config/ipsw/fairplay` on a volume. It holds Apple's support files, this computer's registration with Apple and the saved sign-in, so a container that starts without it downloads the files again, registers as a new computer and asks you to sign in again. The folder must stay private (mode 700) and owned by the user who runs `ipsw`.
+
+The session is saved in the system keyring. Where no keyring answers, it is saved in a password-protected file in `~/.config/ipsw/fairplay` instead, and `ipsw` asks for that file's password. Set `IPSW_DOWNLOAD_IPA_SESSION_PASSWORD` to supply it from a script.
+
+```bash
+❯ secret-tool lookup service appleid | ipsw download ipa signin --username user@example.com --password-stdin
 ```
 
 :::note
