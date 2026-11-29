@@ -76,6 +76,9 @@ type File struct {
 
 	ByteOrder binary.ByteOrder
 
+	// Mappings and MappingsWithSlideInfo are read-only once Open returns:
+	// GetOffset and GetMappingForVMAddress search an index Open builds from
+	// them and do not see mappings added later.
 	Mappings              map[mtypes.UUID]cacheMappings
 	MappingsWithSlideInfo map[mtypes.UUID]cacheMappingsWithSlideInfo
 
