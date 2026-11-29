@@ -11,6 +11,10 @@ func BenchmarkSlidePointerEncoded(b *testing.B) {
 	for i := range 80 {
 		f.MappingsWithSlideInfo[mtypes.UUID{byte(i + 1)}] = cacheMappingsWithSlideInfo{{Address: 0x180000000 + uint64(i)*0x10000, Size: 0x10000}}
 	}
+	// hack/bench/compare.sh also builds this file on the base, which has no index.
+	if indexed, ok := any(f).(interface{ indexMappings() }); ok {
+		indexed.indexMappings()
+	}
 	image := &CacheImage{cache: f}
 	for b.Loop() {
 		if image.SlidePointer(0x8000000000000010) != 0x100010 {

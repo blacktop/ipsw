@@ -3,6 +3,7 @@ package dyld
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -29,10 +30,16 @@ func (f *File) IsArm64() bool {
 
 // GetOffset returns the offset for a given virtual address and the cache's UUID that contains it
 func (f *File) GetOffset(address uint64) (types.UUID, uint64, error) {
-	for uuid, cacheMaps := range f.Mappings {
-		for _, mapping := range cacheMaps {
-			if mapping.Address <= address && address < mapping.Address+mapping.Size {
-				return uuid, (address - mapping.Address) + mapping.FileOffset, nil
+	if f.offsetIndex != nil {
+		if m := findMapping(f.offsetIndex, address); m != nil {
+			return m.uuid, (address - m.address) + m.fileOffset, nil
+		}
+	} else {
+		for uuid, cacheMaps := range f.Mappings {
+			for _, mapping := range cacheMaps {
+				if mapping.Address <= address && address < mapping.Address+mapping.Size {
+					return uuid, (address - mapping.Address) + mapping.FileOffset, nil
+				}
 			}
 		}
 	}
@@ -163,6 +170,12 @@ func (f *File) GetMappingForVMAddress(address uint64) (types.UUID, *CacheMapping
 // mappingForVMAddress also serves callers for which an unmapped encoded pointer
 // is expected, so those callers need not construct and discard an error.
 func (f *File) mappingForVMAddress(address uint64) (types.UUID, *CacheMappingWithSlideInfo) {
+	if f.slideIndex != nil {
+		if m := findMapping(f.slideIndex, address); m != nil {
+			return m.uuid, m.slide
+		}
+		return types.UUID{}, nil
+	}
 	for uuid := range f.MappingsWithSlideInfo {
 		for _, mapping := range f.MappingsWithSlideInfo[uuid] {
 			if mapping.Address <= address && address < mapping.Address+mapping.Size {
@@ -171,6 +184,54 @@ func (f *File) mappingForVMAddress(address uint64) (types.UUID, *CacheMappingWit
 		}
 	}
 	return types.UUID{}, nil
+}
+
+// flatMapping is one entry of a mapping index: the address range plus what
+// GetOffset (uuid, fileOffset) or mappingForVMAddress (uuid, slide) returns.
+type flatMapping struct {
+	address, end, fileOffset uint64
+	uuid                     types.UUID
+	slide                    *CacheMappingWithSlideInfo
+}
+
+// indexMappings builds the sorted lookup indexes. Open calls it once every
+// member is parsed, so an index never has to follow later registrations.
+func (f *File) indexMappings() {
+	var offsets, slides []flatMapping
+	for uuid, cacheMaps := range f.Mappings {
+		for _, m := range cacheMaps {
+			offsets = append(offsets, flatMapping{address: m.Address, end: m.Address + m.Size, fileOffset: m.FileOffset, uuid: uuid})
+		}
+	}
+	for uuid, cacheMaps := range f.MappingsWithSlideInfo {
+		for _, m := range cacheMaps {
+			slides = append(slides, flatMapping{address: m.Address, end: m.Address + m.Size, uuid: uuid, slide: m})
+		}
+	}
+	f.offsetIndex, f.slideIndex = sortMappings(offsets), sortMappings(slides)
+}
+
+// sortMappings returns entries ordered by address, or nil when two ranges
+// overlap and only a scan of the maps reproduces the first-match result.
+func sortMappings(entries []flatMapping) []flatMapping {
+	// An empty or wrapping range matches no address in the scan either.
+	entries = slices.DeleteFunc(entries, func(e flatMapping) bool { return e.end <= e.address })
+	sort.Slice(entries, func(i, j int) bool { return entries[i].address < entries[j].address })
+	for i := 1; i < len(entries); i++ {
+		if entries[i-1].end > entries[i].address {
+			return nil
+		}
+	}
+	return entries
+}
+
+// findMapping returns the entry of a sortMappings index that contains address.
+func findMapping(entries []flatMapping, address uint64) *flatMapping {
+	i := sort.Search(len(entries), func(i int) bool { return entries[i].address > address }) - 1
+	if i >= 0 && address < entries[i].end {
+		return &entries[i]
+	}
+	return nil
 }
 
 // ReadBytesForUUID returns bytes at a given offset for a given cache UUID
