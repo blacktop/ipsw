@@ -89,8 +89,8 @@ func TestGetMappingForVMAddressMissError(t *testing.T) {
 }
 
 func addMapping(f *File, uuid types.UUID, address, size, fileOffset uint64) {
-	f.Mappings[uuid] = append(f.Mappings[uuid], &CacheMapping{CacheMappingInfo: CacheMappingInfo{Address: address, Size: size, FileOffset: fileOffset}})
-	f.MappingsWithSlideInfo[uuid] = append(f.MappingsWithSlideInfo[uuid], &CacheMappingWithSlideInfo{CacheMappingAndSlideInfo: CacheMappingAndSlideInfo{Address: address, Size: size, FileOffset: fileOffset}})
+	f.Mappings[uuid] = append(f.Mappings[uuid], &CacheMapping{Address: address, Size: size, FileOffset: fileOffset})
+	f.MappingsWithSlideInfo[uuid] = append(f.MappingsWithSlideInfo[uuid], &CacheMappingWithSlideInfo{Address: address, Size: size, FileOffset: fileOffset})
 }
 
 func TestIndexMappings(t *testing.T) {
