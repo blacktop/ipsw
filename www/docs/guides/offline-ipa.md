@@ -26,9 +26,10 @@ haven't tested bulk downloads yet. We plan to test them soon and update this
 guide.
 
 Apple may flag a large batch of downloads as unusual and lock the account. Use
-a separate Apple ID if you choose to download apps in bulk. To decrypt those
-apps, sign in to the App Store on your Mac with that same Apple ID before you
-run `ipsw macho export-auth`.
+a separate Apple ID if you choose to download apps in bulk;
+`ipsw download ipa signin --username` switches the saved sign-in to it. To
+decrypt those apps, sign in to the App Store on your Mac with that same Apple
+ID before you run `ipsw macho export-auth`.
 :::
 
 ## Quick start
@@ -47,7 +48,7 @@ Download an app and decrypt it
 
 The first download fetches Apple's support files (about 300 MB) and asks for
 your Apple ID, your password and a verification code if Apple requests one.
-Later downloads reuse the saved session.
+Later downloads reuse the saved sign-in, password included.
 
 `./apps` receives the IPA as the App Store delivers it and, beside it, the
 decrypted copy with the suffix `.decrypted.ipa`.
@@ -94,8 +95,8 @@ Download by bundle ID
 ```
 
 If you don't already own the app, `ipsw` adds it to your Apple ID's purchases
-for free before downloading it. Apple requires a recent sign-in to add an app,
-so you may need to enter your password again.
+for free before downloading it. Apple requires a recent sign-in to add an app.
+When the saved one is too old, `ipsw` signs in again with the saved password.
 
 See the [download guide](/docs/guides/download#download-ipa) for searching and
 for signing in from a script.

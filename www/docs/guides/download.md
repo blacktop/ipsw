@@ -594,7 +594,7 @@ Release builds for Apple Silicon Macs and for Linux (arm64 and x86-64) download 
 :::warning Bulk downloads
 Routine downloads with `ipsw` have caused no account problems for us, but we haven't tested bulk downloads yet. We plan to test them soon and update this guide.
 
-Apple may flag a large batch of downloads as unusual and lock the account. Use a separate Apple ID if you choose to download apps in bulk.
+Apple may flag a large batch of downloads as unusual and lock the account. Use a separate Apple ID if you choose to download apps in bulk. `ipsw download ipa signin --username` switches the saved sign-in to it.
 :::
 
 Download an app by bundle ID
@@ -603,7 +603,7 @@ Download an app by bundle ID
 ❯ ipsw download ipa --output ./apps com.zhiliaoapp.musically
 ```
 
-If you don't already own the app, `ipsw` adds it to your Apple ID's purchases for free before downloading it. Apple requires a recent sign-in to add an app, so you may need to enter your password again.
+If you don't already own the app, `ipsw` adds it to your Apple ID's purchases for free before downloading it. Apple requires a recent sign-in to add an app. When the saved one is too old, `ipsw` signs in again with the saved password.
 
 An IPA that is already in the output folder is not downloaded again. For one app, including a `--search` that picks only one, `ipsw` exits with an error. When you pick several apps with `--search`, it skips the ones already there with a warning and downloads the rest. With `--decrypt`, an IPA already there is decrypted if it has no decrypted copy yet. Pass `--force` to download the app again and replace it.
 
@@ -620,7 +620,7 @@ To download and decrypt an app for security research or malware analysis, first 
 ❯ ipsw download ipa --decrypt --output ./apps com.zhiliaoapp.musically
 ```
 
-Sign in ahead of time, for example from a script. The session is saved in the Keychain item `ipsw fairplay session`.
+Sign in ahead of time, for example from a script. The Apple ID, password and session are saved in the Keychain item `ipsw fairplay session`, so later downloads can sign in again without asking. Signing in with another Apple ID replaces them.
 
 ```bash
 ❯ security find-generic-password -s appleid -w | ipsw download ipa signin --username user@example.com --password-stdin
@@ -657,7 +657,7 @@ A download keeps the app in the temporary folder (`TMPDIR`, or `/tmp`) until it 
 
 In a container, keep `~/.config/ipsw/fairplay` on a volume. It holds Apple's support files, this computer's registration with Apple and the saved sign-in, so a container that starts without it downloads the files again, registers as a new computer and asks you to sign in again. The folder must stay private (mode 700) and owned by the user who runs `ipsw`.
 
-The session is saved in the system keyring. Where no keyring answers, it is saved in a password-protected file in `~/.config/ipsw/fairplay` instead, and `ipsw` asks for that file's password. Set `IPSW_DOWNLOAD_IPA_SESSION_PASSWORD` to supply it from a script.
+The sign-in, password included, is saved in the system keyring. Where no keyring answers, it is saved in a password-protected file in `~/.config/ipsw/fairplay` instead, and `ipsw` asks for that file's password. Set `IPSW_DOWNLOAD_IPA_SESSION_PASSWORD` to supply it from a script.
 
 ```bash
 ❯ secret-tool lookup service appleid | ipsw download ipa signin --username user@example.com --password-stdin

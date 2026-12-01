@@ -12,9 +12,9 @@ Sign in to the App Store for IPA downloads
 
 ### Synopsis
 
-Sign in with your Apple ID and save the session in the Keychain.
+Sign in with your Apple ID and save the sign-in, password included, in the Keychain. When Apple asks a later download to sign in again, ipsw uses the saved password instead of asking.
 
-ipsw asks for the Apple ID, the password and a verification code if Apple requests one.
+ipsw asks for the Apple ID, the password and a verification code if Apple requests one. Signing in with another Apple ID replaces the saved one.
 
 ```
 ipsw download ipa signin [flags]
