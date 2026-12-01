@@ -52,8 +52,8 @@ require (
 	github.com/go-git/go-git/v5 v5.19.3
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/gocolly/colly/v2 v2.3.0
-	github.com/golang-jwt/jwt/v5 v5.3.1
-	github.com/gomarkdown/markdown v0.0.0-20261127224621-51f24eb83f8a
+	github.com/golang-jwt/jwt/v5 v5.4.0
+	github.com/gomarkdown/markdown v0.0.0-20261130145839-248d44e01036
 	github.com/google/gousb v1.1.3
 	github.com/google/uuid v1.6.0
 	github.com/hashicorp/go-version v1.9.0
