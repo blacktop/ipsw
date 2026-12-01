@@ -8,11 +8,26 @@ App Store apps ship encrypted, so tools such as `ipsw class-dump` and
 `ipsw macho disass` cannot read their code. `ipsw` can download an app and
 decrypt it.
 
+Use decryption for security research and malware analysis, such as checking
+how an app handles user data or looking for vulnerabilities. Do not share
+decrypted apps or use them to get paid apps or features for free.
+
 :::info
 Exporting needs an Apple Silicon Mac that is signed in to the App Store with
 the Apple ID that owns the app, on macOS 26 or later. Downloading also works
 on Linux (arm64 and x86-64). So does decrypting, with the file exported on
 that Mac. Downloads work for free apps only.
+:::
+
+:::warning Bulk downloads
+Routine downloads with `ipsw` have caused no account problems for us, but we
+haven't tested bulk downloads yet. We plan to test them soon and update this
+guide.
+
+Apple may flag a large batch of downloads as unusual and lock the account. Use
+a separate Apple ID if you choose to download apps in bulk. To decrypt those
+apps, sign in to the App Store on your Mac with that same Apple ID before you
+run `ipsw macho export-auth`.
 :::
 
 ## Quick start
@@ -77,13 +92,9 @@ Download by bundle ID
 ❯ ipsw download ipa --output ./apps com.example.app
 ```
 
-If the account does not own the app yet, add `--purchase` to get the free
-license. Apple accepts only a recent sign-in for this, so `ipsw` may ask for
-your password again.
-
-```bash
-❯ ipsw download ipa --purchase --output ./apps com.example.app
-```
+If you don't already own the app, `ipsw` adds it to your Apple ID's purchases
+for free before downloading it. Apple requires a recent sign-in to add an app,
+so you may need to enter your password again.
 
 See the [download guide](/docs/guides/download#download-ipa) for searching and
 for signing in from a script.

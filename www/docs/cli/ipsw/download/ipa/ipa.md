@@ -12,7 +12,7 @@ Download App Packages from the iOS App Store
 
 ### Synopsis
 
-Download an app from the App Store by bundle ID. Free apps only.
+Download a free App Store app by bundle ID. If you don't already own the app, ipsw adds it to your Apple ID's purchases before downloading it.
 
 The first download fetches Apple's support files (about 300 MB) and asks you to sign in.
 
@@ -31,9 +31,6 @@ ipsw download ipa [flags]
 # Search for apps and pick which to download
 ❯ ipsw download ipa --search twitter
 
-# Get the free license for an app the account does not own yet
-❯ ipsw download ipa --purchase com.zhiliaoapp.musically
-
 # Download and decrypt into ./apps (needs 'ipsw macho export-auth' once)
 ❯ ipsw download ipa --decrypt --output ./apps com.zhiliaoapp.musically
 ```
@@ -49,7 +46,6 @@ ipsw download ipa [flags]
       --password string               Password for authentication (legacy downloader)
       --password-stdin[=true|false]   Read the Apple ID password from standard input
       --proxy string                  HTTP/HTTPS proxy (legacy downloader)
-      --purchase[=true|false]         Get the free license if the account does not own the app
       --search[=true|false]           Search for app to download
       --sms[=true|false]              Prefer SMS Two-factor authentication (legacy downloader)
   -s, --store-front string            The country code for the App Store to download from (legacy downloader) (default "US")

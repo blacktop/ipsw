@@ -591,11 +591,19 @@ Download App Packages from the iOS App Store
 Release builds for Apple Silicon Macs and for Linux (arm64 and x86-64) download apps directly from the App Store. This works for free apps only, and the first download fetches Apple's support files (about 300 MB) and asks you to sign in.
 :::
 
+:::warning Bulk downloads
+Routine downloads with `ipsw` have caused no account problems for us, but we haven't tested bulk downloads yet. We plan to test them soon and update this guide.
+
+Apple may flag a large batch of downloads as unusual and lock the account. Use a separate Apple ID if you choose to download apps in bulk.
+:::
+
 Download an app by bundle ID
 
 ```bash
 ❯ ipsw download ipa --output ./apps com.zhiliaoapp.musically
 ```
+
+If you don't already own the app, `ipsw` adds it to your Apple ID's purchases for free before downloading it. Apple requires a recent sign-in to add an app, so you may need to enter your password again.
 
 An IPA that is already in the output folder is not downloaded again. For one app, including a `--search` that picks only one, `ipsw` exits with an error. When you pick several apps with `--search`, it skips the ones already there with a warning and downloads the rest. With `--decrypt`, an IPA already there is decrypted if it has no decrypted copy yet. Pass `--force` to download the app again and replace it.
 
@@ -606,13 +614,7 @@ Search for apps and pick which to download
 ? Select what app(s) to download: ✅
 ```
 
-Get the free license for an app the account does not own yet
-
-```bash
-❯ ipsw download ipa --purchase com.zhiliaoapp.musically
-```
-
-Download and decrypt. This needs the authorization file described in the [IPA decryption guide](/docs/guides/offline-ipa).
+To download and decrypt an app for security research or malware analysis, first export the authorization file as described in the [IPA decryption guide](/docs/guides/offline-ipa). Do not share decrypted apps or use them to get paid apps or features for free.
 
 ```bash
 ❯ ipsw download ipa --decrypt --output ./apps com.zhiliaoapp.musically
