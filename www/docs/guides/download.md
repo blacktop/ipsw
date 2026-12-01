@@ -614,7 +614,7 @@ Search for apps and pick which to download
 ? Select what app(s) to download: ✅
 ```
 
-To download and decrypt an app for security research or malware analysis, first export the authorization file as described in the [IPA decryption guide](/docs/guides/offline-ipa). Do not share decrypted apps or use them to get paid apps or features for free.
+To download and decrypt an app for security research or malware analysis, first export the authorization file as described in the [IPA decryption guide](/docs/guides/offline-ipa). We do not support piracy. Do not share decrypted apps or use them to get paid apps or features for free.
 
 ```bash
 ❯ ipsw download ipa --decrypt --output ./apps com.zhiliaoapp.musically

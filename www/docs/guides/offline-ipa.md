@@ -9,8 +9,9 @@ App Store apps ship encrypted, so tools such as `ipsw class-dump` and
 decrypt it.
 
 Use decryption for security research and malware analysis, such as checking
-how an app handles user data or looking for vulnerabilities. Do not share
-decrypted apps or use them to get paid apps or features for free.
+how an app handles user data or looking for vulnerabilities. We do not support
+piracy. Do not share decrypted apps or use them to get paid apps or features
+for free.
 
 :::info
 Exporting needs an Apple Silicon Mac that is signed in to the App Store with
