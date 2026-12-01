@@ -11,6 +11,12 @@ extern "C" {
 #define IPSW_FP_ABI_VERSION UINT32_C(1)
 #define IPSW_FP_PATH_MAX ((size_t)4096)
 #define IPSW_FP_PARENT_SYNC_UNCONFIRMED UINT32_C(1)
+/* The result is complete as written, but at least one encrypted slice in an
+ * unsupported layout was copied through still encrypted. */
+#define IPSW_FP_SLICES_LEFT_ENCRYPTED UINT32_C(32)
+/* At least one decrypted slice carries no page hashes that cover it in full,
+ * so its content was not checked. */
+#define IPSW_FP_OUTPUT_UNCHECKED UINT32_C(64)
 
 #define IPSW_FP_OK INT32_C(0)
 #define IPSW_FP_INVALID_ARGUMENT INT32_C(1)
@@ -69,8 +75,9 @@ size_t ipsw_fp_auth_capacity(void);
  * and at most IPSW_FP_PATH_MAX bytes each. They may contain non-UTF-8 bytes.
  * flags must name a distinct writable uint32_t, disjoint from every input span.
  * After structural memory validation, flags is cleared before path content or
- * I/O validation. On success bit 0 indicates unconfirmed parent fsync durability;
- * all other bits are zero. The output directory must be new; it is not replaced.
+ * I/O validation. On success the word holds IPSW_FP_PARENT_SYNC_UNCONFIRMED,
+ * IPSW_FP_SLICES_LEFT_ENCRYPTED and IPSW_FP_OUTPUT_UNCHECKED as they apply; all
+ * other bits are zero. The output directory must be new; it is not replaced.
  * No raw error text, account material or source paths cross this ABI.
  */
 int32_t ipsw_fp_decrypt_v1(const uint8_t *ipa, size_t ipa_len,

@@ -15,6 +15,8 @@ const (
 	AuthorizationMaxBytes = (16 << 20) + authorizationHeaderBytes
 	offlinePathMax        = 4096
 	parentSyncUnconfirmed = 1
+	slicesLeftEncrypted   = 32
+	outputUnchecked       = 64
 )
 
 var authorizationMagic = []byte{'F', 'P', 'A', 'U', 'T', 'H', 0, 0}
@@ -45,7 +47,7 @@ var (
 
 // ABI statuses 21 to 27 name why a decryption stopped.
 var (
-	ErrOfflineIPALayout     = errors.New("IPA is damaged or its layout is not supported")
+	ErrOfflineIPALayout     = errors.New("IPA's layout is not supported by this version of ipsw")
 	ErrOfflineLicenseFormat = errors.New("IPA's license format is not supported " +
 		"by this version of ipsw")
 	ErrOfflineAuthorizationContents = errors.New("authorization file contents were not accepted; " +
@@ -61,6 +63,22 @@ var (
 type Result struct {
 	// ParentSyncUnconfirmed means publication succeeded without confirmed directory durability.
 	ParentSyncUnconfirmed bool
+	// SlicesLeftEncrypted means at least one binary was copied into the result still encrypted.
+	SlicesLeftEncrypted bool
+	// OutputUnchecked means at least one decrypted binary could not be verified.
+	OutputUnchecked bool
+}
+
+// Warnings returns one message for each part of a published result that is incomplete.
+func (r Result) Warnings() []string {
+	var warnings []string
+	if r.SlicesLeftEncrypted {
+		warnings = append(warnings, "Some of this app's binaries are in an older format and were left encrypted")
+	}
+	if r.OutputUnchecked {
+		warnings = append(warnings, "This app carries no code checksums, so the decrypted result could not be verified")
+	}
+	return warnings
 }
 
 // ValidAuthorization checks the snapshot envelope; the contents remain opaque.

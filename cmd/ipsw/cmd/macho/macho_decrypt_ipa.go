@@ -122,6 +122,9 @@ func newMachoDecryptIPACmd(decrypt decryptIPAFunc) *cobra.Command {
 				return err
 			}
 			log.Infof("Decrypted IPA written to %s", output)
+			for _, warning := range result.Warnings() {
+				log.Warn(warning)
+			}
 			if result.ParentSyncUnconfirmed {
 				log.Warn("Output was published, but directory durability could not be confirmed")
 			}

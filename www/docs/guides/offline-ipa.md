@@ -128,7 +128,9 @@ The decryption errors are short on purpose: they name no path and no account.
 | `authorization has a record for the IPA's Apple ID that does not fit this IPA` | Export the file again on a Mac signed in with the IPA's Apple ID. If the message repeats, open an issue and include it. |
 | `authorization does not unlock this IPA's license` | Export the file again. If the message repeats, download the IPA again; if it still repeats, open an issue and include it. |
 | `authorization file contents were not accepted; export it again` | Export the file again on the Mac and copy it unchanged. |
-| `IPA is damaged or its layout is not supported` | Download the IPA again. If the message repeats, open an issue with the app's name and version. |
+| `IPA's layout is not supported by this version of ipsw` | Update `ipsw`. If the latest release prints it, open an issue with the app's name and version. |
+| `Some of this app's binaries are in an older format and were left encrypted` | The decrypted IPA was written, but those binaries are still encrypted. |
+| `This app carries no code checksums, so the decrypted result could not be verified` | The decrypted IPA was written, but ipsw could not confirm its contents. |
 | `IPA's license format is not supported by this version of ipsw` | Update `ipsw`. If the latest release prints it, open an issue with the app's name and version. |
 | `the app's binaries could not be decrypted` or `the decrypted app failed its final check` | Nothing was written. Open an issue with the message and the app's name and version. |
 | `output location was rejected` | The directory that will contain the output must be a real directory, owned by you and not writable by your group or by others. On macOS `/tmp` and `/var` are symbolic links, so `--output /tmp/result` is refused; a directory you created inside `/tmp` works as the parent. |

@@ -50,10 +50,14 @@ func offlineDecrypt(ipa, authorization, output string) (Result, error) {
 	if err := offlineStatus(int32(status)); err != nil {
 		return Result{}, err
 	}
-	if flags&^parentSyncUnconfirmed != 0 {
+	if flags&^(parentSyncUnconfirmed|slicesLeftEncrypted|outputUnchecked) != 0 {
 		return Result{}, ErrOfflineABI
 	}
-	return Result{ParentSyncUnconfirmed: flags&parentSyncUnconfirmed != 0}, nil
+	return Result{
+		ParentSyncUnconfirmed: flags&parentSyncUnconfirmed != 0,
+		SlicesLeftEncrypted:   flags&slicesLeftEncrypted != 0,
+		OutputUnchecked:       flags&outputUnchecked != 0,
+	}, nil
 }
 
 func offlineCapture() ([]byte, error) {
