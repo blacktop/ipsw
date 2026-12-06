@@ -61,7 +61,7 @@ var supportedAddLCs = []string{
 func init() {
 	machoPatchCmd.AddCommand(machoPatchAddCmd)
 	machoPatchAddCmd.Flags().BoolP("overwrite", "f", false, "Overwrite file")
-	machoPatchAddCmd.Flags().BoolP("re-sign", "s", false, "Ad-hoc sign file")
+	machoPatchAddCmd.Flags().BoolP("re-sign", "s", false, "Ad-hoc sign file (an unsigned MachO gets its file name as identifier)")
 	machoPatchAddCmd.Flags().StringP("output", "o", "", "Output new file")
 	viper.BindPFlag("macho.patch.add.overwrite", machoPatchAddCmd.Flags().Lookup("overwrite"))
 	viper.BindPFlag("macho.patch.add.re-sign", machoPatchAddCmd.Flags().Lookup("re-sign"))
@@ -119,6 +119,20 @@ var machoPatchAddCmd = &cobra.Command{
 			}
 		}
 
+		// with --re-sign the output is only written once signing has succeeded
+		patched := output
+		if reSign {
+			tmp, err := os.CreateTemp("", "macho_patched")
+			if err != nil {
+				return fmt.Errorf("failed to create temp file: %v", err)
+			}
+			defer os.Remove(tmp.Name())
+			if err := tmp.Close(); err != nil {
+				return fmt.Errorf("failed to close temp file: %v", err)
+			}
+			patched = tmp.Name()
+		}
+
 		if fat, err := macho.OpenFat(machoPath); err == nil { // UNIVERSAL MACHO
 			defer fat.Close()
 			var slices []string
@@ -139,7 +153,7 @@ var machoPatchAddCmd = &cobra.Command{
 				}
 				slices = append(slices, tmp.Name())
 			}
-			if ff, err := macho.CreateFat(output, slices...); err != nil {
+			if ff, err := macho.CreateFat(patched, slices...); err != nil {
 				return fmt.Errorf("failed to create fat file: %v", err)
 			} else {
 				defer ff.Close()
@@ -154,7 +168,7 @@ var machoPatchAddCmd = &cobra.Command{
 				if err := mcmd.PatchMachoAdd(m, machoPath, loadCommand, args); err != nil {
 					return fmt.Errorf("failed to patch MachO file: %v", err)
 				}
-				if err := m.Save(output); err != nil {
+				if err := m.Save(patched); err != nil {
 					return fmt.Errorf("failed to save patched MachO file: %v", err)
 				}
 			} else {
@@ -162,18 +176,17 @@ var machoPatchAddCmd = &cobra.Command{
 			}
 		}
 
-		yes := false
 		if !reSign {
 			log.Warn("Code signature has been invalidated (MachO may need to be re-signed)")
 			prompt := &survey.Confirm{
 				Message: fmt.Sprintf("Adhoc codesign %s?", output),
 				Default: false,
 			}
-			survey.AskOne(prompt, &yes)
+			survey.AskOne(prompt, &reSign)
 		}
-		if reSign || yes {
+		if reSign {
 			log.Infof("Adhoc signing MachO file: %s", output)
-			return mcmd.AdhocSign(output, output)
+			return mcmd.AdhocSign(patched, output)
 		}
 
 		return nil

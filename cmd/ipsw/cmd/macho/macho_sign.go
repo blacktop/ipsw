@@ -82,6 +82,12 @@ var machoSignCmd = &cobra.Command{
 	Use:     "sign <MACHO>",
 	Aliases: []string{"sn"},
 	Short:   "Codesign a MachO",
+	Long: `Codesign a MachO
+
+Re-signing a MachO that already has a signature keeps what is not given on the
+command line: without --ent its XML and DER entitlements are carried over
+unchanged, and without --id/--team its identifier and team ID are kept.
+An unsigned MachO signed without --id gets its file name as identifier.`,
 	Example: `  # Ad-hoc codesign a MachO w/ entitlements
   ❯ ipsw macho sign --id com.apple.ls --ad-hoc --ent entitlements.plist <MACHO>`,
 	Args:          cobra.ExactArgs(1),

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/pkg/codesign"
@@ -19,6 +21,8 @@ type SignConfig struct {
 	Codesign *codesign.Config
 }
 
+// AdhocSign ad-hoc signs the Mach-O at in and writes it to out, which is only
+// written once signing has succeeded.
 func AdhocSign(in, out string) error {
 	return Sign(&SignConfig{
 		Input:  in,
@@ -30,11 +34,25 @@ func AdhocSign(in, out string) error {
 	})
 }
 
+// useDefaultIdentifier gives an unsigned Mach-O the identifier codesign would:
+// the output file name without its extension. A signed Mach-O keeps its own.
+func useDefaultIdentifier(conf *SignConfig, m *macho.File) {
+	if conf.Codesign.ID != "" || m.CodeSignature() != nil {
+		return
+	}
+	name := filepath.Base(conf.Output)
+	if id := strings.TrimSuffix(name, filepath.Ext(name)); id != "" {
+		name = id
+	}
+	conf.Codesign.ID = name
+}
+
 func Sign(conf *SignConfig) error {
 	if fat, err := macho.OpenFat(conf.Input); err == nil { // UNIVERSAL MACHO
 		defer fat.Close()
 		var slices []string
 		for _, arch := range fat.Arches {
+			useDefaultIdentifier(conf, arch.File)
 			if err := arch.File.CodeSign(conf.Codesign); err != nil {
 				return fmt.Errorf("failed to codesign MachO file: %v", err)
 			}
@@ -64,6 +82,7 @@ func Sign(conf *SignConfig) error {
 				return err
 			}
 			defer m.Close()
+			useDefaultIdentifier(conf, m)
 			if err := m.CodeSign(conf.Codesign); err != nil {
 				return fmt.Errorf("failed to codesign MachO file: %v", err)
 			}
