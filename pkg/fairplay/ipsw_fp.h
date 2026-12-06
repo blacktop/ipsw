@@ -27,7 +27,7 @@ extern "C" {
 #define IPSW_FP_PROCESSING INT32_C(6)
 #define IPSW_FP_PANIC INT32_C(7)
 #define IPSW_FP_BUFFER_TOO_SMALL INT32_C(8)
-/* 9 to 18 and 28 onward belong to ipsw_fp_ext.h. The two below name no path:
+/* 9 to 18 and 28 to 2299 belong to ipsw_fp_ext.h. The two below name no path:
  * the result's parent is a symbolic link, not a directory, another user's, or
  * writable by group or others; the selected IPA is a symbolic link, not a
  * regular file, or over the size bound. */
@@ -41,6 +41,9 @@ extern "C" {
 #define IPSW_FP_LICENSE_FORMAT INT32_C(22)
 /* The authorization file was read, but its contents were not accepted. */
 #define IPSW_FP_AUTH_CONTENTS INT32_C(23)
+/* 2300 to 2399 is IPSW_FP_AUTH_CONTENTS carrying a support code. A caller may
+ * treat any status in that range as IPSW_FP_AUTH_CONTENTS. */
+#define IPSW_FP_AUTH_CONTENTS_DETAIL_BASE INT32_C(2300)
 /* The authorization holds a record for the IPA's Apple ID, but not one usable
  * for this license. */
 #define IPSW_FP_LICENSE_RECORD INT32_C(24)

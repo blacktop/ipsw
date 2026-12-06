@@ -2,6 +2,7 @@ package fairplay
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -60,7 +61,14 @@ func TestOfflineStatusUsesNeutralErrors(t *testing.T) {
 			t.Fatalf("status %d: got %v, want %v", status, got, want)
 		}
 	}
-	for _, status := range []int32{-1, 9, 18, 28, 99} {
+	for _, status := range []int32{2300, 2327, 2399} {
+		err := offlineStatus(status)
+		if !errors.Is(err, ErrOfflineAuthorizationContents) ||
+			!strings.Contains(err.Error(), fmt.Sprintf("(code %d)", status)) {
+			t.Fatalf("status %d: got %v, want the authorization contents error with its code", status, err)
+		}
+	}
+	for _, status := range []int32{-1, 9, 18, 28, 99, 2299, 2400} {
 		if err := offlineStatus(status); err == nil || !strings.Contains(err.Error(), "unknown status") {
 			t.Fatalf("status %d: got %v, want an unknown status", status, err)
 		}

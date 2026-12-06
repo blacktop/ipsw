@@ -140,7 +140,7 @@ The decryption errors are short on purpose: they name no path and no account.
 | `matching license record was not found` | The authorization file was not exported by an Apple ID that can open this IPA. Export it on a Mac signed in to the App Store with the Apple ID that owns the app. |
 | `authorization has a record for the IPA's Apple ID that does not fit this IPA` | Export the file again on a Mac signed in with the IPA's Apple ID. If the message repeats, open an issue and include it. |
 | `authorization does not unlock this IPA's license` | Export the file again. If the message repeats, download the IPA again; if it still repeats, open an issue and include it. |
-| `authorization file contents were not accepted; export it again` | Export the file again on the Mac and copy it unchanged. |
+| `authorization file contents were not accepted; export it again` | Export the file again on the Mac and copy it unchanged. If the message repeats, open an issue and include the code it shows. |
 | `IPA's layout is not supported by this version of ipsw` | Update `ipsw`. If the latest release prints it, open an issue with the app's name and version. |
 | `Some of this app's binaries are in an older format and were left encrypted` | The decrypted IPA was written, but those binaries are still encrypted. |
 | `This app carries no code checksums, so the decrypted result could not be verified` | The decrypted IPA was written, but ipsw could not confirm its contents. |

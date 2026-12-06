@@ -112,6 +112,10 @@ func DecryptIPA(ipa, authorization, output string) (Result, error) {
 func CaptureAuthorization() ([]byte, error) { return offlineCapture() }
 
 func offlineStatus(status int32) error {
+	// 2300 to 2399 are status 23 carrying a support code for the user to quote.
+	if status >= 2300 && status <= 2399 {
+		return fmt.Errorf("%w (code %d)", ErrOfflineAuthorizationContents, status)
+	}
 	switch status {
 	case 0:
 		return nil
@@ -131,7 +135,7 @@ func offlineStatus(status int32) error {
 		return ErrOfflinePanic
 	case 8:
 		return ErrOfflineBuffer
-	// 9 to 18 and 28 onward belong to the online entries and never come from these calls.
+	// 9 to 18 and 28 to 2299 belong to the online entries and never come from these calls.
 	case 19:
 		return ErrOfflineOutputRejected
 	case 20:
