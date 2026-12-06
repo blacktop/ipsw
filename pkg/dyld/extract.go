@@ -1021,7 +1021,6 @@ func downloadAndPatchCryptex(zf *zip.File, base string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to create progress reader for %s: %w", zf.Name, err)
 	}
-	defer proxyReader.Close()
 
 	in, err := os.CreateTemp("", "cryptex-system")
 	if err != nil {

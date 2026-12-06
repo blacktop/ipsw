@@ -236,7 +236,7 @@ func SearchZip(files []*zip.File, pattern *regexp.Regexp, folder string, flat, p
 				return nil, fmt.Errorf("failed to create directory %s: %v", filepath.Dir(fname), err)
 			}
 
-			var r io.ReadCloser
+			var r io.Reader
 			if _, err := os.Stat(fname); os.IsNotExist(err) {
 				rc, err := f.Open()
 				if err != nil {
@@ -268,7 +268,6 @@ func SearchZip(files []*zip.File, pattern *regexp.Regexp, folder string, flat, p
 					if err != nil {
 						return nil, fmt.Errorf("failed to create progress reader for %s: %w", f.Name, err)
 					}
-					defer r.Close()
 				} else {
 					r = rc
 				}
@@ -332,7 +331,7 @@ func SearchPartialZip(files []*zip.File, pattern *regexp.Regexp, folder string, 
 				return nil, fmt.Errorf("failed to create directory %s: %v", filepath.Dir(fname), err)
 			}
 
-			var r io.ReadCloser
+			var r io.Reader
 			if _, err := os.Stat(fname); os.IsNotExist(err) {
 				rc, err := f.Open()
 				if err != nil {
@@ -364,7 +363,6 @@ func SearchPartialZip(files []*zip.File, pattern *regexp.Regexp, folder string, 
 					if err != nil {
 						return nil, fmt.Errorf("failed to create progress reader for %s: %w", f.Name, err)
 					}
-					defer r.Close()
 				} else {
 					r = rc
 				}
