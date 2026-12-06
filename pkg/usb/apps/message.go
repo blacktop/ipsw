@@ -49,6 +49,9 @@ type ApplicationIdentifierRequest struct {
 type ProgressEvent struct {
 	Status          string `plist:"Status"`
 	PercentComplete int    `plist:"PercentComplete"`
+	// Error and ErrorDescription are set, with no Status, when the command fails.
+	Error            string `plist:"Error"`
+	ErrorDescription string `plist:"ErrorDescription"`
 }
 
 type LookupArchivesRequest struct {

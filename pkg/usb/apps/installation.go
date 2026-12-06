@@ -1,9 +1,12 @@
 package apps
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path"
+	"time"
 
 	"github.com/blacktop/ipsw/pkg/usb"
 	"github.com/blacktop/ipsw/pkg/usb/afc"
@@ -175,11 +178,32 @@ func (c *Client) Browse() (any, error) {
 
 type ProgressFunc func(*ProgressEvent)
 
-func (c *Client) watchProgress(cb ProgressFunc) error {
+// progressIdleTimeout bounds the wait for the next installation_proxy event.
+const progressIdleTimeout = 5 * time.Minute
+
+type eventReceiver interface {
+	Recv(resp any) error
+	Conn() net.Conn
+}
+
+func watchProgress(r eventReceiver, idle time.Duration, cb ProgressFunc) error {
+	defer r.Conn().SetReadDeadline(time.Time{})
+	last := &ProgressEvent{Status: "sending the command"}
 	for {
+		if err := r.Conn().SetReadDeadline(time.Now().Add(idle)); err != nil {
+			return fmt.Errorf("failed to set installation_proxy read deadline: %w", err)
+		}
 		ev := &ProgressEvent{}
-		if err := c.c.Recv(ev); err != nil {
-			return err
+		if err := r.Recv(ev); err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				return fmt.Errorf("installation_proxy sent no progress for %s after %q (%d%%)",
+					idle, last.Status, last.PercentComplete)
+			}
+			return fmt.Errorf("failed to read installation_proxy progress after %q: %w", last.Status, err)
+		}
+		if ev.Error != "" {
+			return fmt.Errorf("installation_proxy failed after %q: %s: %s",
+				last.Status, ev.Error, ev.ErrorDescription)
 		}
 		if ev.Status == "Complete" {
 			ev.PercentComplete = 100
@@ -190,6 +214,7 @@ func (c *Client) watchProgress(cb ProgressFunc) error {
 		if ev.Status == "Complete" {
 			return nil
 		}
+		last = ev
 	}
 }
 
@@ -201,7 +226,7 @@ func (c *Client) installOrUpgrade(cmd, packagePath string, progressCb ProgressFu
 	if err := c.c.Send(req); err != nil {
 		return err
 	}
-	return c.watchProgress(progressCb)
+	return watchProgress(c.c, progressIdleTimeout, progressCb)
 }
 
 func (c *Client) Install(packagePath string, progressCb ProgressFunc) error {
@@ -220,7 +245,7 @@ func (c *Client) commandForBundle(cmd, bundleId string, progressCb ProgressFunc)
 	if err := c.c.Send(req); err != nil {
 		return err
 	}
-	return c.watchProgress(progressCb)
+	return watchProgress(c.c, progressIdleTimeout, progressCb)
 }
 
 func (c *Client) Uninstall(bundleId string, progressCb ProgressFunc) error {
