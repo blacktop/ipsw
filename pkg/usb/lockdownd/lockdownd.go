@@ -96,6 +96,7 @@ type StartServiceResponse struct {
 	Service          string
 	Port             int
 	EnableServiceSSL bool
+	Error            string
 }
 
 func (lc *Client) StartService(service string, withEscrowBag bool) (*StartServiceResponse, error) {
@@ -111,6 +112,9 @@ func (lc *Client) StartService(service string, withEscrowBag bool) (*StartServic
 	var resp StartServiceResponse
 	if err := lc.Request(req, &resp); err != nil {
 		return nil, err
+	}
+	if resp.Error != "" {
+		return nil, fmt.Errorf("lockdownd refused: %s", resp.Error)
 	}
 
 	return &resp, nil
