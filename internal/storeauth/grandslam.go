@@ -44,6 +44,10 @@ var (
 	ErrGrandSlamUnavailable        = errors.New("GrandSlam authentication is unavailable")
 	ErrGrandSlamInvalidCredentials = errors.New("invalid GrandSlam credentials")
 	ErrGrandSlamSMSRequired        = errors.New("GrandSlam SMS verification is required")
+	// ErrGrandSlamUnsupportedSecondFactor marks an account whose second sign-in
+	// step is neither a trusted-device code nor SMS.
+	ErrGrandSlamUnsupportedSecondFactor = errors.New("this Apple ID uses a sign-in step ipsw does not support yet, " +
+		"such as a security key")
 )
 
 // GrandSlamSession contains only the tokens and account facts needed by the
@@ -206,6 +210,9 @@ func (c *GrandSlamClient) Login(ctx context.Context, email, password string) (se
 	petToken, _ := tokens["com.apple.gs.idms.pet"].(map[string]any)
 	pet, err := grandSlamString(petToken, "token")
 	if err != nil {
+		if step, _ := status["au"].(string); step != "" {
+			return nil, fmt.Errorf("%w (%.64q)", ErrGrandSlamUnsupportedSecondFactor, step)
+		}
 		return nil, errors.New("malformed GrandSlam response: missing PET token")
 	}
 	dsid, _ := grandSlamInt(spd["DsPrsId"])
