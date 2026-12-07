@@ -38,15 +38,12 @@ _require-sandbox:
 	}
 
 # GoReleaser links prebuilt offline-engine archives; IPSW_FP_MANIFEST names their manifest.
+IPSW_FP_MANIFEST ?= $(HOME)/Library/Caches/ipsw-fp/engine/current/manifest.json
+export IPSW_FP_REPLAY ?= $(HOME)/Library/Caches/ipsw-fp/replay.json
 GORELEASER := hack/goreleaser/with-engine run "$(IPSW_FP_MANIFEST)" goreleaser
 
 .PHONY: _require-engine
 _require-engine:
-	@test -n "$(IPSW_FP_MANIFEST)" || { \
-	  echo "ERROR: set IPSW_FP_MANIFEST to the offline-engine archive manifest."; \
-	  echo "       Targets requiring it: snapshot, dry_release, test-engine, release, release-minor."; \
-	  exit 1; \
-	}
 	@hack/goreleaser/with-engine run "$(IPSW_FP_MANIFEST)" true
 
 .PHONY: test-engine
