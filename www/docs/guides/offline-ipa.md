@@ -15,9 +15,10 @@ for free.
 
 :::info
 Exporting needs an Apple Silicon Mac that is signed in to the App Store with
-the Apple ID that owns the app, on macOS 26 or later. Downloading also works
-on Linux (arm64 and x86-64). So does decrypting, with the file exported on
-that Mac. Downloads work for free apps only.
+the Apple ID that owns the app, on macOS 26 or later. That Mac must also have
+downloaded at least one iPhone or iPad app with that Apple ID. Downloading
+also works on Linux (arm64 and x86-64). So does decrypting, with the file
+exported on that Mac. Downloads work for free apps only.
 :::
 
 :::warning Bulk downloads
@@ -29,7 +30,9 @@ Apple may flag a large batch of downloads as unusual and lock the account. Use
 a separate Apple ID if you choose to download apps in bulk;
 `ipsw download ipa signin --username` switches the saved sign-in to it. To
 decrypt those apps, sign in to the App Store on your Mac with that same Apple
-ID before you run `ipsw macho export-auth`.
+ID and download one iPhone or iPad app with it before you run
+`ipsw macho export-auth`. The export replaces the file from your other Apple
+ID; pass `--output DIR` to keep both.
 :::
 
 ## Quick start
@@ -78,8 +81,8 @@ with sudo.
 ```
 
 This creates `~/.config/ipsw/fairplay/authorization.fpauth`. Pass
-`--output DIR` to use another directory. An existing file is never
-overwritten, so move the old one away before you export again.
+`--output DIR` to use another directory. Exporting again replaces the file
+once the new export succeeds; a failed export leaves the old one as it was.
 
 :::warning
 Keep this file private. Together with an IPA from the same Apple ID it is all
@@ -137,7 +140,7 @@ The decryption errors are short on purpose: they name no path and no account.
 
 | Message | What to do |
 | --- | --- |
-| `matching license record was not found` | The authorization file was not exported by an Apple ID that can open this IPA. Export it on a Mac signed in to the App Store with the Apple ID that owns the app. |
+| `matching license record was not found` | The authorization file was not exported by an Apple ID that can open this IPA. Export it on a Mac signed in to the App Store with the Apple ID that owns the app. If that Mac has never downloaded an iPhone or iPad app with this Apple ID, download one first. |
 | `authorization has a record for the IPA's Apple ID that does not fit this IPA` | Export the file again on a Mac signed in with the IPA's Apple ID. If the message repeats, open an issue and include it. |
 | `authorization does not unlock this IPA's license` | Export the file again. If the message repeats, download the IPA again; if it still repeats, open an issue and include it. |
 | `authorization file contents were not accepted; export it again` | Export the file again on the Mac and copy it unchanged. If the message repeats, open an issue and include the code it shows. |
@@ -153,7 +156,6 @@ The decryption errors are short on purpose: they name no path and no account.
 | `platform or input format is not supported` | This version of `ipsw` cannot read the authorization file. Update `ipsw` on both machines and export the file again. `export-auth` reports it on Linux. |
 | `offline processing failed` | A failure with no message of its own. Update `ipsw`; if it repeats, open an issue with the app's name and version. |
 | `Apple did not accept the Apple ID or password` | Check both and run the command again. Apple does not say which one was wrong, and a saved sign-in stays as it was. |
-| `authorization.fpauth already exists; existing files are never overwritten` | Move the old file away, or export to another directory with `--output`. |
 | `authorization export requires an interactive terminal for sudo approval` | Run `export-auth` in a terminal, not from a script or a job runner. |
 | `the environment variable … is set; unset it and try again` | Downloads refuse to run while `APPSTORE_GUID`, `APPSTORE_PROXY`, `APPSTORE_REDOWNLOAD`, `APPSTORE_UA` or `IPSW_ANISETTE_URL` is set. |
 | `offline decryption is unavailable in this build` | Use a release build for an Apple Silicon Mac, Linux arm64 or Linux x86-64. |

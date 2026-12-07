@@ -12,7 +12,7 @@ Export existing local authorization for offline IPA decryption
 
 ### Synopsis
 
-Export existing local authorization on macOS. Run as your normal user; a short-lived helper requests sudo approval for the protected read. The authorization is saved to ~/.config/ipsw/fairplay/authorization.fpauth unless --output names another private directory. No account login or download is performed.
+Export existing local authorization on macOS. Run as your normal user; a short-lived helper requests sudo approval for the protected read. The authorization is saved to ~/.config/ipsw/fairplay/authorization.fpauth unless --output names another private directory. An existing file is replaced once the new export succeeds. No account login or download is performed. If this Mac has never downloaded an iPhone or iPad app with the Apple ID signed in to the App Store, download one first.
 
 ```
 ipsw macho export-auth [flags]

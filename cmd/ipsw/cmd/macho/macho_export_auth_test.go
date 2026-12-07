@@ -37,7 +37,7 @@ func openFixtureDirectory(t *testing.T, output string) *os.File {
 	return directory
 }
 
-func TestWriteAuthorizationPrivateAndExclusive(t *testing.T) {
+func TestWriteAuthorizationPrivateAndReplaces(t *testing.T) {
 	output := filepath.Join(t.TempDir(), "authorization")
 	data := authorizationFixture()
 	directory, created, err := openAuthorizationDirectory(output)
@@ -56,15 +56,13 @@ func TestWriteAuthorizationPrivateAndExclusive(t *testing.T) {
 	}
 	changed := authorizationFixture()
 	changed[len(changed)-1] = 'X'
-	if err := writeAuthorization(directory, changed); err == nil {
-		t.Fatal("existing file was accepted")
-	}
-	if _, _, err := openAuthorizationDirectory(output); err == nil {
-		t.Fatal("directory holding an authorization file passed the preflight")
+	if err := writeAuthorization(directory, changed); err != nil {
+		t.Fatalf("existing file was not replaced: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(output, authorizationFilename))
-	if err != nil || !bytes.Equal(got, data) {
-		t.Fatal("existing authorization was changed")
+	entries, _ := os.ReadDir(output)
+	if err != nil || !bytes.Equal(got, changed) || len(entries) != 1 {
+		t.Fatalf("replacement left %d entries or wrong contents: %v", len(entries), err)
 	}
 }
 
@@ -90,14 +88,16 @@ func TestWriteAuthorizationFailurePreservesReplacement(t *testing.T) {
 	replacement := []byte("synthetic replacement")
 	injected := errors.New("synthetic write failure")
 	directory := openFixtureDirectory(t, output)
+	var temp string
 	err := writeAuthorizationWith(directory, authorizationFixture(), func(file *os.File, data []byte) (int, error) {
+		temp = filepath.Join(output, file.Name())
 		if _, err := file.Write(data[:2]); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Rename(path, path+".original"); err != nil {
+		if err := os.Rename(temp, temp+".original"); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, replacement, 0600); err != nil {
+		if err := os.WriteFile(temp, replacement, 0600); err != nil {
 			t.Fatal(err)
 		}
 		return 2, injected
@@ -105,9 +105,12 @@ func TestWriteAuthorizationFailurePreservesReplacement(t *testing.T) {
 	if err == nil || err.Error() != "could not write the authorization file" {
 		t.Fatalf("first write failure was lost: %v", err)
 	}
-	got, err := os.ReadFile(path)
+	got, err := os.ReadFile(temp)
 	if err != nil || !bytes.Equal(got, replacement) {
 		t.Fatalf("concurrent replacement was removed or changed: %q, %v", got, err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed write published %s: %v", authorizationFilename, err)
 	}
 }
 
