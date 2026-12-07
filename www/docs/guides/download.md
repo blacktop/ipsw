@@ -667,6 +667,54 @@ The sign-in, password included, is saved in the system keyring. Where no keyring
 Other builds use the legacy downloader, and so do `--proxy`, `--insecure`, `--sms`, `--store-front`, `--password` and `--vault-password`. It has its own sign-in and keeps its state in `~/.ipsw`.
 :::
 
+## **download testflight**
+
+Download beta builds of the apps you test in TestFlight
+
+:::info
+TestFlight downloads need a release build on an Apple Silicon Mac, with the TestFlight app from the Mac App Store installed. They share Apple's support files with `ipsw download ipa`, so the first run of either one fetches them (about 300 MB).
+:::
+
+Join the beta in the TestFlight app first. Then sign in with the Apple ID you test with
+
+```bash
+❯ ipsw download testflight signin
+```
+
+`ipsw` asks for the Apple ID, the password and a verification code if Apple requests one. The sign-in, password included, is saved in the Keychain item `ipsw TestFlight session`. It is kept apart from the App Store sign-in of `ipsw download ipa`, so each can use a different Apple ID. `list` and `download` sign in first when nothing is saved.
+
+Apple offers TestFlight builds per device model, so every command takes `--device` with a model identifier such as `iPhone18,5`. Pick one the beta supports; for other models Apple offers no build. The PRODUCT column of [`ipsw device-list`](/docs/guides/device_list) shows the identifiers.
+
+List the betas you have joined
+
+```bash
+❯ ipsw download testflight list --device iPhone18,5
+BUNDLE ID                NAME
+org.wikimedia.wikipedia  Wikipedia
+```
+
+Add `--bundle-id` to list the builds of one beta and which of them the device can install
+
+```bash
+❯ ipsw download testflight list --device iPhone18,5 --bundle-id org.wikimedia.wikipedia
+BUNDLE ID                NAME       VERSION     BUILD  BUILD ID   SIZE   INSTALLABLE
+org.wikimedia.wikipedia  Wikipedia  2026.11.24  6217   258665307  96 MB  yes, latest
+```
+
+Download the latest build the device can install
+
+```bash
+❯ ipsw download testflight download --device iPhone18,5 --bundle-id org.wikimedia.wikipedia --output ./betas
+```
+
+To get another build, pass the version, build number or build ID that `list` shows, with `--version`, `--build` or `--build-id`. The IPA is named after the bundle ID, the app ID and the build ID. As with `ipsw download ipa`, an IPA that is already in the output folder is not downloaded again; `--force` replaces it.
+
+`--decrypt` decrypts the beta the same way as an App Store app. It needs the authorization that `ipsw macho export-auth` writes, exported for the same Apple ID you test with; the [IPA decryption guide](/docs/guides/offline-ipa) covers the export. Betas are prerelease software that developers share with their testers. Do not share decrypted betas.
+
+```bash
+❯ ipsw download testflight download --device iPhone18,5 --bundle-id org.wikimedia.wikipedia --decrypt --output ./betas
+```
+
 ## **download git**
 
 > Download [apple-oss-distributions](https://github.com/apple-oss-distributions) tarballs
