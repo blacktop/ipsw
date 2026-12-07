@@ -449,8 +449,8 @@ github.com/golang/protobuf v1.5.2/go.mod h1:XVQd3VNwM+JqD3oG2Ue2ip4fOMUkwXdXDdiu
 github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=
 github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
 github.com/golang/snappy v0.0.3/go.mod h1:/XxbfmMg8lxefKM7IXC3fBNl/7bRcc72aCRzEWrmP2Q=
-github.com/gomarkdown/markdown v0.0.0-20261203163025-8cdbd496c265 h1:RvHUFgE59gv+9aEuus4ERrS7lZes4lbqeAlMX+p5z1A=
-github.com/gomarkdown/markdown v0.0.0-20261203163025-8cdbd496c265/go.mod h1:y1k49yXXXS2Kifibe9TEOef1b8dMvgpCrSMq4iKd7D8=
+github.com/gomarkdown/markdown v0.0.0-20261206212324-bf64957bfb2a h1:XR0dJKmt2cKrmU81TnyWGPb1g+1boH5uCXaQB+i4tbw=
+github.com/gomarkdown/markdown v0.0.0-20261206212324-bf64957bfb2a/go.mod h1:y1k49yXXXS2Kifibe9TEOef1b8dMvgpCrSMq4iKd7D8=
 github.com/google/btree v0.0.0-20180813153112-4030bb1f1f0c/go.mod h1:lNA+9X1NB3Zf8V7Ke586lFgjr2dZNuvo3lPJSGZ5JPQ=
 github.com/google/btree v1.0.0/go.mod h1:lNA+9X1NB3Zf8V7Ke586lFgjr2dZNuvo3lPJSGZ5JPQ=
 github.com/google/go-cmp v0.2.0/go.mod h1:oXzfMopK8JAjlY9xF4vHSVASa0yLyX7SntLO5aqRK0M=
@@ -977,8 +977,8 @@ golang.org/x/exp v0.0.0-20191227195350-da58074b4299/go.mod h1:2RIsYlXP63K8oxa1u0
 golang.org/x/exp v0.0.0-20200119233911-0405dc783f0a/go.mod h1:2RIsYlXP63K8oxa1u096TMicItID8zy7Y6sNkU49FU4=
 golang.org/x/exp v0.0.0-20200207192155-f17229e696bd/go.mod h1:J/WKrq2StrnmMY6+EHIKF9dgMWnmCNThgcyBT1FY9mM=
 golang.org/x/exp v0.0.0-20200224162631-6cc2880d07d6/go.mod h1:3jZMyOhIsHpP37uCMkUooju7aAi5cS1Q23tOzKc+0MU=
-golang.org/x/exp v0.0.0-20261204235906-32bfc6760be1 h1:s25oNkkt71YSVRWHJSL39tZCTzKKh7yuPQ43Y+Yeerk=
-golang.org/x/exp v0.0.0-20261204235906-32bfc6760be1/go.mod h1:VuBSChp6hKKsNlZeim+zdYf6WqX/LiHrHn6IRHeBvM4=
+golang.org/x/exp v0.0.0-20261206190424-7640f1e0f9bf h1:dTySm7R4Y3xsvh1JhRB0uqNeCSfpPCUuHw6BncOPYA8=
+golang.org/x/exp v0.0.0-20261206190424-7640f1e0f9bf/go.mod h1:VuBSChp6hKKsNlZeim+zdYf6WqX/LiHrHn6IRHeBvM4=
 golang.org/x/image v0.0.0-20190227222117-0694c2d4d067/go.mod h1:kZ7UVZpmo3dzQBMxlp+ypCbDeSB+sBbTgSJuh5dn5js=
 golang.org/x/image v0.0.0-20190802002840-cff245a6509b/go.mod h1:FeLwcggjj3mMvU+oOTbSwawSJRM1uh48EjtB4UJZlP0=
 golang.org/x/image v0.0.0-20191009234506-e7c1f5e7dbb8/go.mod h1:FeLwcggjj3mMvU+oOTbSwawSJRM1uh48EjtB4UJZlP0=
