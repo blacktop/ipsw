@@ -1,10 +1,10 @@
 ---
 name: ipsw
-description: Reverse-engineers Apple firmware and binaries with the ipsw CLI. Inspects IPSWs and OTAs remotely or locally; extracts kernelcaches, dyld_shared_cache, exclave, SEP, and coprocessor firmware; disassembles and cross-references DSC dylibs, KEXTs, and Mach-Os; dumps and diffs ObjC/Swift headers; decompiles and queries sandbox profiles; searches entitlements; symbolicates crashes and panics; and diffs releases. Use for iOS/macOS internals, private frameworks, kernel or firmware research, and Apple security research, even when ipsw is not named.
+description: Reverse-engineers Apple firmware and binaries with the ipsw CLI. Inspects IPSWs and OTAs remotely or locally; extracts kernelcaches, dyld_shared_cache, exclave, SEP, and coprocessor firmware; disassembles and cross-references DSC dylibs, KEXTs, and Mach-Os; dumps and diffs ObjC/Swift headers; decompiles and queries sandbox profiles; searches entitlements; symbolicates crashes and panics; diffs releases; and downloads and decrypts App Store and TestFlight apps (IPAs). Use for iOS/macOS internals, private frameworks, kernel or firmware research, and Apple security research, even when ipsw is not named.
 license: MIT
 metadata:
-  version: "2.1.0"
-  ipsw-version: "3.1.752-10-g30a209c6d"
+  version: "2.2.0"
+  ipsw-version: "3.1.759"
 ---
 
 # ipsw
@@ -13,10 +13,11 @@ metadata:
 `extract`, `dyld`, `kernel`, `macho`, `fw`, `sb`, `ent`, `diff`, `symbolicate`, `idev`, ...).
 Install it with `brew install blacktop/tap/ipsw` (other platforms: github.com/blacktop/ipsw
 releases). Remote and download commands need network access; `idev` needs a USB-connected
-device. The commands and flags in this skill match ipsw 3.1.752 (commit 30a209c6d); on 3.1.725
-and earlier, apply the "Older releases" table below. Flags change between releases:
-`ipsw version` shows the installed build, and `ipsw <group> <command> --help` is the source of
-truth. Commands marked 🚧 in `--help` are works in progress.
+device. The commands and flags in this skill match ipsw 3.1.752 (commit 30a209c6d), and the
+IPA and TestFlight commands in `references/apps.md` match 3.1.759; on 3.1.725 and earlier,
+apply the "Older releases" table below. Flags change between releases: `ipsw version` shows
+the installed build, and `ipsw <group> <command> --help` is the source of truth. Commands
+marked 🚧 in `--help` are works in progress.
 
 Examples use these shell variables (POSIX sh/bash/zsh syntax):
 
@@ -39,11 +40,16 @@ These are where agents most often go wrong with ipsw.
      Pass the full install path, found with
      `ipsw dyld info --dylibs --json "$DSC" | jq -r '.dylibs[].name' | grep -i <name>`.
    - Fat Mach-Os need `--arch arm64e`; multi-device IPSWs need `--device <product-type>`.
-   - Downloads and payload searches need `-y`/`--confirm` (`download`, `ota extract --pattern`).
+   - Downloads and payload searches need `-y`/`--confirm` (`download`, `ota extract --pattern`);
+     `download ipa` and `download testflight` have no such flag.
    - `ipsw mount` blocks until Ctrl+C: pass `--detach`, then run the `hdiutil detach …`
      command it prints.
    - `idev crash pull` needs a path or `--all`; `idev syslog` streams forever unless given
      `-t <seconds>`.
+   - Apple ID sign-ins (`download ipa signin`, `download testflight signin`, or a first
+     download with no saved sign-in) and `macho export-auth` prompt for credentials or sudo
+     approval: ask the user to run them in their own terminal, then continue with the saved
+     sign-in.
 2. **Read remotely before downloading.** A current IPSW is 10–15 GB, but `--remote` commands
    fetch only what they need: `info --remote` (KB), `extract --kernel --remote` (~75 MB),
    `fw <component> --remote` (MBs to tens of MB), and on ipsw 3.1.750 and later
@@ -79,6 +85,7 @@ These are where agents most often go wrong with ipsw.
 | What changed between two builds | `ipsw diff`, `--diff`/`--delta` variants | `references/diffing.md` |
 | Crash logs and panics | `ipsw symbolicate` | `references/symbolication.md` |
 | A USB-connected iPhone/iPad | `ipsw idev ...` | `references/device.md` |
+| Download and decrypt App Store or TestFlight apps | `ipsw download ipa`, `ipsw download testflight`, `ipsw macho decrypt-ipa` | `references/apps.md` |
 
 ## Triage a release without downloading it
 
@@ -210,3 +217,4 @@ Read the one that matches the task; each starts with a table of contents.
 - `references/diffing.md`: release diffs and the patch-hunting checklist
 - `references/symbolication.md`: crash and panic symbolication
 - `references/device.md`: `idev` commands for USB-connected devices
+- `references/apps.md`: App Store and TestFlight IPA downloads, sign-ins, decryption

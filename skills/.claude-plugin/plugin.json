@@ -1,6 +1,6 @@
 {
   "name": "ipsw",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Apple firmware and binary reverse engineering with the ipsw CLI",
   "author": {
     "name": "blacktop",

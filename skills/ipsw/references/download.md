@@ -204,6 +204,8 @@ ipsw download keys --device "$DEVICE" --build <BUILD>  # legacy firmware keys (t
 - `download pcc` without `--latest`/an index plus `--urls`/`--info` opens a picker. Its `OS`
   asset URL works with `info --remote` and `extract --remote --kernel --device <ComputeModule…>`.
 
+App Store and TestFlight apps (`download ipa`, `download testflight`) are in `apps.md`.
+
 Version-specific differences (exit codes, prompts) in 3.1.725 and earlier are listed in SKILL.md
 under "Older releases".
 
