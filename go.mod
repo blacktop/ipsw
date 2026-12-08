@@ -25,7 +25,7 @@ require (
 	github.com/blacktop/go-apfs v1.0.34
 	github.com/blacktop/go-download v0.2.8
 	github.com/blacktop/go-dwarf v1.1.0
-	github.com/blacktop/go-macho v1.1.299
+	github.com/blacktop/go-macho v1.1.300
 	github.com/blacktop/go-plist v1.0.2
 	github.com/blacktop/go-termimg v0.1.26
 	github.com/blacktop/lzfse-cgo v1.3.0
@@ -87,7 +87,7 @@ require (
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0
-	google.golang.org/genai v1.80.0
+	google.golang.org/genai v1.81.0
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
 	gorm.io/driver/postgres v1.6.3
