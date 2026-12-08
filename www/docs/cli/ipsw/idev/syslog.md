@@ -10,6 +10,14 @@ description: Dump syslog lines
 
 Dump syslog lines
 
+### Synopsis
+
+Dump syslog lines
+
+Lines are streamed as the device logs them. The device stamps each line in its
+own time zone, so the stamps are converted to this host's time zone. Lines the
+device replays from before the command started are printed as they arrive.
+
 ```
 ipsw idev syslog [flags]
 ```
@@ -18,7 +26,7 @@ ipsw idev syslog [flags]
 
 ```
   -h, --help[=true|false]   help for syslog
-  -t, --timeout uint        Log timeout in seconds
+  -t, --timeout uint        Stop after this many seconds (0 runs until interrupted)
 ```
 
 ### Options inherited from parent commands

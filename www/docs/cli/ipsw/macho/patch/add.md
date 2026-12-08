@@ -27,7 +27,7 @@ ipsw macho patch add <MACHO> <LC> <LC_FIELDS...> [flags]
   -h, --help[=true|false]        help for add
   -o, --output string            Output new file
   -f, --overwrite[=true|false]   Overwrite file
-  -s, --re-sign[=true|false]     Ad-hoc sign file
+  -s, --re-sign[=true|false]     Ad-hoc sign file (an unsigned MachO gets its file name as identifier)
 ```
 
 ### Options inherited from parent commands

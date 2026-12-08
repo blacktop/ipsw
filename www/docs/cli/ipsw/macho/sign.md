@@ -10,6 +10,15 @@ description: Codesign a MachO
 
 Codesign a MachO
 
+### Synopsis
+
+Codesign a MachO
+
+Re-signing a MachO that already has a signature keeps what is not given on the
+command line: without --ent its XML and DER entitlements are carried over
+unchanged, and without --id/--team its identifier and team ID are kept.
+An unsigned MachO signed without --id gets its file name as identifier.
+
 ```
 ipsw macho sign <MACHO> [flags]
 ```
