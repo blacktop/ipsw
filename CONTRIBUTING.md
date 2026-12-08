@@ -42,7 +42,7 @@ Please read the full [AI Usage Policy](AI_POLICY.md) before opening an issue or 
 
 Prerequisites:
 
-- [Go 1.26+](https://go.dev/doc/install)
+- [Go 1.27+](https://go.dev/doc/install)
 
 Other things you might need to run the tests:
 

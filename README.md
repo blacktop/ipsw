@@ -178,7 +178,7 @@ When reporting a bug, include `ipsw version`, the command you ran, and the relev
 
 ## Build and contribute
 
-Building from source requires Go 1.26 or later and a C toolchain for CGO:
+Building from source requires Go 1.27 or later and a C toolchain for CGO:
 
 ```sh
 git clone https://github.com/blacktop/ipsw.git

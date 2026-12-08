@@ -9,7 +9,7 @@ hide_table_of_contents: true
 
 ## Requirements {#requirements}
 
-- [Golang](https://go.dev/dl/) *1.22+*
+- [Golang](https://go.dev/dl/) *1.27+*
 
 ```mdx-code-block
 import Tabs from '@theme/Tabs';
