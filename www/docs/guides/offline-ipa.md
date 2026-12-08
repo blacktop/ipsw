@@ -150,7 +150,7 @@ The decryption errors are short on purpose: they name no path and no account.
 | `IPA's license format is not supported by this version of ipsw` | Update `ipsw`. If the latest release prints it, open an issue with the app's name and version. |
 | `the app's binaries could not be decrypted` or `the decrypted app failed its final check` | Nothing was written. Open an issue with the message and the app's name and version. |
 | `output location was rejected` | The directory that will contain the output must be a real directory, owned by you and not writable by your group or by others. On macOS `/tmp` and `/var` are symbolic links, so `--output /tmp/result` is refused; a directory you created inside `/tmp` works as the parent. |
-| `input IPA was rejected` | The IPA must be a regular file, not a symbolic link, and no larger than 4 GiB. |
+| `input IPA was rejected` | The IPA must be a regular file, not a symbolic link, and no larger than 1 TiB. |
 | `authorization access or file permissions were rejected` | The authorization file needs mode `0600` and its directory mode `0700`, exactly. Neither may be a symbolic link. |
 | `offline operation could not read or write its files` | The IPA, the authorization file or the directory that will contain the output is missing. |
 | `platform or input format is not supported` | This version of `ipsw` cannot read the authorization file. Update `ipsw` on both machines and export the file again. `export-auth` reports it on Linux. |

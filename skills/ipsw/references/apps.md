@@ -143,7 +143,7 @@ Decryption errors name no path or account on purpose. The common ones:
 | `matching license record was not found` | Export again on a Mac signed in to the App Store with the Apple ID that owns the app; if that Mac never downloaded an iPhone/iPad app with it, download one first |
 | `authorization access or file permissions were rejected` | Authorization file mode `0600`, its directory `0700`, neither a symlink |
 | `output location was rejected` | Use an output directory inside a real, private directory (not `/tmp/x` on macOS) |
-| `input IPA was rejected` | The IPA must be a regular file, not a symlink, at most 4 GiB |
+| `input IPA was rejected` | The IPA must be a regular file, not a symlink, at most 1 TiB |
 | `Some of this app's binaries are in an older format and were left encrypted` | The IPA was written; those binaries stay encrypted |
 | `Apple did not accept the Apple ID or password` | The user checks both and signs in again; the saved sign-in is unchanged |
 | `authorization export requires an interactive terminal for sudo approval` | The user runs `export-auth` in their own terminal |

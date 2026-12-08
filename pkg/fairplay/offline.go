@@ -38,7 +38,7 @@ var (
 	// ErrOfflineInputRejected reports ABI status 20: the IPA is a symbolic link,
 	// is not a regular file, or is larger than the engine accepts.
 	ErrOfflineInputRejected = errors.New("input IPA was rejected: " +
-		"it must be a regular file, not a symbolic link, and no larger than 4 GiB")
+		"it must be a regular file, not a symbolic link, and no larger than 1 TiB")
 	// ErrOfflinePanic reports ABI status 7. The caller must retire the process
 	// without retrying; an opaque panic payload is quarantined until exit.
 	ErrOfflinePanic  = errors.New("offline decryption encountered an internal failure")
