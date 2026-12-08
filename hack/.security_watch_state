@@ -6523,8 +6523,8 @@
     },
     "149037": {
       "name": "watchOS 27",
-      "etag": "\"26442-65ec46972dc00\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:36 GMT",
+      "etag": "\"26442-65ec469545780\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:34 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -13004,8 +13004,8 @@
     },
     "149043": {
       "name": "macOS Sequoia 15.8",
-      "etag": "\"40f1d-65ec468e987c0\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:27 GMT",
+      "etag": "\"40f1d-65ec468f8ca00\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:28 GMT",
       "vulnerabilities": {
         "CVE-2019-5598": {
           "component": "Kernel",
