@@ -113,6 +113,7 @@ func TestPluginManifestVersionsMatchSkill(t *testing.T) {
 	for _, manifest := range []string{
 		"../../skills/.claude-plugin/plugin.json",
 		"../../skills/.codex-plugin/plugin.json",
+		"../../skills/.antigravity-plugin/plugin.json",
 	} {
 		data, err := os.ReadFile(manifest)
 		if err != nil {
