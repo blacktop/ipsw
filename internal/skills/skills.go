@@ -23,7 +23,7 @@ THE SOFTWARE.
 // Package skills embeds the ipsw agent skill and installs it into an agent's skills directory.
 //
 // The skill's source lives in skills/ipsw at the repository root, where npx skills and the
-// Claude Code and Codex plugin marketplaces also read it. The binary embeds ipsw.zip, a
+// Claude Code, Codex, and Antigravity plugins also read it. The binary embeds ipsw.zip, a
 // deflate-compressed copy that `go generate ./internal/skills` rebuilds; a test fails when the
 // two disagree.
 package skills

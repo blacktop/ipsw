@@ -132,6 +132,49 @@ func TestPluginManifestVersionsMatchSkill(t *testing.T) {
 	}
 }
 
+func TestAntigravityPluginManifest(t *testing.T) {
+	const manifestPath = "../../skills/.antigravity-plugin/plugin.json"
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plugin struct {
+		Schema           string   `json:"$schema"`
+		Name             string   `json:"name"`
+		DisplayName      string   `json:"displayName"`
+		Description      string   `json:"description"`
+		SuggestedPrompts []string `json:"suggestedPrompts"`
+		Skills           string   `json:"skills"`
+	}
+	if err := json.Unmarshal(data, &plugin); err != nil {
+		t.Fatalf("parse %s: %v", manifestPath, err)
+	}
+	if plugin.Schema != "https://antigravity.google/schemas/v1/plugin.json" {
+		t.Errorf("$schema = %q, want official Antigravity v1 plugin schema", plugin.Schema)
+	}
+	if plugin.Name != Name {
+		t.Errorf("name = %q, want %q", plugin.Name, Name)
+	}
+	if plugin.DisplayName == "" {
+		t.Error("displayName is empty")
+	}
+	if plugin.Description == "" {
+		t.Error("description is empty")
+	}
+	if len(plugin.SuggestedPrompts) == 0 || len(plugin.SuggestedPrompts) > 3 {
+		t.Errorf("len(suggestedPrompts) = %d, want 1..3", len(plugin.SuggestedPrompts))
+	}
+	for i, prompt := range plugin.SuggestedPrompts {
+		if strings.TrimSpace(prompt) == "" {
+			t.Errorf("suggestedPrompts[%d] is blank", i)
+		}
+	}
+	skillMD := filepath.Join("../../skills", plugin.Skills, "SKILL.md")
+	if _, err := os.Stat(skillMD); err != nil {
+		t.Errorf("skills path %q does not contain SKILL.md (%s): %v", plugin.Skills, skillMD, err)
+	}
+}
+
 func TestEmbeddedSkillName(t *testing.T) {
 	skillMD, err := fs.ReadFile(embeddedFS(t), "SKILL.md")
 	if err != nil {

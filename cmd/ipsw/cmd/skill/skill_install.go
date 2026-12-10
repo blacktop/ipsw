@@ -34,19 +34,20 @@ import (
 )
 
 const (
-	agentAgents = "agents"
-	agentClaude = "claude"
+	agentAgents      = "agents"
+	agentClaude      = "claude"
+	agentAntigravity = "antigravity"
 )
 
 func init() {
 	SkillCmd.AddCommand(skillInstallCmd)
 
 	skillInstallCmd.Flags().StringP("agent", "a", agentAgents,
-		"Agent whose skills directory to install into (agents, claude)")
+		"Agent whose skills directory to install into (agents, claude, antigravity)")
 	skillInstallCmd.Flags().BoolP("local", "l", false,
 		"Install into the current folder instead of your home directory")
 	cobra.CheckErr(skillInstallCmd.RegisterFlagCompletionFunc("agent",
-		cobra.FixedCompletions([]string{agentAgents, agentClaude}, cobra.ShellCompDirectiveNoFileComp)))
+		cobra.FixedCompletions([]string{agentAgents, agentClaude, agentAntigravity}, cobra.ShellCompDirectiveNoFileComp)))
 
 	cobra.CheckErr(viper.BindPFlag("skill.install.agent", skillInstallCmd.Flags().Lookup("agent")))
 	cobra.CheckErr(viper.BindPFlag("skill.install.local", skillInstallCmd.Flags().Lookup("local")))
@@ -61,13 +62,15 @@ var skillInstallCmd = &cobra.Command{
 
 		By default the skill is written to ~/.agents/skills/ipsw, where Codex and other agents
 		that follow the .agents/skills convention look for skills. Use --agent claude for
-		Claude Code (~/.claude/skills/ipsw, or $CLAUDE_CONFIG_DIR/skills/ipsw when set).
+		Claude Code (~/.claude/skills/ipsw, or $CLAUDE_CONFIG_DIR/skills/ipsw when set), or
+		--agent antigravity for Antigravity (~/.gemini/config/skills/ipsw).
 
 		With --local the skill goes into the current folder (./.agents/skills/ipsw or
 		./.claude/skills/ipsw) so it applies only to that project.
 
 		Re-run after upgrading ipsw to refresh the skill; an existing copy is replaced. If you
-		also installed the skill as a Claude Code or Codex plugin, the agent loads it twice.
+		also installed the skill as a Claude Code, Codex, or Antigravity plugin, the agent loads
+		it twice.
 	`),
 	Example: heredoc.Doc(`
 		# Install for Codex and other agents that read ~/.agents/skills
@@ -75,6 +78,9 @@ var skillInstallCmd = &cobra.Command{
 
 		# Install for Claude Code
 		❯ ipsw skill install --agent claude
+
+		# Install for Antigravity
+		❯ ipsw skill install --agent antigravity
 
 		# Install into the current project for Claude Code
 		❯ ipsw skill install --agent claude --local`),
@@ -110,8 +116,14 @@ func resolveSkillsDir(agent string, local bool) (string, error) {
 			return filepath.Join(dir, "skills"), nil
 		}
 		configDir = ".claude"
+	case agentAntigravity:
+		if local {
+			configDir = ".agents"
+		} else {
+			configDir = filepath.Join(".gemini", "config")
+		}
 	default:
-		return "", fmt.Errorf("unknown --agent %q: use %q or %q", agent, agentAgents, agentClaude)
+		return "", fmt.Errorf("unknown --agent %q: use %q, %q, or %q", agent, agentAgents, agentClaude, agentAntigravity)
 	}
 	if local {
 		dir, err := filepath.Abs(filepath.Join(configDir, "skills"))

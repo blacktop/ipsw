@@ -35,6 +35,12 @@ func TestResolveSkillsDir(t *testing.T) {
 			filepath.Join(cwd, ".claude", "skills")},
 		{"agents ignores claude config dir", agentAgents, false, claudeConfig,
 			filepath.Join(home, ".agents", "skills")},
+		{"antigravity home", agentAntigravity, false, "",
+			filepath.Join(home, ".gemini", "config", "skills")},
+		{"antigravity local", agentAntigravity, true, "",
+			filepath.Join(cwd, ".agents", "skills")},
+		{"antigravity ignores claude config dir", agentAntigravity, false, claudeConfig,
+			filepath.Join(home, ".gemini", "config", "skills")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -51,7 +57,7 @@ func TestResolveSkillsDir(t *testing.T) {
 }
 
 func TestResolveSkillsDirRejectsUnknownAgent(t *testing.T) {
-	for _, agent := range []string{"", "codex", "Claude"} {
+	for _, agent := range []string{"", "codex", "Claude", "Antigravity"} {
 		_, err := resolveSkillsDir(agent, false)
 		if err == nil || !strings.Contains(err.Error(), "unknown --agent") {
 			t.Errorf("resolveSkillsDir(%q) error = %v, want unknown --agent", agent, err)

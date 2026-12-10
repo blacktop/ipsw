@@ -25,9 +25,10 @@ ipsw ships with an agent skill for Claude Code, Codex, Antigravity, and other ag
 [Install the ipsw CLI](#install), then install the skill bundled with it:
 
 ```sh
-ipsw skill install                 # ~/.agents/skills (Codex and other agents)
-ipsw skill install --agent claude  # Claude Code
-ipsw skill install --local         # only the current project
+ipsw skill install                      # ~/.agents/skills (Codex and other agents)
+ipsw skill install --agent claude       # Claude Code
+ipsw skill install --agent antigravity  # Antigravity
+ipsw skill install --local              # only the current project
 ```
 
 Re-run it after upgrading ipsw so the skill matches your binary.
@@ -46,10 +47,8 @@ claude plugin install ipsw@ipsw
 codex plugin marketplace add blacktop/ipsw --sparse .claude-plugin --sparse skills
 codex plugin add ipsw@ipsw
 
-# Antigravity plugin (agy installs from a local folder)
-git clone --depth 1 --filter=blob:none --sparse https://github.com/blacktop/ipsw
-git -C ipsw sparse-checkout set skills
-agy plugin install ipsw/skills
+# Antigravity plugin
+agy plugin install https://github.com/blacktop/ipsw/tree/master/skills
 ```
 
 The `--sparse` paths fetch only the skill instead of the whole repository. Pick one install method per agent: installing the skill twice, say as a plugin and with `ipsw skill install`, makes the agent load it twice.

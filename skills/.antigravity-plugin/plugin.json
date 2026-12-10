@@ -1,7 +1,14 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "ipsw",
+  "displayName": "ipsw",
   "version": "2.2.0",
   "description": "Apple firmware and binary reverse engineering with the ipsw CLI",
+  "suggestedPrompts": [
+    "What's in the latest iPhone IPSW's exclave bundle?",
+    "Diff SpringBoardServices' ObjC API between two caches",
+    "Symbolicate this panic log against its firmware"
+  ],
   "author": {
     "name": "blacktop",
     "url": "https://github.com/blacktop"
