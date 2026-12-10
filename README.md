@@ -20,7 +20,7 @@
 
 ## Use ipsw with an AI agent
 
-ipsw ships with an agent skill for Claude Code, Codex, and other agents that support skills. It gives the agent command references and workflows for firmware extraction, binary analysis, and Apple platform research. The skill lives in [`skills/ipsw`](skills/ipsw) and is built into the `ipsw` binary.
+ipsw ships with an agent skill for Claude Code, Codex, Antigravity, and other agents that support skills. It gives the agent command references and workflows for firmware extraction, binary analysis, and Apple platform research. The skill lives in [`skills/ipsw`](skills/ipsw) and is built into the `ipsw` binary.
 
 [Install the ipsw CLI](#install), then install the skill bundled with it:
 
@@ -45,6 +45,11 @@ claude plugin install ipsw@ipsw
 # Codex plugin
 codex plugin marketplace add blacktop/ipsw --sparse .claude-plugin --sparse skills
 codex plugin add ipsw@ipsw
+
+# Antigravity plugin (agy installs from a local folder)
+git clone --depth 1 --filter=blob:none --sparse https://github.com/blacktop/ipsw
+git -C ipsw sparse-checkout set skills
+agy plugin install ipsw/skills
 ```
 
 The `--sparse` paths fetch only the skill instead of the whole repository. Pick one install method per agent: installing the skill twice, say as a plugin and with `ipsw skill install`, makes the agent load it twice.
