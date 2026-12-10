@@ -164,11 +164,52 @@ func TestGrandSlamTrustedDeviceChallengeAndValidation(t *testing.T) {
 	if err := client.SubmitTwoFactor(context.Background(), challenge, " \x1b[200~012\u00a0345\x1b[201~\r\n"); err != nil {
 		t.Fatal(err)
 	}
-	if server.requests != 4 {
-		t.Fatalf("requests = %d, want 4", server.requests)
+	if server.requests != 5 {
+		t.Fatalf("requests = %d, want 5", server.requests)
 	}
 	if strings.Contains(challenge.Error(), "synthetic-idms") {
 		t.Fatal("challenge error exposed a token")
+	}
+}
+
+func TestGrandSlamLoginRefusesOnlySecurityKeyAccounts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		options []byte
+		want    string // text of the refusal; empty when the code flow must go ahead
+	}{
+		"challenge and names":    {[]byte(`{"fsaChallenge":{"challenge":"AQID","rpId":"apple.com","allowedCredentials":"EQI,AwQ"},"keyNames":["desk key","spare key"]}`), "desk key"},
+		"challenge only":         {[]byte(`{"fsaChallenge":{"challenge":"AQID","rpId":"apple.com","keyHandles":["EQI"]}}`), "security key"},
+		"names in another shape": {[]byte(`{"fsaChallenge":{"challenge":"AQID"},"keyNames":[{"name":"desk key"}]}`), "security key"},
+		"lookup fails":           {nil, ""},
+		"reply is HTML":          {[]byte("<html><body>verify</body></html>"), ""},
+		"no key in reply":        {[]byte(`{"trustedPhoneNumbers":[{"id":1}],"fsaChallenge":null,"keyNames":[]}`), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newGrandSlamTestServer(t, "s2k", "2fa")
+			server.authOptions = tc.options
+			client, err := NewGrandSlamClient(&http.Client{Transport: server}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = client.Login(context.Background(), "synthetic@example.test", "synthetic-password")
+
+			if tc.want == "" {
+				if _, ok := errors.AsType[*GrandSlamChallenge](err); !ok {
+					t.Fatalf("Login = %v, want the trusted-device challenge", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrGrandSlamSecurityKeyRequired) || errors.Is(err, ErrGrandSlamUnavailable) {
+				t.Fatalf("Login = %v, want the security key refusal", err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not contain %q", err, tc.want)
+			}
+			if strings.Contains(err.Error(), "synthetic-idms") || strings.Contains(err.Error(), "AQID") {
+				t.Errorf("error %q exposed a token or the challenge", err)
+			}
+		})
 	}
 }
 
@@ -354,9 +395,11 @@ func grandSlamBinaryFixture(objects [][]byte) []byte {
 }
 
 type grandSlamTestServer struct {
-	t                         *testing.T
-	protocol, mode            string
-	requests                  int
+	t              *testing.T
+	protocol, mode string
+	requests       int
+	// authOptions answers the second-step options lookup; nil fails it.
+	authOptions               []byte
 	salt, b, key, m1, m2      []byte
 	verifier, secret, modulus *big.Int
 }
@@ -389,11 +432,20 @@ func newGrandSlamTestServer(t *testing.T, protocol, mode string) *grandSlamTestS
 	b := new(big.Int).SetBytes(bytes.Repeat([]byte{9}, 32))
 	public := new(big.Int).Add(new(big.Int).Mul(k, v), new(big.Int).Exp(g, b, n))
 	public.Mod(public, n)
-	return &grandSlamTestServer{t: t, protocol: protocol, mode: mode, salt: salt, b: public.Bytes(), verifier: v, secret: b, modulus: n}
+	return &grandSlamTestServer{t: t, protocol: protocol, mode: mode, authOptions: []byte(`{"trustedDeviceCount":1}`), salt: salt, b: public.Bytes(), verifier: v, secret: b, modulus: n}
 }
 
 func (s *grandSlamTestServer) RoundTrip(request *http.Request) (*http.Response, error) {
 	s.requests++
+	if request.URL.String() == grandSlamAuthOptions {
+		if request.Method != http.MethodGet || request.Header.Get("Accept") != "application/json" || request.Header.Get("X-Apple-Identity-Token") == "" {
+			s.t.Fatal("incorrect second-step options request")
+		}
+		if s.authOptions == nil {
+			return &http.Response{StatusCode: http.StatusInternalServerError, Header: make(http.Header), Body: http.NoBody, Request: request}, nil
+		}
+		return grandSlamRawResponse(request, s.authOptions), nil
+	}
 	if request.URL.String() == grandSlamTrustedDevice || request.URL.String() == grandSlamValidate {
 		if request.Method != http.MethodGet || request.Header.Get("X-Apple-Identity-Token") != base64.StdEncoding.EncodeToString([]byte("synthetic-adsid:synthetic-idms")) || request.Header.Get("User-Agent") != "Xcode" {
 			s.t.Fatal("incorrect 2FA request")
@@ -519,5 +571,9 @@ func grandSlamTestResponse(t *testing.T, request *http.Request, value map[string
 	if err != nil {
 		t.Fatal(err)
 	}
+	return grandSlamRawResponse(request, body)
+}
+
+func grandSlamRawResponse(request *http.Request, body []byte) *http.Response {
 	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Request: request}
 }

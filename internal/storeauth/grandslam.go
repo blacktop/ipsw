@@ -10,6 +10,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 
 const (
 	grandSlamEndpoint       = "https://gsa.apple.com/grandslam/GsService2"
+	grandSlamAuthOptions    = "https://gsa.apple.com/auth"
 	grandSlamTrustedDevice  = "https://gsa.apple.com/auth/verify/trusteddevice"
 	grandSlamValidate       = "https://gsa.apple.com/grandslam/GsService2/validate"
 	grandSlamContentType    = "text/x-xml-plist"
@@ -35,6 +37,8 @@ const (
 	grandSlamPlistNodeLimit = 16_384
 	grandSlamPlistDepth     = 32
 	grandSlamTimeout        = 30 * time.Second
+	// The options lookup only improves an error message, so it gets less time.
+	grandSlamOptionsTimeout = 10 * time.Second
 )
 
 var (
@@ -48,6 +52,10 @@ var (
 	// step is neither a trusted-device code nor SMS.
 	ErrGrandSlamUnsupportedSecondFactor = errors.New("this Apple ID uses a sign-in step ipsw does not support yet, " +
 		"such as a security key")
+	// ErrGrandSlamSecurityKeyRequired marks an account Apple asks to sign in
+	// with a security key.
+	ErrGrandSlamSecurityKeyRequired = errors.New("this Apple ID signs in with a security key, " +
+		"which ipsw does not support yet")
 )
 
 // GrandSlamSession contains only the tokens and account facts needed by the
@@ -204,7 +212,12 @@ func (c *GrandSlamClient) Login(ctx context.Context, email, password string) (se
 		return nil, err
 	}
 	if status["au"] == "trustedDeviceSecondaryAuth" {
-		return nil, &GrandSlamChallenge{ADSID: adsid, IDMSToken: idms}
+		challenge := &GrandSlamChallenge{ADSID: adsid, IDMSToken: idms}
+		// Apple answers a security-key account with this same step.
+		if err := c.refuseSecurityKey(ctx, challenge); err != nil {
+			return nil, err
+		}
+		return nil, challenge
 	}
 	tokens, _ := spd["t"].(map[string]any)
 	petToken, _ := tokens["com.apple.gs.idms.pet"].(map[string]any)
@@ -246,6 +259,44 @@ func (c *GrandSlamClient) TriggerTwoFactor(ctx context.Context, challenge *Grand
 	}
 	_, err = c.request(ctx, http.MethodGet, grandSlamTrustedDevice, headers, nil)
 	return err
+}
+
+// refuseSecurityKey reads the account's second-step options and returns
+// ErrGrandSlamSecurityKeyRequired when they hold a security-key challenge.
+// Apple sends such an account no code, so asking for one could never succeed.
+// The lookup is advisory: only that challenge stops the sign-in, so a failed
+// or slow request, or a reply in another shape, leaves the code flow as it was.
+func (c *GrandSlamClient) refuseSecurityKey(ctx context.Context, challenge *GrandSlamChallenge) error {
+	headers, err := c.twoFactorHeaders(challenge)
+	if err != nil {
+		return err
+	}
+	headers.Set("Accept", "application/json")
+	lookup, cancel := context.WithTimeout(ctx, grandSlamOptionsTimeout)
+	defer cancel()
+	body, err := c.request(lookup, http.MethodGet, grandSlamAuthOptions, headers, nil)
+	if err != nil {
+		return ctx.Err()
+	}
+	var options map[string]any
+	if err := json.Unmarshal(body, &options); err != nil {
+		return nil
+	}
+	var names []string
+	list, _ := options["keyNames"].([]any)
+	for _, item := range list {
+		if name, ok := item.(string); ok {
+			names = append(names, name)
+		}
+	}
+	if len(names) > 0 {
+		return fmt.Errorf("%w (registered keys: %.64q)", ErrGrandSlamSecurityKeyRequired, names)
+	}
+	fsa := options["fsaChallenge"]
+	if fields, isMap := fsa.(map[string]any); fsa == nil || isMap && len(fields) == 0 {
+		return nil
+	}
+	return ErrGrandSlamSecurityKeyRequired
 }
 
 // SubmitTwoFactor marks the trusted device as verified. Call Login again to
