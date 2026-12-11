@@ -26,7 +26,7 @@ func FuzzAPFSPartition(f *testing.F) {
 	le.PutUint64(image[2*512+40:], 3)
 	f.Add(image)
 	f.Fuzz(func(t *testing.T, data []byte) {
-		source, size, err := apfsPartition(bytes.NewReader(data), int64(len(data)))
+		source, size, err := APFSPartition(bytes.NewReader(data), int64(len(data)))
 		if err != nil {
 			return
 		}

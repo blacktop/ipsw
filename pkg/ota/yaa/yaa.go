@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -164,6 +165,15 @@ func (e *Entry) Read(out []byte) (int, error) {
 		out = out[:e.Size]
 	}
 	return (*e.r).Read(out)
+}
+
+// Section returns the entry's stored bytes for random access, without loading
+// them. ok is false when the entry has no data to read in place.
+func (e *Entry) Section() (section *io.SectionReader, ok bool) {
+	if e.r == nil || e.Size > math.MaxInt64 {
+		return nil, false
+	}
+	return io.NewSectionReader(readerAt(*e.r), e.fileOffset, int64(e.Size)), true
 }
 
 func DecodeEntry(r *bytes.Reader) (*Entry, error) {

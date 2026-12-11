@@ -263,14 +263,14 @@ func TestRangedRejectsDeflatedDMG(t *testing.T) {
 func TestAPFSPartition(t *testing.T) {
 	le := binary.LittleEndian
 	image := make([]byte, 64*512)
-	if source, size, err := apfsPartition(bytes.NewReader(image), int64(len(image))); err != nil || size != int64(len(image)) || source == nil {
+	if source, size, err := APFSPartition(bytes.NewReader(image), int64(len(image))); err != nil || size != int64(len(image)) || source == nil {
 		t.Fatalf("naked container: %d %v", size, err)
 	}
 	copy(image[512:], "EFI PART")
 	le.PutUint64(image[512+72:], 2)   // entries start LBA
 	le.PutUint32(image[512+80:], 4)   // entry count
 	le.PutUint32(image[512+84:], 128) // entry size
-	if _, _, err := apfsPartition(bytes.NewReader(image), int64(len(image))); err == nil || !strings.Contains(err.Error(), "no APFS partition") {
+	if _, _, err := APFSPartition(bytes.NewReader(image), int64(len(image))); err == nil || !strings.Contains(err.Error(), "no APFS partition") {
 		t.Fatalf("empty table: %v", err)
 	}
 	entry := image[2*512+128:] // second entry; the first stays unused
@@ -278,7 +278,7 @@ func TestAPFSPartition(t *testing.T) {
 	le.PutUint64(entry[32:], 8)
 	le.PutUint64(entry[40:], 15)
 	copy(image[8*512:], "partition")
-	source, size, err := apfsPartition(bytes.NewReader(image), int64(len(image)))
+	source, size, err := APFSPartition(bytes.NewReader(image), int64(len(image)))
 	if err != nil || size != 8*512 {
 		t.Fatalf("partition: %d %v", size, err)
 	}
@@ -287,7 +287,7 @@ func TestAPFSPartition(t *testing.T) {
 		t.Fatalf("partition data: %q %v", got, err)
 	}
 	le.PutUint64(entry[40:], 64) // ends past the image
-	if _, _, err := apfsPartition(bytes.NewReader(image), int64(len(image))); err == nil {
+	if _, _, err := APFSPartition(bytes.NewReader(image), int64(len(image))); err == nil {
 		t.Fatal("accepted out-of-bounds partition")
 	}
 }

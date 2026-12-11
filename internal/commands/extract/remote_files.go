@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -98,7 +99,7 @@ func extractRemoteDMGRanged(c *Config, zr *zip.Reader, name, destination, pemDB 
 			size = int64(image.GetSize())
 		}
 	}
-	source, size, err = apfsPartition(source, size)
+	source, size, err = APFSPartition(source, size)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +148,7 @@ func extractRemoteDMGRanged(c *Config, zr *zip.Reader, name, destination, pemDB 
 			if err != nil {
 				return fmt.Errorf("open %s: %w", relative, err)
 			}
-			if err := writeRangedFile(root, relative, file); err != nil {
+			if err := WriteFile(root, relative, file.Mode, file.Size, io.NewSectionReader(file, 0, file.Size)); err != nil {
 				return err
 			}
 			artifacts = append(artifacts, filepath.Join(destination, filepath.FromSlash(relative)))
@@ -163,9 +164,9 @@ func extractRemoteDMGRanged(c *Config, zr *zip.Reader, name, destination, pemDB 
 // no reachable directory is nested deeper than this.
 const maxRangedDepth = 512
 
-// apfsPartition narrows a GPT image to its APFS partition; a naked APFS
+// APFSPartition narrows a GPT image to its APFS partition; a naked APFS
 // container is returned unchanged.
-func apfsPartition(source io.ReaderAt, size int64) (io.ReaderAt, int64, error) {
+func APFSPartition(source io.ReaderAt, size int64) (io.ReaderAt, int64, error) {
 	var header gpt.Header
 	if err := binary.Read(io.NewSectionReader(source, gpt.SectorSize, gpt.SectorSize), binary.LittleEndian, &header); err != nil {
 		return nil, 0, err
@@ -201,16 +202,18 @@ func apfsPartition(source io.ReaderAt, size int64) (io.ReaderAt, int64, error) {
 
 const rangedCopyBuffer = 4 << 20
 
+// WriteFile publishes the size bytes of in as name below root, with the
+// permission bits of perm, or 0644 when it has none.
+//
 // os.Root confines the temporary file and the rename, including pre-existing
 // symlinks in the destination. A partially decoded file is never published.
-// The output carries the image's permission bits, not its setuid, setgid or
-// sticky bits.
-func writeRangedFile(root *os.Root, name string, file *apfs.File) error {
+// The output never carries setuid, setgid or sticky bits.
+func WriteFile(root *os.Root, name string, perm fs.FileMode, size int64, in io.Reader) error {
 	name = filepath.FromSlash(name)
 	if err := root.MkdirAll(filepath.Dir(name), 0755); err != nil {
 		return err
 	}
-	perm := file.Mode.Perm()
+	perm = perm.Perm()
 	if perm == 0 {
 		perm = 0644
 	}
@@ -222,9 +225,9 @@ func writeRangedFile(root *os.Root, name string, file *apfs.File) error {
 		}
 		// A large buffer lets contiguous extents reach the range reader as single
 		// requests. The wrapper hides os.File's ReadFrom, which copies in 32 KiB steps.
-		buffer := make([]byte, max(1, min(file.Size, rangedCopyBuffer)))
-		written, err := io.CopyBuffer(struct{ io.Writer }{output}, io.NewSectionReader(file, 0, file.Size), buffer)
-		if err == nil && written != file.Size {
+		buffer := make([]byte, max(1, min(size, rangedCopyBuffer)))
+		written, err := io.CopyBuffer(struct{ io.Writer }{output}, in, buffer)
+		if err == nil && written != size {
 			err = io.ErrUnexpectedEOF
 		}
 		return err

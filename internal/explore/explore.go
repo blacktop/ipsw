@@ -1,0 +1,391 @@
+// Package explore presents firmware files as one tree. An IPSW, an OTA, a disk
+// image, an installer package and the archives nested inside them are all
+// folders: entering a file opens it in place, without mounting it or unpacking
+// it to disk. The same tree works over a local file and over a URL.
+package explore
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/blacktop/ipsw/internal/commands/extract"
+	"github.com/blacktop/ipsw/internal/download"
+)
+
+// Kind is what an entry is in the tree.
+type Kind uint8
+
+const (
+	File Kind = iota
+	Folder
+	Link
+)
+
+// Entry is one row of a folder.
+type Entry struct {
+	Name    string
+	Kind    Kind
+	Size    int64 // -1 when the folder listing does not carry it; see Session.Head
+	Mode    fs.FileMode
+	ModTime time.Time
+	Link    string
+
+	ref any
+}
+
+// Content is the bytes of a file entry.
+type Content struct {
+	io.ReaderAt
+	Size int64
+	// Stream reads from the start. It is set when the source is sequential,
+	// where ReaderAt has to keep a copy of what it has read.
+	Stream func() (io.ReadCloser, error)
+
+	closer io.Closer
+}
+
+// close releases what opening the content took. A content an archive was
+// opened from stays open until the session closes.
+func (c *Content) close() error {
+	if c.closer == nil {
+		return nil
+	}
+	return c.closer.Close()
+}
+
+type closeFunc func() error
+
+func (f closeFunc) Close() error { return f() }
+
+func (c *Content) stream() (io.ReadCloser, error) {
+	if c.Stream != nil {
+		return c.Stream()
+	}
+	return io.NopCloser(io.NewSectionReader(c, 0, c.Size)), nil
+}
+
+// Dir is one folder: a real one, or the root of an opened archive.
+type Dir interface {
+	List() ([]Entry, error)
+	Enter(e Entry) (Dir, error)
+	Open(e Entry) (*Content, error)
+}
+
+// statter fills in the fields a Dir leaves out of List.
+type statter interface {
+	Stat(e Entry) (Entry, error)
+}
+
+// ErrNotArchive means a file is not a format this package can open as a folder.
+var ErrNotArchive = errors.New("not an archive or disk image")
+
+// Options carry what opening encrypted and remote files needs.
+type Options struct {
+	Proxy    string
+	Insecure bool
+	PemDB    string // AEA private-key database
+	AEAKey   string // base64 AEA symmetric key
+}
+
+// Session is one opened target. Its methods may be called from any goroutine;
+// they run one at a time, because the readers underneath share state.
+type Session struct {
+	Name   string
+	Format string
+	Root   Dir
+
+	mu      sync.Mutex
+	opts    Options
+	remote  *download.RangeReader
+	closers []io.Closer
+	tmp     string
+}
+
+// Open opens a local path or an http(s) URL.
+func Open(target string, opts Options) (*Session, error) {
+	s := &Session{opts: opts}
+	content, err := s.source(target)
+	if err != nil {
+		return nil, err
+	}
+	if s.Root, s.Format, err = s.archive(s.Name, content); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("failed to open %s: %w", s.Name, err)
+	}
+	return s, nil
+}
+
+func (s *Session) source(target string) (*Content, error) {
+	if u, err := url.Parse(target); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		remote, err := download.NewRangeReader(target, &download.RemoteConfig{Proxy: s.opts.Proxy, Insecure: s.opts.Insecure})
+		if err != nil {
+			return nil, err
+		}
+		s.remote, s.Name = remote, path.Base(u.Path)
+		return &Content{ReaderAt: remote, Size: remote.Size()}, nil
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		return nil, err
+	}
+	s.closers = append(s.closers, f)
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	s.Name = filepath.Base(target)
+	return &Content{ReaderAt: f, Size: info.Size()}, nil
+}
+
+// Close releases the target and removes the session's temp files.
+func (s *Session) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var errs []error
+	for _, c := range s.closers {
+		errs = append(errs, c.Close())
+	}
+	if s.tmp != "" {
+		errs = append(errs, os.RemoveAll(s.tmp))
+	}
+	return errors.Join(errs...)
+}
+
+// Remote reports how much of a remote target has been fetched. ok is false for
+// a local target.
+func (s *Session) Remote() (requests, fetched, total int64, ok bool) {
+	if s.remote == nil {
+		return 0, 0, 0, false
+	}
+	requests, fetched = s.remote.Stats()
+	return requests, fetched, s.remote.Size(), true
+}
+
+// List returns a folder's entries, folders first, then by name.
+func (s *Session) List(d Dir) ([]Entry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entries, err := d.List()
+	if err != nil {
+		return nil, err
+	}
+	type keyed struct {
+		folder bool
+		name   string
+		entry  Entry
+	}
+	sorted := make([]keyed, len(entries))
+	for i, e := range entries {
+		sorted[i] = keyed{e.Kind == Folder, strings.ToLower(e.Name), e}
+	}
+	slices.SortStableFunc(sorted, func(a, b keyed) int {
+		if a.folder != b.folder {
+			if a.folder {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.name, b.name)
+	})
+	for i := range sorted {
+		entries[i] = sorted[i].entry
+	}
+	return entries, nil
+}
+
+// Enter opens a folder, or a file as the archive it holds. format names the
+// archive's format and is empty for a plain folder. A file that is not an
+// archive returns ErrNotArchive.
+func (s *Session) Enter(d Dir, e Entry) (child Dir, format string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e.Kind == Folder {
+		child, err = d.Enter(e)
+		return child, "", err
+	}
+	content, err := d.Open(e)
+	if err != nil {
+		return nil, "", err
+	}
+	if child, format, err = s.archive(e.Name, content); err != nil {
+		return nil, "", errors.Join(err, content.close())
+	}
+	if content.closer != nil {
+		s.closers = append(s.closers, content.closer)
+	}
+	return child, format, nil
+}
+
+// SlowOpen reports whether reading a file in d costs far more than the file's
+// size, so a caller can wait to be asked before it reads one.
+func (s *Session) SlowOpen(d Dir) bool {
+	tree, ok := d.(*treeDir)
+	return ok && tree.slow
+}
+
+// Stat fills in an entry's mode and link target where List left them out.
+func (s *Session) Stat(d Dir, e Entry) (Entry, error) {
+	st, ok := d.(statter)
+	if !ok {
+		return e, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return st.Stat(e)
+}
+
+// Head returns up to n bytes from the start of a file, and the file's size.
+func (s *Session) Head(d Dir, e Entry, n int) ([]byte, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	content, err := d.Open(e)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer content.close()
+	head := make([]byte, max(0, min(int64(n), content.Size)))
+	read, err := content.ReadAt(head, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, 0, err
+	}
+	return head[:read], content.Size, nil
+}
+
+// maxDepth bounds Extract's recursion. macOS limits a path to 1024 bytes, so
+// no reachable folder is nested deeper than this.
+const maxDepth = 512
+
+// Extract writes a file, or a folder and everything below it, into the folder
+// dst. Links are left out. progress is called with each file's bytes as they
+// are written. It returns the number of files written.
+func (s *Session) Extract(d Dir, e Entry, dst string, progress func(n int64)) (int, error) {
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return 0, err
+	}
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	return s.extract(root, d, e, "", progress)
+}
+
+func (s *Session) extract(root *os.Root, d Dir, e Entry, rel string, progress func(int64)) (int, error) {
+	name := filepath.Join(rel, filepath.Base(filepath.FromSlash(e.Name)))
+	switch e.Kind {
+	case Link:
+		return 0, nil
+	case File:
+		return 1, s.extractFile(root, d, e, name, progress)
+	case Folder:
+	}
+	// Each level below the selection adds one separator to name.
+	if strings.Count(name, string(filepath.Separator)) > maxDepth {
+		return 0, fmt.Errorf("folder %s is nested deeper than %d levels", name, maxDepth)
+	}
+	if tree, ok := d.(*treeDir); ok && tree.bulk != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return tree.bulk(tree.node.kids[e.Name], filepath.Join(root.Name(), rel))
+	}
+	return s.extractEach(root, d, e, name, progress)
+}
+
+// extractEach writes the entries of folder e, one at a time, below name.
+func (s *Session) extractEach(root *os.Root, d Dir, e Entry, name string, progress func(int64)) (int, error) {
+	child, _, err := s.Enter(d, e)
+	if err != nil {
+		return 0, err
+	}
+	entries, err := s.List(child)
+	if err != nil {
+		return 0, err
+	}
+	if err := root.MkdirAll(name, 0o755); err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, entry := range entries {
+		n, err := s.extract(root, child, entry, name, progress)
+		count += n
+		if err != nil {
+			return count, err
+		}
+	}
+	return count, nil
+}
+
+func (s *Session) extractFile(root *os.Root, d Dir, e Entry, name string, progress func(int64)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st, ok := d.(statter); ok {
+		// The listing left out the mode; the file's own record has it.
+		stat, err := st.Stat(e)
+		if err != nil {
+			return fmt.Errorf("failed to read %s: %w", e.Name, err)
+		}
+		e = stat
+	}
+	content, err := d.Open(e)
+	if err != nil {
+		return fmt.Errorf("failed to open %s: %w", e.Name, err)
+	}
+	defer content.close()
+	in, err := content.stream()
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	return extract.WriteFile(root, name, e.Mode, content.Size, progressReader{in, progress})
+}
+
+type progressReader struct {
+	io.Reader
+	progress func(int64)
+}
+
+func (r progressReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if r.progress != nil {
+		r.progress(int64(n))
+	}
+	return n, err
+}
+
+// tempDir returns the session's temp folder, made on first use.
+func (s *Session) tempDir() (string, error) {
+	if s.tmp == "" {
+		dir, err := os.MkdirTemp("", "ipsw_explore")
+		if err != nil {
+			return "", err
+		}
+		s.tmp = dir
+	}
+	return s.tmp, nil
+}
+
+var keyInName = regexp.MustCompile(`\[([A-Za-z0-9_\-+/]{43}=)\]`)
+
+// aeaKey resolves an AEA archive's symmetric key: the caller's key, a key in
+// the file name (as OTA downloads carry), or the key its metadata points to.
+func (s *Session) aeaKey(name string, content *Content) ([]byte, error) {
+	if s.opts.AEAKey != "" {
+		return base64.StdEncoding.DecodeString(strings.TrimPrefix(s.opts.AEAKey, "base64:"))
+	}
+	if m := keyInName.FindStringSubmatch(name); m != nil {
+		return base64.StdEncoding.DecodeString(strings.NewReplacer("-", "+", "_", "/").Replace(m[1]))
+	}
+	return aeaMetadataKey(content, s.opts)
+}

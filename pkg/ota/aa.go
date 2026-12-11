@@ -1447,6 +1447,16 @@ func (r *otaReader) Read(b []byte) (n int, err error) {
 
 func (r *otaReader) Close() error { return r.rc.Close() }
 
+// Section returns the member's stored bytes for random access, without
+// loading them. ok is false for a member that has to be read from the start,
+// as in a ZIP OTA.
+func (f *File) Section() (section *io.SectionReader, ok bool) {
+	if f.entry == nil {
+		return nil, false
+	}
+	return f.entry.Section()
+}
+
 func (f *File) Open(decomp bool) (io.ReadCloser, error) {
 	var mdata [4]byte
 	var rc io.ReadCloser
