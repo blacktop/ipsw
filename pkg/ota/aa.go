@@ -710,7 +710,7 @@ func (r *Reader) checkPayloadCodec(file *File) error {
 }
 
 func (r *Reader) getPayloadFile(file *File, pattern, output string, onFile func(dst string)) (err error) {
-	tmpdir, err := r.extractPayloadToTemp(file, pattern)
+	tmpdir, err := r.extractPayloadToTemp(file, pattern, output)
 	if err != nil {
 		return err
 	}
@@ -736,13 +736,17 @@ func (r *Reader) getPayloadFile(file *File, pattern, output string, onFile func(
 }
 
 // extractPayloadToTemp unpacks the parts of a payloadv2 member matching
-// pattern into a new temp dir the caller owns.
-func (r *Reader) extractPayloadToTemp(file *File, pattern string) (string, error) {
+// pattern into a new temp dir the caller owns. The dir is made inside output,
+// so moving files out of it is a rename on one file system.
+func (r *Reader) extractPayloadToTemp(file *File, pattern, output string) (string, error) {
+	if err := os.MkdirAll(output, 0o750); err != nil {
+		return "", fmt.Errorf("failed to create dir %s: %w", output, err)
+	}
 	f, err := r.Open(file.Name(), false)
 	if err != nil {
 		return "", err
 	}
-	tmpdir, err := os.MkdirTemp("", "ota_payload_extract")
+	tmpdir, err := os.MkdirTemp(output, ".ota_payload_extract")
 	if err != nil {
 		_ = f.Close()
 		return "", err

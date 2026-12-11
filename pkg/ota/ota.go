@@ -158,8 +158,11 @@ func Parse(payload *zip.File, folder, extractPattern string) (bool, string, erro
 
 	// This is the FAST path that execs the 'aa' binary if found on macOS
 	if aaPath, err := execabs.LookPath("aa"); err == nil {
-		// make tmp folder
-		dir, err := os.MkdirTemp("", "ota_"+filepath.Base(payload.Name))
+		// make tmp folder inside folder, so moving files out of it is a rename on one file system
+		if err := os.MkdirAll(folder, 0750); err != nil {
+			return false, "", fmt.Errorf("failed to create dir %s: %v", folder, err)
+		}
+		dir, err := os.MkdirTemp(folder, ".ota_"+filepath.Base(payload.Name))
 		if err != nil {
 			return false, "", fmt.Errorf("failed to create tmp folder: %v", err)
 		}
