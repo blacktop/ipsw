@@ -657,20 +657,20 @@ func (r *Reader) extractStagedApp(file *File, appsDir string) (err error) {
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 
-	files, err := appPatchFiles(f)
+	files, size, err := appPatchFiles(f)
 	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(appDir, 0o750); err != nil {
 		return fmt.Errorf("failed to create dir %s: %w", appDir, err)
 	}
-	return aaExtractPattern(files, ".*", appDir)
+	return extractMember(files, size, ".*", appDir)
 }
 
 // appPatchFiles returns the archive of file entries inside an app_patches
-// member. The header is the magic, a zero word, and the byte lengths of the
-// directory archive and the file archive that follow it.
-func appPatchFiles(member io.Reader) (io.Reader, error) {
+// member and its length. The header is the magic, a zero word, and the byte
+// lengths of the directory archive and the file archive that follow it.
+func appPatchFiles(member io.Reader) (io.Reader, int64, error) {
 	var header struct {
 		Magic    [len(appPatchMagic)]byte
 		Reserved uint32
@@ -678,24 +678,27 @@ func appPatchFiles(member io.Reader) (io.Reader, error) {
 		FileSize uint64
 	}
 	if err := binary.Read(member, binary.LittleEndian, &header); err != nil {
-		return nil, fmt.Errorf("failed to read app patch header: %w", err)
+		return nil, 0, fmt.Errorf("failed to read app patch header: %w", err)
 	}
 	if string(header.Magic[:]) != appPatchMagic {
-		return nil, fmt.Errorf("unsupported app patch format %q", header.Magic[:])
+		return nil, 0, fmt.Errorf("unsupported app patch format %q", header.Magic[:])
 	}
 	if header.DirSize > math.MaxInt64 || header.FileSize > math.MaxInt64 {
-		return nil, fmt.Errorf("app patch section sizes out of range: %d, %d", header.DirSize, header.FileSize)
+		return nil, 0, fmt.Errorf("app patch section sizes out of range: %d, %d", header.DirSize, header.FileSize)
 	}
 	if _, err := io.CopyN(io.Discard, member, int64(header.DirSize)); err != nil {
-		return nil, fmt.Errorf("failed to skip app patch directory archive: %w", err)
+		return nil, 0, fmt.Errorf("failed to skip app patch directory archive: %w", err)
 	}
-	return io.LimitReader(member, int64(header.FileSize)), nil
+	return io.LimitReader(member, int64(header.FileSize)), int64(header.FileSize), nil
 }
 
 // checkPayloadCodec fails fast when payloadv2 members need LZRaven support the
 // host lacks. Every member of an OTA shares one codec, so callers check the
 // first instead of letting aa fail once per member.
 func (r *Reader) checkPayloadCodec(file *File) error {
+	if payloadReader != nil {
+		return nil
+	}
 	f, err := r.Open(file.Name(), false)
 	if err != nil {
 		return err
@@ -753,7 +756,7 @@ func (r *Reader) extractPayloadToTemp(file *File, pattern, output string) (strin
 	}
 	// On these paths the staging dir is abandoned, so a failed removal leaks it.
 	// Cleanup is part of the report contract, so keep both failures.
-	if err := aaExtractPattern(f, pattern, tmpdir); err != nil {
+	if err := extractMember(f, file.Size(), pattern, tmpdir); err != nil {
 		_ = f.Close()
 		return "", joinRemoveTempDir(err, file.Base(), tmpdir)
 	}
@@ -800,15 +803,12 @@ func (r *Reader) PayloadFiles(pattern string, json bool) error {
 			if err != nil {
 				return err
 			}
-			out, err := aaList(f, pattern, json)
+			err = listMember(f, file.Size(), pattern, json)
 			if closeErr := f.Close(); closeErr != nil && err == nil {
 				err = closeErr
 			}
 			if err != nil {
 				return err
-			}
-			if len(out) > 0 && out != "[]" {
-				fmt.Println(out)
 			}
 		}
 	}

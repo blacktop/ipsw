@@ -153,11 +153,33 @@ func RemoteExtract(zr *zip.Reader, extractPattern, destPath string, shouldStop f
 	return nil, fmt.Errorf("%s not found", extractPattern)
 }
 
+// aaParseExtract runs aa extract on a payload member into dir.
+func aaParseExtract(rc io.Reader, name, aaPath, extractPattern, dir string) error {
+	br := bufio.NewReader(rc)
+	header, err := br.Peek(len(lzraven.Magic))
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("failed to read %s header: %v", name, err)
+	}
+	if err := lzraven.CheckStream(header); err != nil {
+		return fmt.Errorf("failed to extract from %s: %w", name, err)
+	}
+
+	var errb bytes.Buffer
+	cmd := execabs.Command(aaPath, "extract", "-d", dir, "-include-regex", extractPattern)
+	cmd.Stdin = br
+	cmd.Stderr = &errb
+	if err := cmd.Run(); err != nil && errb.Len() != 0 {
+		return errors.New(strings.TrimRight(errb.String(), "\r\n"))
+	}
+	return nil
+}
+
 // Parse parses a ota payload file inside the zip
 func Parse(payload *zip.File, folder, extractPattern string) (bool, string, error) {
 
-	// This is the FAST path that execs the 'aa' binary if found on macOS
-	if aaPath, err := execabs.LookPath("aa"); err == nil {
+	// This is the FAST path: an in-process payload reader, or the 'aa' binary if found on macOS
+	aaPath, aaErr := execabs.LookPath("aa")
+	if payloadReader != nil || aaErr == nil {
 		// make tmp folder inside folder, so moving files out of it is a rename on one file system
 		if err := os.MkdirAll(folder, 0750); err != nil {
 			return false, "", fmt.Errorf("failed to create dir %s: %v", folder, err)
@@ -174,22 +196,11 @@ func Parse(payload *zip.File, folder, extractPattern string) (bool, string, erro
 		}
 		defer rc.Close()
 
-		br := bufio.NewReader(rc)
-		header, err := br.Peek(len(lzraven.Magic))
-		if err != nil && !errors.Is(err, io.EOF) {
-			return false, "", fmt.Errorf("failed to read %s header: %v", payload.Name, err)
-		}
-		if err := lzraven.CheckStream(header); err != nil {
-			return false, "", fmt.Errorf("failed to extract from %s: %w", payload.Name, err)
-		}
-
-		var errb bytes.Buffer
-		cmd := execabs.Command(aaPath, "extract", "-d", dir, "-include-regex", extractPattern)
-		cmd.Stdin = br
-		cmd.Stderr = &errb
-		err = cmd.Run()
-		if err != nil && errb.Len() != 0 {
-			err = errors.New(strings.TrimRight(errb.String(), "\r\n"))
+		if payloadReader != nil {
+			if err := extractMember(rc, int64(payload.UncompressedSize64), extractPattern, dir); err != nil {
+				return false, "", fmt.Errorf("failed to extract from %s: %w", payload.Name, err)
+			}
+		} else if err := aaParseExtract(rc, payload.Name, aaPath, extractPattern, dir); err != nil {
 			return false, "", err
 		}
 
