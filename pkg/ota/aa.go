@@ -719,23 +719,72 @@ func (r *Reader) getPayloadFile(file *File, pattern, output string, onFile func(
 	}
 	defer func() { err = joinRemoveTempDir(err, file.Base(), tmpdir) }()
 
-	if err := filepath.Walk(tmpdir, func(path string, fi os.FileInfo, werr error) error {
-		if werr != nil || fi.IsDir() {
-			return werr
+	// The debug line costs a stat per file, so skip it when nobody sees it.
+	logger, ok := log.Log.(*log.Logger)
+	debug := !ok || logger.Level <= log.DebugLevel
+	if err := movePayloadTree(tmpdir, output, func(fname string) {
+		if debug {
+			if fi, err := os.Lstat(fname); err == nil {
+				utils.Indent(log.Debug, 2)(fmt.Sprintf("Extracting from '%s' -> %s\t%s", file.Base(), humanize.Bytes(uint64(fi.Size())), fname))
+			}
 		}
-		fname, err := movePayloadFile(tmpdir, output, path)
-		if err != nil {
-			return err
-		}
-		utils.Indent(log.Debug, 2)(fmt.Sprintf("Extracting from '%s' -> %s\t%s", file.Base(), humanize.Bytes(uint64(fi.Size())), fname))
 		if onFile != nil {
 			onFile(fname)
 		}
-		return nil
 	}); err != nil {
 		return fmt.Errorf("failed to read files in tmp folder: %w", err)
 	}
 	return nil
+}
+
+// movePayloadTree moves everything staged in src into dst, which is on the
+// same file system, and calls moved for each file and link in name order. A
+// folder dst lacks is moved whole, with one rename; a folder both hold is
+// merged entry by entry. A folder moved in keeps no more than the mode bits a
+// folder made here has.
+func movePayloadTree(src, dst string, moved func(fname string)) error {
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		from, to := filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())
+		if e.IsDir() {
+			err = movePayloadDir(from, to, moved)
+		} else if err = os.Rename(from, to); err == nil {
+			moved(to)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// movePayloadDir moves a staged folder into place with one rename, or merges
+// it into a folder already there.
+func movePayloadDir(from, to string, moved func(fname string)) error {
+	err := os.Rename(from, to)
+	if errors.Is(err, fs.ErrExist) {
+		return movePayloadTree(from, to, moved)
+	}
+	if err != nil {
+		return err
+	}
+	return filepath.WalkDir(to, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			moved(path)
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		return os.Chmod(path, fi.Mode().Perm()&0o750)
+	})
 }
 
 // extractPayloadToTemp unpacks the parts of a payloadv2 member matching
@@ -764,24 +813,6 @@ func (r *Reader) extractPayloadToTemp(file *File, pattern, output string) (strin
 		return "", joinRemoveTempDir(err, file.Base(), tmpdir)
 	}
 	return tmpdir, nil
-}
-
-func movePayloadFile(tmpdir, output, path string) (string, error) {
-	rel, err := filepath.Rel(tmpdir, path)
-	if err != nil {
-		return "", fmt.Errorf("failed to compute relative path for %s: %v", path, err)
-	}
-	fname, err := utils.SanitizeArchivePath(output, rel)
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(fname), 0o750); err != nil {
-		return "", fmt.Errorf("failed to create dir %s: %v", filepath.Dir(fname), err)
-	}
-	if err := os.Rename(path, fname); err != nil {
-		return "", fmt.Errorf("failed to mv file %s to %s: %v", rel, fname, err)
-	}
-	return fname, nil
 }
 
 func (r *Reader) PayloadFiles(pattern string, json bool) error {
