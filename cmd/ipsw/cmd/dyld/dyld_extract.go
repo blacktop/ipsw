@@ -310,7 +310,7 @@ func extractFromCache(dscPath string, dylibs []string, o extractOptions) error {
 
 		if _, err := os.Stat(fname); os.IsNotExist(err) || o.force {
 			var dcf *fixupchains.DyldChainedFixups
-			if m.HasFixups() {
+			if m.HasDyldChainedFixups() {
 				dcf, err = m.DyldChainedFixups()
 				if err != nil {
 					log.Errorf("failed to parse fixups from in memory MachO for %s: %v", filepath.Base(image.Name), err)
