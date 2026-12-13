@@ -1,0 +1,417 @@
+package dyld
+
+import (
+	"archive/zip"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	goplist "github.com/blacktop/go-plist"
+	"github.com/blacktop/ipsw/internal/explore"
+	dyldpkg "github.com/blacktop/ipsw/pkg/dyld"
+	"github.com/blacktop/ipsw/pkg/plist"
+)
+
+func TestMainCache(t *testing.T) {
+	one := []string{"dyld_shared_cache_fake64", "dyld_shared_cache_fake64.01", "dyld_shared_cache_fake64.symbols", "notes.txt"}
+	two := append([]string{"dyld_shared_cache_fake64_x", "dyld_shared_cache_fake64_x.01"}, one...)
+	for _, tc := range []struct {
+		name  string
+		names []string
+		arch  string
+		want  string
+		fail  string
+	}{
+		{"only cache", one, "", "dyld_shared_cache_fake64", ""},
+		{"named arch", two, "fake64_x", "dyld_shared_cache_fake64_x", ""},
+		{"arch that is a prefix of another", two, "fake64", "dyld_shared_cache_fake64", ""},
+		{"several and no arch", two, "", "", "select one with --arch: fake64, fake64_x"},
+		{"arch not there", one, "other", "", "no dyld_shared_cache for --arch other (found: fake64)"},
+		{"no main file", []string{"dyld_shared_cache_fake64.01", "notes.txt"}, "", "", "no dyld_shared_cache found"},
+		{"empty folder", nil, "fake64", "", "no dyld_shared_cache found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := mainCache(tc.names, tc.arch)
+			if tc.fail != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.fail) {
+					t.Fatalf("mainCache = %q, %v; want an error with %q", got, err, tc.fail)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("mainCache = %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveDylib(t *testing.T) {
+	paths := []string{
+		"/usr/lib/libfake.dylib",
+		"/usr/lib/system/libfake_c.dylib",
+		"/System/Library/Frameworks/Fake.framework/Fake",
+		"/System/Library/PrivateFrameworks/Fake.framework/Fake",
+		"/usr/lib/libFAKE.dylib",
+	}
+	for _, tc := range []struct {
+		name string
+		arg  string
+		want string
+		fail string
+	}{
+		{"install path", "/usr/lib/libfake.dylib", "/usr/lib/libfake.dylib", ""},
+		{"file name", "libfake_c.dylib", "/usr/lib/system/libfake_c.dylib", ""},
+		{"file name in another case", "LIBFAKE_C.dylib", "/usr/lib/system/libfake_c.dylib", ""},
+		{"path in another case", "/USR/LIB/system/libfake_c.dylib", "/usr/lib/system/libfake_c.dylib", ""},
+		{"file name of two paths", "Fake", "", "multiple images found for \"Fake\""},
+		{"file name that differs by case alone", "libfake.dylib", "", "/usr/lib/libFAKE.dylib\n\t- /usr/lib/libfake.dylib"},
+		{"part of a name", "libfake_", "", "did you mean:\n\t- /usr/lib/system/libfake_c.dylib"},
+		{"nothing like it", "libreal.dylib", "", "image libreal.dylib not found in cache"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveDylib(paths, tc.arg)
+			if tc.fail != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.fail) {
+					t.Fatalf("resolveDylib = %q, %v; want an error with %q", got, err, tc.fail)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("resolveDylib = %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+	if _, err := resolveDylib(paths, "libreal.dylib"); !errors.Is(err, dyldpkg.ErrImageNotFound) {
+		t.Fatalf("a missing dylib gave %v, want ErrImageNotFound", err)
+	}
+	if _, err := resolveDylib(paths, "libfake_"); !errors.Is(err, dyldpkg.ErrImageNotFound) {
+		t.Fatalf("a near miss gave %v, want ErrImageNotFound", err)
+	}
+
+	var many []string
+	for i := range shownSuggestions + 3 {
+		many = append(many, fmt.Sprintf("/usr/lib/libmany%02d.dylib", i))
+	}
+	_, err := resolveDylib(many, "libmany")
+	if err == nil || !strings.Contains(err.Error(), "libmany09.dylib\n\t  and 3 more") || strings.Contains(err.Error(), "libmany10") {
+		t.Fatalf("suggestions were not cut at %d: %v", shownSuggestions, err)
+	}
+}
+
+// fakeCacheImage is a disk image with one dyld shared cache in the iOS cache
+// folder. It records how each dylib was asked for.
+type fakeCacheImage struct {
+	fail error // returned by an extraction after it has written
+	how  explore.CacheExtract
+}
+
+const (
+	fakeCacheMain = "dyld_shared_cache_fake64"
+	fakeDylib     = "/usr/lib/libfake.dylib"
+)
+
+var fakeFolders = map[uint64][]explore.ImageEntry{
+	1: {{ID: 2, Name: "System", Kind: explore.Folder}},
+	2: {{ID: 3, Name: "Library", Kind: explore.Folder}},
+	3: {{ID: 4, Name: "Caches", Kind: explore.Folder}},
+	4: {{ID: 5, Name: "com.apple.dyld", Kind: explore.Folder}},
+	5: {
+		{ID: 6, Name: fakeCacheMain}, {ID: 7, Name: fakeCacheMain + ".01"},
+		{ID: 8, Name: fakeCacheMain + "_x.01"}, {ID: 9, Name: "notes.txt"},
+	},
+}
+
+func (f *fakeCacheImage) OpenImage(io.ReaderAt, int64, []byte) (explore.Image, uint64, error) {
+	return f, 1, nil
+}
+
+func (f *fakeCacheImage) ReadDir(id uint64) ([]explore.ImageEntry, error) {
+	entries, ok := fakeFolders[id]
+	if !ok {
+		return nil, fmt.Errorf("%d is not a folder", id)
+	}
+	return entries, nil
+}
+
+func (f *fakeCacheImage) Stat(uint64) (explore.ImageInfo, error) {
+	return explore.ImageInfo{Size: -1}, nil
+}
+func (f *fakeCacheImage) Readlink(uint64) (string, error) { return "", errors.New("not a link") }
+func (f *fakeCacheImage) Open(uint64) (io.ReaderAt, int64, error) {
+	return nil, 0, errors.New("not read")
+}
+func (f *fakeCacheImage) Close() error { return nil }
+
+func (f *fakeCacheImage) CacheImages(dir uint64, name string) ([]string, error) {
+	if dir != 5 || name != fakeCacheMain {
+		return nil, fmt.Errorf("no cache %s in folder %d", name, dir)
+	}
+	return []string{"/usr/lib/libother.dylib", fakeDylib}, nil
+}
+
+func (f *fakeCacheImage) ExtractCacheImage(dir uint64, name, path string, how explore.CacheExtract, w io.Writer) error {
+	if dir != 5 || name != fakeCacheMain {
+		return fmt.Errorf("no cache %s in folder %d", name, dir)
+	}
+	f.how = how
+	if _, err := io.WriteString(w, "dylib "+path); err != nil {
+		return err
+	}
+	return f.fail
+}
+
+// fakeIPSW writes a ZIP with the given members and returns its path. A
+// member called fake.dmg starts as an APFS container does.
+func fakeIPSW(t *testing.T, members map[string][]byte) string {
+	t.Helper()
+	target := filepath.Join(t.TempDir(), "fake.ipsw")
+	file, err := os.Create(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(file)
+	for name, data := range members {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(zw.Close(), file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return target
+}
+
+func fakeManifest(t *testing.T, identities ...plist.BuildIdentity) []byte {
+	t.Helper()
+	data, err := goplist.Marshal(plist.BuildManifest{
+		BuildIdentities:       identities,
+		ProductVersion:        "1.0",
+		SupportedProductTypes: []string{"Fake1,1", "Fake1,2"},
+	}, goplist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func fakeIdentity(board, dmg string) plist.BuildIdentity {
+	return plist.BuildIdentity{
+		Info:     plist.IdentityInfo{DeviceClass: board},
+		Manifest: map[string]plist.IdentityManifest{"Cryptex1,SystemOS": {Info: map[string]any{"Path": dmg}}},
+	}
+}
+
+func TestExtractFromFirmware(t *testing.T) {
+	container := make([]byte, 4096)
+	copy(container[32:], "NXSB")
+	target := fakeIPSW(t, map[string][]byte{
+		buildManifestName: fakeManifest(t, fakeIdentity("fake1ap", "fake.dmg"), fakeIdentity("fake2ap", "other.dmg")),
+		"fake.dmg":        container,
+	})
+	image := &fakeCacheImage{}
+	explore.RegisterImageReader(image)
+	t.Cleanup(func() { explore.RegisterImageReader(nil) })
+
+	out := t.TempDir()
+	written := filepath.Join(out, "libfake.dylib")
+	options := extractOptions{output: out, device: "fake1ap", slide: true, objc: true}
+
+	if err := extractFromFirmware(target, []string{"LIBFAKE.dylib"}, options); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(written); err != nil || string(got) != "dylib "+fakeDylib {
+		t.Fatalf("extracted %q, %v", got, err)
+	}
+	if want := (explore.CacheExtract{Slide: true, ObjC: true}); image.how != want {
+		t.Fatalf("extracted with %+v, want %+v", image.how, want)
+	}
+
+	t.Run("an existing dylib is kept without force", func(t *testing.T) {
+		if err := os.WriteFile(written, []byte("mine"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		options.noLocals = true
+		if err := extractFromFirmware(target, []string{fakeDylib}, options); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(written); string(got) != "mine" {
+			t.Fatalf("the existing dylib was replaced by %q", got)
+		}
+		options.force = true
+		if err := extractFromFirmware(target, []string{fakeDylib}, options); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(written); string(got) != "dylib "+fakeDylib || !image.how.NoLocalSymbols {
+			t.Fatalf("force left %q, extracted with %+v", got, image.how)
+		}
+	})
+
+	t.Run("a failed extraction leaves the folder as it was", func(t *testing.T) {
+		image.fail = errors.New("cache is damaged")
+		t.Cleanup(func() { image.fail = nil })
+		if err := os.WriteFile(written, []byte("mine"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		options.force = true
+		err := extractFromFirmware(target, []string{fakeDylib}, options)
+		if !errors.Is(err, image.fail) {
+			t.Fatalf("got %v, want the reader's error", err)
+		}
+		entries, _ := os.ReadDir(out)
+		if got, _ := os.ReadFile(written); len(entries) != 1 || string(got) != "mine" {
+			t.Fatalf("after a failure the folder holds %d files and the dylib is %q", len(entries), got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		dylib   string
+		options extractOptions
+		fail    string
+	}{
+		{"unknown dylib", "libreal.dylib", extractOptions{device: "fake1ap"}, "image libreal.dylib not found in cache"},
+		{"no device for two images", fakeDylib, extractOptions{}, "multiple SystemOS DMGs found"},
+		{"unknown device", fakeDylib, extractOptions{device: "fake9ap"}, "no BuildManifest identity matches device"},
+		{"image that is not in the IPSW", fakeDylib, extractOptions{device: "fake2ap"}, "failed to open other.dmg"},
+		{"arch the image lacks", fakeDylib, extractOptions{device: "fake1ap", arch: "other"}, "no dyld_shared_cache for --arch other"},
+		{"no DriverKit cache", fakeDylib, extractOptions{device: "fake1ap", driverKit: true}, "no dyld_shared_cache found"},
+		{"all dylibs", fakeDylib, extractOptions{all: true}, "--all needs a dyld_shared_cache"},
+		{"stub islands", fakeDylib, extractOptions{stubs: true}, "--stubs needs a dyld_shared_cache"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.options.output = t.TempDir()
+			err := extractFromFirmware(target, []string{tc.dylib}, tc.options)
+			if err == nil || !strings.Contains(err.Error(), tc.fail) {
+				t.Fatalf("got %v, want an error with %q", err, tc.fail)
+			}
+			if entries, _ := os.ReadDir(tc.options.output); len(entries) != 0 {
+				t.Fatalf("a refused extraction wrote %d files", len(entries))
+			}
+		})
+	}
+
+	t.Run("a ZIP that is not an IPSW", func(t *testing.T) {
+		other := fakeIPSW(t, map[string][]byte{"notes.txt": []byte("notes")})
+		err := extractFromFirmware(other, []string{fakeDylib}, extractOptions{})
+		if err == nil || !strings.Contains(err.Error(), "is not an IPSW") {
+			t.Fatalf("got %v, want a refusal", err)
+		}
+	})
+}
+
+// plainImage is the fake disk image without its cache reader. Its files can
+// be read, and it records which were.
+type plainImage struct {
+	explore.Image
+	opened []uint64
+}
+
+func (p *plainImage) OpenImage(io.ReaderAt, int64, []byte) (explore.Image, uint64, error) {
+	return p, 1, nil
+}
+
+func (p *plainImage) Open(id uint64) (io.ReaderAt, int64, error) {
+	p.opened = append(p.opened, id)
+	return strings.NewReader("not a cache"), int64(len("not a cache")), nil
+}
+
+// Without a cache reader the cache's own files, and no others, are copied to
+// a temporary folder that is gone afterwards.
+func TestExtractFromFirmwareWithoutCacheReader(t *testing.T) {
+	container := make([]byte, 4096)
+	copy(container[32:], "NXSB")
+	target := fakeIPSW(t, map[string][]byte{
+		buildManifestName: fakeManifest(t, fakeIdentity("fake1ap", "fake.dmg")),
+		"fake.dmg":        container,
+	})
+	image := &plainImage{Image: &fakeCacheImage{}}
+	explore.RegisterImageReader(image)
+	t.Cleanup(func() { explore.RegisterImageReader(nil) })
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+
+	out := t.TempDir()
+	err := extractFromFirmware(target, []string{fakeDylib}, extractOptions{output: out})
+	if err == nil || errors.Is(err, explore.ErrNoCacheReader) {
+		t.Fatalf("got %v, want the failure to parse the copied cache", err)
+	}
+	slices.Sort(image.opened)
+	if !slices.Equal(image.opened, []uint64{6, 7}) {
+		t.Fatalf("copied files %v, want the cache's two", image.opened)
+	}
+	for _, dir := range []string{tmp, out} {
+		if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+			t.Fatalf("%d files left in %s", len(entries), dir)
+		}
+	}
+}
+
+// An architecture kept in the RosettaOS image is read from that image.
+func TestExtractFromFirmwareRosetta(t *testing.T) {
+	identity := fakeIdentity("fakemac1ap", "fake.dmg")
+	identity.Manifest["Cryptex1,RosettaOS"] = plist.IdentityManifest{Info: map[string]any{"Path": "rosetta.dmg"}}
+	manifest, err := goplist.Marshal(plist.BuildManifest{
+		BuildIdentities:       []plist.BuildIdentity{identity},
+		ProductVersion:        "27.0",
+		SupportedProductTypes: []string{"FakeMac1,1"},
+	}, goplist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := fakeIPSW(t, map[string][]byte{buildManifestName: manifest})
+	explore.RegisterImageReader(&fakeCacheImage{})
+	t.Cleanup(func() { explore.RegisterImageReader(nil) })
+	for arch, dmg := range map[string]string{"x86_64": "rosetta.dmg", "fake64": "fake.dmg", "": "fake.dmg"} {
+		err := extractFromFirmware(target, []string{fakeDylib}, extractOptions{arch: arch, output: t.TempDir()})
+		if err == nil || !strings.Contains(err.Error(), "failed to open "+dmg) {
+			t.Errorf("--arch %q gave %v, want a failure to open %s", arch, err, dmg)
+		}
+	}
+}
+
+func TestIsFirmware(t *testing.T) {
+	dir := t.TempDir()
+	cache := filepath.Join(dir, fakeCacheMain)
+	if err := os.WriteFile(cache, []byte("dyld_v1  fake64\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for target, want := range map[string]bool{
+		fakeIPSW(t, map[string][]byte{"notes.txt": nil}): true,
+		"https://example.invalid/fake.ipsw":              true,
+		"http://example.invalid/fake.ipsw":               true,
+		cache:                                            false,
+		filepath.Join(dir, "missing"):                    false,
+	} {
+		if got := isFirmware(target); got != want {
+			t.Errorf("isFirmware(%s) = %v, want %v", target, got, want)
+		}
+	}
+}
+
+func TestEnterMissingFolder(t *testing.T) {
+	explore.RegisterImageReader(&fakeCacheImage{})
+	t.Cleanup(func() { explore.RegisterImageReader(nil) })
+	container := make([]byte, 4096)
+	copy(container[32:], "NXSB")
+	s, err := explore.Open(fakeIPSW(t, map[string][]byte{"fake.dmg": container}), explore.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := enter(s, s.Root, "fake.dmg/System/Library/dyld"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a missing folder gave %v, want fs.ErrNotExist", err)
+	}
+	if _, err := enter(s, s.Root, "fake.dmg/System/Library/Caches/com.apple.dyld"); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -702,7 +702,7 @@ func ExtractForDevice(ipsw, destPath, pemDB string, arches []string, driverkit, 
 	}()
 
 	for _, step := range steps {
-		dmgPath, err := dmgPathForDscStep(i, step.Kind)
+		dmgPath, err := DscDMGPath(i, step.Kind)
 		if err != nil {
 			return nil, err
 		}
@@ -725,7 +725,10 @@ func ExtractForDevice(ipsw, destPath, pemDB string, arches []string, driverkit, 
 	return ExtractFromDMGs(i, dmgs, destPath, pemDB, arches, driverkit, all)
 }
 
-func dmgPathForDscStep(i *info.Info, kind DscDMGKind) (string, error) {
+// DscDMGPath returns the path in the IPSW of the DMG that holds the
+// dyld_shared_cache(s) of the given kind. Firmware without a SystemOS cryptex
+// keeps them in the filesystem DMG.
+func DscDMGPath(i *info.Info, kind DscDMGKind) (string, error) {
 	switch kind {
 	case RosettaOSDscDMG:
 		dmgPath, err := i.GetRosettaOsDmg()

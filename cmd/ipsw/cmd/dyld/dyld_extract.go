@@ -31,6 +31,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/MakeNowJust/heredoc/v2"
 	"github.com/apex/log"
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/pkg/fixupchains"
@@ -96,6 +97,28 @@ func rebaseMachO(dsc *dyld.File, image *dyld.CacheImage, machoPath string) error
 	return nil
 }
 
+// extractOptions are the flags of the extract command.
+type extractOptions struct {
+	all      bool
+	force    bool
+	slide    bool
+	objc     bool
+	stubs    bool
+	noLocals bool
+	output   string
+	a2sCache string
+	// which cache to read when the first argument is an IPSW or a URL
+	arch      string
+	device    string
+	driverKit bool
+	pemDB     string
+	proxy     string
+	insecure  bool
+}
+
+// firmwareFlags only apply when the first argument is an IPSW or a URL.
+var firmwareFlags = []string{"arch", "device", "driverkit", "pem-db", "proxy", "insecure"}
+
 func init() {
 	DyldCmd.AddCommand(dyldExtractCmd)
 	dyldExtractCmd.Flags().BoolP("all", "a", false, "Extract all dylibs")
@@ -103,27 +126,42 @@ func init() {
 	dyldExtractCmd.Flags().Bool("slide", false, "Apply slide info to extracted dylib(s)")
 	dyldExtractCmd.Flags().Bool("objc", false, "Add ObjC metadata to extracted dylib(s) symtab (implies --slide)")
 	dyldExtractCmd.Flags().Bool("stubs", false, "Add stub islands to extracted dylib(s) symtab")
+	dyldExtractCmd.Flags().Bool("no-locals", false, "Leave local symbols out of extracted dylib(s) symtab")
 	dyldExtractCmd.Flags().StringP("cache", "c", "", "Path to .a2s addr to sym cache file (speeds up analysis)")
 	dyldExtractCmd.Flags().StringP("output", "o", "", "Directory to extract the dylib(s)")
 	dyldExtractCmd.MarkFlagDirname("output")
+	dyldExtractCmd.Flags().String("arch", "", "IPSW/URL: dyld_shared_cache architecture to read (e.g. arm64e)")
+	dyldExtractCmd.RegisterFlagCompletionFunc("arch", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return dyld.DscArches, cobra.ShellCompDirectiveDefault
+	})
+	dyldExtractCmd.Flags().String("device", "", "IPSW/URL: device to select the cache for (product type or DMG board, e.g. Mac18,5)")
+	dyldExtractCmd.Flags().Bool("driverkit", false, "IPSW/URL: read the DriverKit dyld_shared_cache")
+	dyldExtractCmd.Flags().String("pem-db", "", "IPSW/URL: AEA pem DB JSON file")
+	dyldExtractCmd.Flags().String("proxy", "", "HTTP/HTTPS proxy")
+	dyldExtractCmd.Flags().Bool("insecure", false, "do not verify ssl certs")
 	if enableDyldExtractProfiling {
 		profile.AddFlags(dyldExtractCmd, &dyldExtractProfileFlags)
 	}
-	viper.BindPFlag("dyld.extract.all", dyldExtractCmd.Flags().Lookup("all"))
-	viper.BindPFlag("dyld.extract.force", dyldExtractCmd.Flags().Lookup("force"))
-	viper.BindPFlag("dyld.extract.slide", dyldExtractCmd.Flags().Lookup("slide"))
-	viper.BindPFlag("dyld.extract.objc", dyldExtractCmd.Flags().Lookup("objc"))
-	viper.BindPFlag("dyld.extract.stubs", dyldExtractCmd.Flags().Lookup("stubs"))
-	viper.BindPFlag("dyld.extract.cache", dyldExtractCmd.Flags().Lookup("cache"))
-	viper.BindPFlag("dyld.extract.output", dyldExtractCmd.Flags().Lookup("output"))
+	for _, name := range append([]string{"all", "force", "slide", "objc", "stubs", "no-locals", "cache", "output"}, firmwareFlags...) {
+		viper.BindPFlag("dyld.extract."+name, dyldExtractCmd.Flags().Lookup(name))
+	}
 }
 
 // dyldExtractCmd represents the extractDyld command
 var dyldExtractCmd = &cobra.Command{
-	Use:     "extract <DSC> <DYLIB>",
+	Use:     "extract <DSC|IPSW|URL> <DYLIB>",
 	Aliases: []string{"e"},
 	Short:   "Extract dylib(s) for reverse engineering",
-	Args:    cobra.MinimumNArgs(1),
+	Example: heredoc.Doc(`
+		# Extract a dylib from a dyld_shared_cache
+		$ ipsw dyld extract dyld_shared_cache_arm64e libobjc.A.dylib
+
+		# Extract a dylib straight from an IPSW
+		$ ipsw dyld extract iPhone.ipsw /usr/lib/libobjc.A.dylib --objc
+
+		# Extract a dylib from a remote IPSW, for one device of a multi-device IPSW
+		$ ipsw dyld extract https://updates.cdn-apple.com/.../UniversalMac.ipsw Foundation --device Mac18,5`),
+	Args: cobra.MinimumNArgs(1),
 	ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 1 {
 			return getImages(args[0]), cobra.ShellCompDirectiveDefault
@@ -132,28 +170,31 @@ var dyldExtractCmd = &cobra.Command{
 	},
 	SilenceErrors: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
-
-		var bar *mpb.Bar
-		var p *mpb.Progress
-		var images []*dyld.CacheImage
-
-		// flags
-		dumpALL := viper.GetBool("dyld.extract.all")
-		forceExtract := viper.GetBool("dyld.extract.force")
-		slide := viper.GetBool("dyld.extract.slide")
-		addObjc := viper.GetBool("dyld.extract.objc")
-		addStubs := viper.GetBool("dyld.extract.stubs")
-		output := viper.GetString("dyld.extract.output")
-		cacheFile := viper.GetString("dyld.extract.cache")
+		o := extractOptions{
+			all:       viper.GetBool("dyld.extract.all"),
+			force:     viper.GetBool("dyld.extract.force"),
+			slide:     viper.GetBool("dyld.extract.slide"),
+			objc:      viper.GetBool("dyld.extract.objc"),
+			stubs:     viper.GetBool("dyld.extract.stubs"),
+			noLocals:  viper.GetBool("dyld.extract.no-locals"),
+			output:    viper.GetString("dyld.extract.output"),
+			a2sCache:  viper.GetString("dyld.extract.cache"),
+			arch:      viper.GetString("dyld.extract.arch"),
+			device:    viper.GetString("dyld.extract.device"),
+			driverKit: viper.GetBool("dyld.extract.driverkit"),
+			pemDB:     viper.GetString("dyld.extract.pem-db"),
+			proxy:     viper.GetString("dyld.extract.proxy"),
+			insecure:  viper.GetBool("dyld.extract.insecure"),
+		}
 		// --objc writes resolved ObjC symbol addresses, so the dylib's own
 		// pointers must be rebased too; otherwise the extracted file holds raw
 		// cache slide-info pointers and cannot be re-parsed (e.g. by class-dump).
-		if addObjc {
-			slide = true
+		if o.objc {
+			o.slide = true
 		}
-		if dumpALL && len(args) > 1 {
+		if o.all && len(args) > 1 {
 			return fmt.Errorf("cannot specify DYLIB(s) when using --all")
-		} else if !dumpALL && len(args) < 2 {
+		} else if !o.all && len(args) < 2 {
 			return fmt.Errorf("must specify at least one DYLIB to extract")
 		}
 
@@ -172,204 +213,233 @@ var dyldExtractCmd = &cobra.Command{
 			}()
 		}
 
-		dscPath := filepath.Clean(args[0])
-
-		folder := filepath.Dir(dscPath) // default to folder of shared cache
-		if len(output) > 0 {
-			folder = output
+		if isFirmware(args[0]) {
+			return extractFromFirmware(args[0], args[1:], o)
 		}
-
-		dscPath, err := filepath.EvalSymlinks(dscPath)
-		if err != nil {
-			return fmt.Errorf("failed to resolve path %s: %w", dscPath, err)
+		for _, name := range firmwareFlags {
+			if cmd.Flags().Changed(name) {
+				return fmt.Errorf("--%s needs an IPSW or a URL, not a dyld_shared_cache", name)
+			}
 		}
+		return extractFromCache(args[0], args[1:], o)
+	},
+}
 
-		f, err := dyld.Open(dscPath)
-		if err != nil {
+// extractFromCache extracts dylibs from a dyld_shared_cache file. With no
+// output folder set they go beside the cache.
+func extractFromCache(dscPath string, dylibs []string, o extractOptions) error {
+	var bar *mpb.Bar
+	var p *mpb.Progress
+	var images []*dyld.CacheImage
+
+	dscPath = filepath.Clean(dscPath)
+
+	folder := filepath.Dir(dscPath) // default to folder of shared cache
+	if len(o.output) > 0 {
+		folder = o.output
+	}
+
+	dscPath, err := filepath.EvalSymlinks(dscPath)
+	if err != nil {
+		return fmt.Errorf("failed to resolve path %s: %w", dscPath, err)
+	}
+
+	f, err := dyld.Open(dscPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	if o.stubs {
+		cacheFile := o.a2sCache
+		if len(cacheFile) == 0 {
+			cacheFile = dscPath + ".a2s"
+		}
+		if err := f.OpenOrCreateA2SCache(cacheFile); err != nil {
 			return err
 		}
-		defer f.Close()
+	}
 
-		if addStubs {
-			if len(cacheFile) == 0 {
-				cacheFile = dscPath + ".a2s"
-			}
-			if err := f.OpenOrCreateA2SCache(cacheFile); err != nil {
-				return err
-			}
-		}
-
-		if dumpALL {
-			// set images to all images in shared cache
-			images = f.Images
-			// initialize progress bar
-			p = mpb.New(mpb.WithWidth(80))
-			// adding a single bar, which will inherit container's width
-			name := "      "
-			bar = p.New(int64(len(images)),
-				// progress bar filler with customized style
-				mpb.BarStyle().Lbound("[").Filler("=").Tip(">").Padding("-").Rbound("|"),
-				mpb.PrependDecorators(
-					decor.Name(name, decor.WC{W: len(name), C: decor.DindentRight | decor.DextraSpace}),
-					// replace ETA decorator with "done" message, OnComplete event
-					decor.OnComplete(
-						decor.AverageETA(decor.ET_STYLE_GO, decor.WC{W: 4}), "✅ ",
-					),
+	if o.all {
+		// set images to all images in shared cache
+		images = f.Images
+		// initialize progress bar
+		p = mpb.New(mpb.WithWidth(80))
+		// adding a single bar, which will inherit container's width
+		name := "      "
+		bar = p.New(int64(len(images)),
+			// progress bar filler with customized style
+			mpb.BarStyle().Lbound("[").Filler("=").Tip(">").Padding("-").Rbound("|"),
+			mpb.PrependDecorators(
+				decor.Name(name, decor.WC{W: len(name), C: decor.DindentRight | decor.DextraSpace}),
+				// replace ETA decorator with "done" message, OnComplete event
+				decor.OnComplete(
+					decor.AverageETA(decor.ET_STYLE_GO, decor.WC{W: 4}), "✅ ",
 				),
-				mpb.AppendDecorators(
-					decor.CountersNoUnit("%d/%d"),
-					decor.Name(" ] "),
-				),
-			)
-			log.Infof("Extracting all dylibs from %s", dscPath)
-		} else {
-			// get images from args
-			images = make([]*dyld.CacheImage, 0, len(args)-1)
-			for _, arg := range args[1:] {
-				image, err := f.Image(arg)
-				if err != nil {
-					return err
-				}
-				images = append(images, image)
-			}
-		}
-
-		for _, image := range images {
-			m, err := image.GetMacho()
+			),
+			mpb.AppendDecorators(
+				decor.CountersNoUnit("%d/%d"),
+				decor.Name(" ] "),
+			),
+		)
+		log.Infof("Extracting all dylibs from %s", dscPath)
+	} else {
+		// get images from args
+		images = make([]*dyld.CacheImage, 0, len(dylibs))
+		for _, arg := range dylibs {
+			image, err := f.Image(arg)
 			if err != nil {
 				return err
 			}
+			images = append(images, image)
+		}
+	}
 
-			fname := filepath.Join(folder, filepath.Base(image.Name)) // default to NOT full dylib path
-			if dumpALL {
-				fname = filepath.Join(folder, image.Name)
+	for _, image := range images {
+		m, err := image.GetMacho()
+		if err != nil {
+			return err
+		}
+
+		fname := filepath.Join(folder, filepath.Base(image.Name)) // default to NOT full dylib path
+		if o.all {
+			fname = filepath.Join(folder, image.Name)
+		}
+
+		if _, err := os.Stat(fname); os.IsNotExist(err) || o.force {
+			var dcf *fixupchains.DyldChainedFixups
+			if m.HasFixups() {
+				dcf, err = m.DyldChainedFixups()
+				if err != nil {
+					log.Errorf("failed to parse fixups from in memory MachO for %s: %v", filepath.Base(image.Name), err)
+				}
 			}
 
-			if _, err := os.Stat(fname); os.IsNotExist(err) || forceExtract {
-				var dcf *fixupchains.DyldChainedFixups
-				if m.HasFixups() {
-					dcf, err = m.DyldChainedFixups()
-					if err != nil {
-						log.Errorf("failed to parse fixups from in memory MachO for %s: %v", filepath.Base(image.Name), err)
-					}
-				}
-
+			var syms []macho.Symbol
+			if !o.noLocals {
 				image.ParseLocalSymbols(false)
+				syms = image.GetLocalSymbolsAsMachoSymbols()
+			}
 
-				syms := image.GetLocalSymbolsAsMachoSymbols()
+			if o.objc && m.HasObjC() {
+				log.Info("Adding ObjC symbols")
+				syms = append(syms, objcSymbols(m)...)
+			}
 
-				if addObjc && m.HasObjC() {
-					log.Info("Adding ObjC symbols")
-					if protos, err := m.GetObjCProtocols(); err == nil {
-						for _, proto := range protos {
-							syms = append(syms, macho.Symbol{
-								Name:  proto.Name,
-								Value: proto.Ptr,
-								Desc:  0xa00,
-							})
-						}
-					} else if !errors.Is(err, macho.ErrObjcSectionNotFound) {
-						log.Error(err.Error())
-					}
-					if classes, err := m.GetObjCClasses(); err == nil {
-						for _, class := range classes {
-							syms = append(syms, macho.Symbol{
-								Name:  class.Name,
-								Value: class.ClassPtr,
-								Desc:  0xa00,
-							})
-							for _, cmeth := range class.ClassMethods {
-								syms = append(syms, macho.Symbol{
-									Name:  fmt.Sprintf("+[%s %s]", class.Name, cmeth.Name),
-									Value: cmeth.ImpVMAddr,
-									Desc:  0xa00,
-								})
-							}
-							for _, imeth := range class.InstanceMethods {
-								syms = append(syms, macho.Symbol{
-									Name:  fmt.Sprintf("-[%s %s]", class.Name, imeth.Name),
-									Value: imeth.ImpVMAddr,
-									Desc:  0xa00,
-								})
-							}
-						}
-					} else if !errors.Is(err, macho.ErrObjcSectionNotFound) {
-						log.Error(err.Error())
-					}
-					if cats, err := m.GetObjCCategories(); err == nil {
-						for _, cat := range cats {
-							syms = append(syms, macho.Symbol{
-								Name:  cat.Name,
-								Value: cat.VMAddr,
-								Desc:  0xa00,
-							})
-							for _, imeth := range cat.InstanceMethods {
-								syms = append(syms, macho.Symbol{
-									Name:  fmt.Sprintf("-[%s %s]", cat.Name, imeth.Name),
-									Value: imeth.ImpVMAddr,
-									Desc:  0xa00,
-								})
-							}
-						}
-					} else if !errors.Is(err, macho.ErrObjcSectionNotFound) {
-						log.Error(err.Error())
-					}
+			if o.stubs {
+				log.Info("Adding Stub Islands symbols")
+				stubIslands, err := f.GetStubIslands()
+				if err != nil {
+					return err
 				}
-
-				if addStubs {
-					log.Info("Adding Stub Islands symbols")
-					stubIslands, err := f.GetStubIslands()
-					if err != nil {
-						return err
-					}
-					stubAddresses := make([]uint64, 0, len(stubIslands))
-					for addr := range stubIslands {
-						stubAddresses = append(stubAddresses, addr)
-					}
-					// Each address maps to one name, so address order is a total order.
-					slices.Sort(stubAddresses)
-					for _, addr := range stubAddresses {
-						syms = append(syms, macho.Symbol{
-							Name:  stubIslands[addr],
-							Value: addr,
-							Desc:  0xa00,
-						})
-					}
+				stubAddresses := make([]uint64, 0, len(stubIslands))
+				for addr := range stubIslands {
+					stubAddresses = append(stubAddresses, addr)
 				}
-
-				if err := dyld.ExportMacho(m, fname, dcf, m.GetBaseAddress(), syms); err != nil {
-					if _, ok := errors.AsType[*fs.PathError](err); ok {
-						return fmt.Errorf("failed to extract dylib %s: %v (try again with the '--output' flag to write dylib to a writable folder)", image.Name, err)
-					}
-					return fmt.Errorf("failed to extract dylib %s: %v", image.Name, err)
-				}
-				if slide {
-					log.Info("Applying DSC slide-info")
-					if err := rebaseMachO(f, image, fname); err != nil {
-						return fmt.Errorf("failed to rebase dylib via cache slide info: %v", err)
-					}
-				}
-
-				if dumpALL {
-					bar.Increment()
-				} else {
-					log.Infof("Created %s", fname)
-				}
-			} else {
-				if dumpALL {
-					bar.Increment()
-				} else {
-					log.Warnf("Dylib already exists: %s", fname)
+				// Each address maps to one name, so address order is a total order.
+				slices.Sort(stubAddresses)
+				for _, addr := range stubAddresses {
+					syms = append(syms, macho.Symbol{
+						Name:  stubIslands[addr],
+						Value: addr,
+						Desc:  0xa00,
+					})
 				}
 			}
 
-			m.Close()
+			if err := dyld.ExportMacho(m, fname, dcf, m.GetBaseAddress(), syms); err != nil {
+				if _, ok := errors.AsType[*fs.PathError](err); ok {
+					return fmt.Errorf("failed to extract dylib %s: %v (try again with the '--output' flag to write dylib to a writable folder)", image.Name, err)
+				}
+				return fmt.Errorf("failed to extract dylib %s: %v", image.Name, err)
+			}
+			if o.slide {
+				log.Info("Applying DSC slide-info")
+				if err := rebaseMachO(f, image, fname); err != nil {
+					return fmt.Errorf("failed to rebase dylib via cache slide info: %v", err)
+				}
+			}
+
+			if o.all {
+				bar.Increment()
+			} else {
+				log.Infof("Created %s", fname)
+			}
+		} else {
+			if o.all {
+				bar.Increment()
+			} else {
+				log.Warnf("Dylib already exists: %s", fname)
+			}
 		}
 
-		if dumpALL {
-			p.Wait()
-		}
+		m.Close()
+	}
 
-		return nil
-	},
+	if o.all {
+		p.Wait()
+	}
+
+	return nil
+}
+
+// objcSymbols names a dylib's ObjC protocols, classes, categories and methods
+// at their addresses.
+func objcSymbols(m *macho.File) []macho.Symbol {
+	var syms []macho.Symbol
+	if protos, err := m.GetObjCProtocols(); err == nil {
+		for _, proto := range protos {
+			syms = append(syms, macho.Symbol{
+				Name:  proto.Name,
+				Value: proto.Ptr,
+				Desc:  0xa00,
+			})
+		}
+	} else if !errors.Is(err, macho.ErrObjcSectionNotFound) {
+		log.Error(err.Error())
+	}
+	if classes, err := m.GetObjCClasses(); err == nil {
+		for _, class := range classes {
+			syms = append(syms, macho.Symbol{
+				Name:  class.Name,
+				Value: class.ClassPtr,
+				Desc:  0xa00,
+			})
+			for _, cmeth := range class.ClassMethods {
+				syms = append(syms, macho.Symbol{
+					Name:  fmt.Sprintf("+[%s %s]", class.Name, cmeth.Name),
+					Value: cmeth.ImpVMAddr,
+					Desc:  0xa00,
+				})
+			}
+			for _, imeth := range class.InstanceMethods {
+				syms = append(syms, macho.Symbol{
+					Name:  fmt.Sprintf("-[%s %s]", class.Name, imeth.Name),
+					Value: imeth.ImpVMAddr,
+					Desc:  0xa00,
+				})
+			}
+		}
+	} else if !errors.Is(err, macho.ErrObjcSectionNotFound) {
+		log.Error(err.Error())
+	}
+	if cats, err := m.GetObjCCategories(); err == nil {
+		for _, cat := range cats {
+			syms = append(syms, macho.Symbol{
+				Name:  cat.Name,
+				Value: cat.VMAddr,
+				Desc:  0xa00,
+			})
+			for _, imeth := range cat.InstanceMethods {
+				syms = append(syms, macho.Symbol{
+					Name:  fmt.Sprintf("-[%s %s]", cat.Name, imeth.Name),
+					Value: imeth.ImpVMAddr,
+					Desc:  0xa00,
+				})
+			}
+		}
+	} else if !errors.Is(err, macho.ErrObjcSectionNotFound) {
+		log.Error(err.Error())
+	}
+	return syms
 }

@@ -18,13 +18,13 @@ func TestSystemOSAmbiguityDoesNotFallBackToFilesystem(t *testing.T) {
 			"OS":                {Info: map[string]any{"Path": "filesystem.dmg"}},
 		}})
 	}
-	if path, err := dmgPathForDscStep(i, SystemOSDscDMG); err == nil || path != "" || !strings.Contains(err.Error(), "multiple SystemOS") {
+	if path, err := DscDMGPath(i, SystemOSDscDMG); err == nil || path != "" || !strings.Contains(err.Error(), "multiple SystemOS") {
 		t.Fatalf("ambiguous SystemOS resolved to %q, %v", path, err)
 	}
 	for idx := range i.Plists.BuildIdentities {
 		delete(i.Plists.BuildIdentities[idx].Manifest, "Cryptex1,SystemOS")
 	}
-	if path, err := dmgPathForDscStep(i, SystemOSDscDMG); err != nil || path != "filesystem.dmg" {
+	if path, err := DscDMGPath(i, SystemOSDscDMG); err != nil || path != "filesystem.dmg" {
 		t.Fatalf("legacy filesystem fallback = %q, %v", path, err)
 	}
 }

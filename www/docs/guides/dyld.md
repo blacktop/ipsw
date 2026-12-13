@@ -180,6 +180,25 @@ Extract to a specific directory
    • Created /tmp/extracted/JavaScriptCore
 ```
 
+Extract a dylib straight from an IPSW, or from the URL of one, without extracting the *dyld_shared_cache* first
+
+```bash
+❯ ipsw dyld extract iPhone11,8_18.7.9_22H355_Restore.ipsw JavaScriptCore --objc
+   • Created JavaScriptCore
+
+❯ ipsw dyld extract https://updates.cdn-apple.com/.../UniversalMac_27.3_26C60_Restore.ipsw libdispatch.dylib --device Mac18,5
+   • Created libdispatch.dylib
+```
+
+:::info
+With an IPSW or a URL the dylib goes in the current folder unless `--output` is set.
+
+ - `--device` picks the cache of one device when the IPSW carries more than one
+ - `--arch` picks the cache architecture when there is more than one *(e.g. `x86_64`)*
+ - `--driverkit` reads the DriverKit cache
+ - `--all` and `--stubs` need a *dyld_shared_cache* file; get one with `ipsw extract --dyld`
+:::
+
 Extract all dylibs from *dyld_shared_cache*
 
 ```bash
@@ -195,6 +214,7 @@ Additional flags:
  - `--slide` applies DSC slide info to resolve PACed pointers
  - `--objc` adds ObjC runtime symbols *(classes, methods, categories, protocols)* to the symbol table
  - `--stubs` adds stub island symbols to the symbol table
+ - `--no-locals` leaves local symbols out of the symbol table
  - `--force` overwrites existing extracted dylib(s)
 
 > **NOTE:** `--objc` and `--stubs` add symbols for analysis, they do not repair ObjC runtime data or patch stubs.
