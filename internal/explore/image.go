@@ -1,0 +1,232 @@
+package explore
+
+import (
+	"errors"
+	"io"
+	"io/fs"
+	"time"
+
+	apfs "github.com/blacktop/go-apfs"
+	"github.com/blacktop/go-apfs/pkg/disk/dmg"
+	"github.com/blacktop/go-apfs/types"
+	"github.com/blacktop/ipsw/internal/commands/extract"
+)
+
+// Image is the file system of a disk image, read in place. Its files and
+// folders are named by the ids its listings return.
+type Image interface {
+	// ReadDir lists a folder from its own records alone.
+	ReadDir(id uint64) ([]ImageEntry, error)
+	Stat(id uint64) (ImageInfo, error)
+	Readlink(id uint64) (string, error)
+	// Open returns a regular file's bytes and their size.
+	Open(id uint64) (io.ReaderAt, int64, error)
+	io.Closer
+}
+
+// CacheReader is an Image that reads single dylibs out of a dyld shared cache
+// it holds, without reading the cache whole.
+type CacheReader interface {
+	// CacheImages lists the install paths in the cache whose main file is
+	// name in the folder dir, in the cache's order.
+	CacheImages(dir uint64, name string) ([]string, error)
+	// ExtractCacheImage writes the dylib at the install path to w. After an
+	// error what w received is not a Mach-O. A path the cache does not hold
+	// gives an error that wraps fs.ErrNotExist.
+	ExtractCacheImage(dir uint64, name, path string, how CacheExtract, w io.Writer) error
+}
+
+// ErrNoCacheReader means a folder is not in a disk image whose reader takes
+// single dylibs out of a dyld shared cache.
+var ErrNoCacheReader = errors.New("no reader for single dylibs of a dyld shared cache")
+
+// CacheImages lists the install paths in the dyld shared cache whose main file
+// is name in the folder d, in the cache's order.
+func (s *Session) CacheImages(d Dir, name string) ([]string, error) {
+	reader, dir, err := cacheReader(d)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return reader.CacheImages(dir, name)
+}
+
+// ExtractCacheImage writes the dylib at an install path of that cache to w.
+// After an error what w received is not a Mach-O. A path the cache does not
+// hold gives an error that wraps fs.ErrNotExist.
+func (s *Session) ExtractCacheImage(d Dir, name, path string, how CacheExtract, w io.Writer) error {
+	reader, dir, err := cacheReader(d)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return reader.ExtractCacheImage(dir, name, path, how, w)
+}
+
+func cacheReader(d Dir) (CacheReader, uint64, error) {
+	dir, ok := d.(*imageDir)
+	if !ok {
+		return nil, 0, ErrNoCacheReader
+	}
+	reader, ok := dir.image.(CacheReader)
+	if !ok {
+		return nil, 0, ErrNoCacheReader
+	}
+	return reader, dir.id, nil
+}
+
+// CacheExtract says how a dylib is taken out of a dyld shared cache.
+type CacheExtract struct {
+	NoLocalSymbols bool // leave the cache's local symbols out of the symbol table
+	Slide          bool // rebase pointers
+	ObjC           bool // name Objective-C classes and methods in the symbol table; implies Slide
+}
+
+// ImageEntry is one row of a folder in an image.
+type ImageEntry struct {
+	ID   uint64
+	Name string
+	Kind Kind
+}
+
+// ImageInfo is what an image records about one file or folder.
+type ImageInfo struct {
+	Size    int64 // -1 when not known
+	Mode    fs.FileMode
+	ModTime time.Time // zero when not known
+}
+
+// ImageReader opens the file system of a disk image: an APFS container, bare
+// or in a partition table, or a DMG that holds one. With a key, source is the
+// AEA archive of such an image.
+type ImageReader interface {
+	OpenImage(source io.ReaderAt, size int64, key []byte) (image Image, root uint64, err error)
+}
+
+var imageReader ImageReader
+
+// RegisterImageReader makes r the reader for disk images.
+func RegisterImageReader(r ImageReader) { imageReader = r }
+
+// FileMode converts a Unix mode, file type and permission bits, to Go's.
+func FileMode(unix uint32) fs.FileMode {
+	mode := fs.FileMode(unix & 0o777)
+	if unix&0o4000 != 0 {
+		mode |= fs.ModeSetuid
+	}
+	if unix&0o2000 != 0 {
+		mode |= fs.ModeSetgid
+	}
+	if unix&0o1000 != 0 {
+		mode |= fs.ModeSticky
+	}
+	switch unix & 0o170000 {
+	case 0o100000:
+	case 0o040000:
+		mode |= fs.ModeDir
+	case 0o120000:
+		mode |= fs.ModeSymlink
+	case 0o010000:
+		mode |= fs.ModeNamedPipe
+	case 0o140000:
+		mode |= fs.ModeSocket
+	case 0o020000:
+		mode |= fs.ModeDevice | fs.ModeCharDevice
+	case 0o060000:
+		mode |= fs.ModeDevice
+	default:
+		mode |= fs.ModeIrregular
+	}
+	return mode
+}
+
+// image opens the file system of content, a DMG or an APFS container as
+// format says, or the AEA archive of one when key is set.
+func (s *Session) image(format string, content *Content, key []byte) (Dir, string, error) {
+	var (
+		image Image
+		root  uint64 = types.ROOT_DIR_INO_NUM
+		err   error
+	)
+	switch {
+	case imageReader != nil:
+		image, root, err = imageReader.OpenImage(content, content.Size, key)
+	case format == formatDMG:
+		image, err = openDMG(content)
+	default:
+		image, err = openAPFS(content, content.Size)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	s.closers = append(s.closers, image)
+	if format == formatDMG {
+		format += " › " + formatAPFS
+	}
+	return &imageDir{image: image, id: root}, format, nil
+}
+
+type apfsImage struct{ fs *apfs.Reader }
+
+func openDMG(content *Content) (Image, error) {
+	image, err := dmg.NewDMG(io.NewSectionReader(content, 0, content.Size))
+	if err != nil {
+		return nil, err
+	}
+	if err := image.Load(); err != nil {
+		return nil, err
+	}
+	// Reads are relative to the image's APFS partition; the whole-image
+	// size is an upper bound that the APFS reader clamps.
+	return openAPFS(image, int64(image.GetSize()))
+}
+
+func openAPFS(source io.ReaderAt, size int64) (Image, error) {
+	source, size, err := extract.APFSPartition(source, size)
+	if err != nil {
+		return nil, err
+	}
+	filesystem, err := apfs.OpenReader(source, size)
+	if err != nil {
+		return nil, err
+	}
+	return apfsImage{filesystem}, nil
+}
+
+func (a apfsImage) ReadDir(id uint64) ([]ImageEntry, error) {
+	items, err := a.fs.ReadDirID(id)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]ImageEntry, 0, len(items))
+	for _, item := range items {
+		entry := ImageEntry{ID: item.ID, Name: item.Name}
+		switch item.Type {
+		case uint16(types.DT_DIR):
+			entry.Kind = Folder
+		case uint16(types.DT_LNK):
+			entry.Kind = Link
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
+}
+
+func (a apfsImage) Stat(id uint64) (ImageInfo, error) {
+	info, err := a.fs.StatID(id)
+	return ImageInfo{Size: -1, Mode: info.Mode}, err
+}
+
+func (a apfsImage) Readlink(id uint64) (string, error) { return a.fs.Readlink(id) }
+
+func (a apfsImage) Open(id uint64) (io.ReaderAt, int64, error) {
+	file, err := a.fs.OpenFileID(id)
+	if err != nil {
+		return nil, 0, err
+	}
+	return file, file.Size, nil
+}
+
+func (apfsImage) Close() error { return nil }

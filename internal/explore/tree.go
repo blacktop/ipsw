@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 )
 
 // node is one entry of an archive whose listing arrives as a flat list of
@@ -92,6 +93,7 @@ type spool struct {
 	size    int64
 	open    func() (io.ReadCloser, error)
 
+	mu     sync.Mutex // guards the fields below; ReadAt may be called concurrently
 	in     io.ReadCloser
 	file   *os.File
 	filled int64
@@ -101,37 +103,46 @@ func (p *spool) ReadAt(b []byte, off int64) (int, error) {
 	if off >= p.size {
 		return 0, io.EOF
 	}
-	if err := p.fill(min(off+int64(len(b)), p.size)); err != nil {
+	file, err := p.fill(min(off+int64(len(b)), p.size))
+	if err != nil {
 		return 0, err
 	}
-	return p.file.ReadAt(b, off)
+	return file.ReadAt(b, off)
 }
 
-func (p *spool) fill(upTo int64) error {
+// fill copies the source into the temp file as far as upTo and returns the
+// file, whose first upTo bytes no later call changes.
+func (p *spool) fill(upTo int64) (*os.File, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.file == nil {
 		dir, err := p.session.tempDir()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		in, err := p.open()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		file, err := os.CreateTemp(dir, "spool")
 		if err != nil {
-			return errors.Join(err, in.Close())
+			return nil, errors.Join(err, in.Close())
 		}
 		p.in, p.file = in, file
 	}
-	if upTo <= p.filled {
-		return nil
+	if upTo > p.filled {
+		n, err := io.CopyN(p.file, p.in, upTo-p.filled)
+		p.filled += n
+		if err != nil {
+			return nil, err
+		}
 	}
-	n, err := io.CopyN(p.file, p.in, upTo-p.filled)
-	p.filled += n
-	return err
+	return p.file, nil
 }
 
 func (p *spool) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.file == nil {
 		return nil
 	}

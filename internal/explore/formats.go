@@ -2,6 +2,7 @@ package explore
 
 import (
 	"archive/zip"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -13,12 +14,10 @@ import (
 	"strings"
 	"time"
 
-	apfs "github.com/blacktop/go-apfs"
-	"github.com/blacktop/go-apfs/pkg/disk/dmg"
-	"github.com/blacktop/go-apfs/types"
 	"github.com/blacktop/go-macho/pkg/xar"
-	"github.com/blacktop/ipsw/internal/commands/extract"
+	"github.com/blacktop/ipsw/internal/magic"
 	"github.com/blacktop/ipsw/pkg/aea"
+	"github.com/blacktop/ipsw/pkg/img4"
 	"github.com/blacktop/ipsw/pkg/ota"
 )
 
@@ -31,6 +30,8 @@ const (
 	formatPKG     = "PKG"
 	formatOTA     = "OTA"
 	formatPayload = "PAYLOAD"
+	formatIM4P    = "IM4P"
+	formatMachO   = "Mach-O"
 )
 
 var payloadName = regexp.MustCompile(`^payload\.\d+`)
@@ -80,6 +81,9 @@ func sniff(content *Content, name string) string {
 	case at(32, "NXSB"), at(512, "EFI PART"):
 		return formatAPFS
 	}
+	if _, _, ok := im4pHeader(head, content.Size); ok {
+		return formatIM4P
+	}
 	// A UDIF image is known by its trailer. Looking there on a sequential
 	// source reads the whole file, so do it only where the name asks for it.
 	if content.Size >= 512 && (content.Stream == nil || FormatHint(name) == formatDMG) {
@@ -91,53 +95,170 @@ func sniff(content *Content, name string) string {
 	return ""
 }
 
-// archive opens content as the root folder of the archive it holds.
-func (s *Session) archive(name string, content *Content) (Dir, string, error) {
-	switch format := sniff(content, name); format {
+// open opens content as what it holds: the root folder of an archive, or a
+// Mach-O file's header and load commands. It looks inside an encrypted
+// archive and an Image4 payload file for either. Anything else returns
+// ErrNotArchive.
+func (s *Session) open(name string, content *Content) (Entered, error) {
+	format := sniff(content, name)
+	inner, innerName := content, name
+	switch format {
+	case formatAEA:
+		key, err := s.aeaKey(name, content)
+		if err != nil {
+			return Entered{}, fmt.Errorf("failed to get the AEA key: %w", err)
+		}
+		reader, err := aea.NewReader(content, content.Size, key)
+		if err != nil {
+			return Entered{}, err
+		}
+		inner, innerName = &Content{ReaderAt: reader, Size: reader.Size()}, strings.TrimSuffix(name, ".aea")
+		if imageReader != nil {
+			// An image reader takes the archive itself, with its key.
+			if imageFormat := sniff(inner, innerName); imageFormat == formatDMG || imageFormat == formatAPFS {
+				dir, innerFormat, err := s.image(imageFormat, content, key)
+				return Entered{Dir: dir, Format: format + " › " + innerFormat}, err
+			}
+		}
+	case formatIM4P:
+		var err error
+		if inner, err = im4pContent(content); err != nil {
+			return Entered{}, err
+		}
+	case "":
+		if !isMachO(content) {
+			return Entered{}, ErrNotArchive
+		}
+		arches, err := readMachO(content)
+		return Entered{Format: formatMachO, MachO: arches}, err
+	default:
+		dir, format, err := s.archive(format, content)
+		return Entered{Dir: dir, Format: format}, err
+	}
+	entered, err := s.open(innerName, inner)
+	entered.Format = format + " › " + entered.Format
+	return entered, err
+}
+
+// archive opens content as the root folder of an archive of the given
+// format. It returns the format with what a disk image holds added to it.
+func (s *Session) archive(format string, content *Content) (dir Dir, _ string, err error) {
+	switch format {
 	case formatZIP:
 		zr, err := zip.NewReader(content, content.Size)
 		if err != nil {
 			return nil, "", err
 		}
 		return newZipDir(s, zr, content), format, nil
-	case formatAEA:
-		key, err := s.aeaKey(name, content)
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to get the AEA key: %w", err)
-		}
-		reader, err := aea.NewReader(content, content.Size, key)
-		if err != nil {
-			return nil, "", err
-		}
-		inner := &Content{ReaderAt: reader, Size: reader.Size()}
-		dir, innerFormat, err := s.archive(strings.TrimSuffix(name, ".aea"), inner)
-		return dir, format + " › " + innerFormat, err
-	case formatDMG:
-		image, err := dmg.NewDMG(io.NewSectionReader(content, 0, content.Size))
-		if err != nil {
-			return nil, "", err
-		}
-		if err := image.Load(); err != nil {
-			return nil, "", err
-		}
-		// Reads are relative to the image's APFS partition; the whole-image
-		// size is an upper bound that the APFS reader clamps.
-		dir, err := newAPFSDir(image, int64(image.GetSize()))
-		return dir, format + " › " + formatAPFS, err
-	case formatAPFS:
-		dir, err := newAPFSDir(content, content.Size)
-		return dir, format, err
+	case formatDMG, formatAPFS:
+		return s.image(format, content, nil)
 	case formatPKG:
-		dir, err := newPkgDir(s, content)
-		return dir, format, err
+		dir, err = newPkgDir(s, content)
 	case formatOTA:
-		dir, err := newOTADir(s, content)
-		return dir, format, err
+		dir, err = newOTADir(s, content)
 	case formatPayload:
-		dir, err := newPayloadDir(s, content)
-		return dir, format, err
+		dir, err = newPayloadDir(s, content)
+	default:
+		return nil, "", ErrNotArchive
 	}
-	return nil, "", ErrNotArchive
+	return dir, format, err
+}
+
+// im4pHeader reads the start of an Image4 payload file: a DER sequence of the
+// string "IM4P", a type, a description and the payload as one octet string.
+// It returns where the payload's bytes start and how many there are. A payload
+// that reaches past the file's total bytes is not one.
+func im4pHeader(head []byte, total int64) (offset, size int64, ok bool) {
+	rest, _, ok := derValue(head, 0x30)
+	if !ok {
+		return 0, 0, false
+	}
+	rest, tag, ok := derString(rest)
+	if !ok || tag != "IM4P" {
+		return 0, 0, false
+	}
+	for range 2 { // the type and the description
+		if rest, _, ok = derString(rest); !ok {
+			return 0, 0, false
+		}
+	}
+	payload, size, ok := derValue(rest, 0x04)
+	offset = int64(len(head) - len(payload))
+	return offset, size, ok && size <= total-offset
+}
+
+// im4pContent returns what an Image4 payload file holds as a content of its
+// own. A payload stored as it is, such as a restore ramdisk, is read in
+// place. A compressed one is read whole and decompressed in memory.
+func im4pContent(content *Content) (*Content, error) {
+	head := make([]byte, 1024)
+	n, _ := content.ReadAt(head, 0)
+	offset, size, ok := im4pHeader(head[:n], content.Size)
+	if !ok {
+		return nil, ErrNotArchive
+	}
+	start := make([]byte, 16)
+	n, _ = content.ReadAt(start, offset)
+	lzss, _ := magic.IsLZSS(start[:n])
+	lzfse, _ := magic.IsLZFSE(start[:n])
+	if !lzss && !lzfse {
+		inner := &Content{ReaderAt: io.NewSectionReader(content, offset, size), Size: size}
+		if content.Stream != nil {
+			// Still a sequential source: reading its end reads all of it.
+			inner.Stream = func() (io.ReadCloser, error) {
+				return io.NopCloser(io.NewSectionReader(content, offset, size)), nil
+			}
+		}
+		return inner, nil
+	}
+	stream, err := content.stream()
+	if err != nil {
+		return nil, err
+	}
+	file := make([]byte, content.Size)
+	_, err = io.ReadFull(stream, file)
+	if err = errors.Join(err, stream.Close()); err != nil {
+		return nil, fmt.Errorf("failed to read the Image4 payload: %w", err)
+	}
+	payload, err := img4.ParsePayload(file)
+	if err != nil {
+		return nil, err
+	}
+	data, err := payload.GetData()
+	if err != nil {
+		return nil, fmt.Errorf("failed to decompress the Image4 payload: %w", err)
+	}
+	return &Content{ReaderAt: bytes.NewReader(data), Size: int64(len(data))}, nil
+}
+
+// derValue reads the header of the DER value at the start of b, which must
+// have the given tag. It returns what follows the header and the length the
+// header declares, which may reach past b.
+func derValue(b []byte, tag byte) (rest []byte, length int64, ok bool) {
+	if len(b) < 2 || b[0] != tag {
+		return nil, 0, false
+	}
+	if b[1] < 0x80 {
+		return b[2:], int64(b[1]), true
+	}
+	count := int(b[1] & 0x7f)
+	// A length of more than 7 bytes does not fit a file offset.
+	if count == 0 || count > 7 || len(b) < 2+count {
+		return nil, 0, false
+	}
+	for _, digit := range b[2 : 2+count] {
+		length = length<<8 | int64(digit)
+	}
+	return b[2+count:], length, true
+}
+
+// derString reads the IA5 string at the start of b and returns what follows.
+func derString(b []byte) (rest []byte, value string, ok bool) {
+	rest, length, ok := derValue(b, 0x16)
+	if !ok || length > int64(len(rest)) {
+		return nil, "", false
+	}
+	return rest[length:], string(rest[:length]), true
 }
 
 func aeaMetadataKey(content *Content, opts Options) ([]byte, error) {
@@ -173,68 +294,53 @@ func newZipDir(s *Session, zr *zip.Reader, source io.ReaderAt) Dir {
 	}}
 }
 
-type apfsDir struct {
-	fs *apfs.Reader
-	id uint64
-}
-
-func newAPFSDir(source io.ReaderAt, size int64) (Dir, error) {
-	source, size, err := extract.APFSPartition(source, size)
-	if err != nil {
-		return nil, err
-	}
-	filesystem, err := apfs.OpenReader(source, size)
-	if err != nil {
-		return nil, err
-	}
-	return &apfsDir{fs: filesystem, id: types.ROOT_DIR_INO_NUM}, nil
+// imageDir is one folder of a disk image's file system.
+type imageDir struct {
+	image Image
+	id    uint64
 }
 
 // List reads the directory's own records, which hold names, ids and types.
 // Sizes and modes are in each entry's inode; Stat reads one.
-func (d *apfsDir) List() ([]Entry, error) {
-	items, err := d.fs.ReadDirID(d.id)
+func (d *imageDir) List() ([]Entry, error) {
+	items, err := d.image.ReadDir(d.id)
 	if err != nil {
 		return nil, err
 	}
 	entries := make([]Entry, 0, len(items))
 	for _, item := range items {
-		entry := Entry{Name: item.Name, Size: -1, ref: item.ID}
-		switch item.Type {
-		case uint16(types.DT_DIR):
-			entry.Kind = Folder
-		case uint16(types.DT_LNK):
-			entry.Kind = Link
-		}
-		entries = append(entries, entry)
+		entries = append(entries, Entry{Name: item.Name, Kind: item.Kind, Size: -1, ref: item.ID})
 	}
 	return entries, nil
 }
 
-func (d *apfsDir) Enter(e Entry) (Dir, error) {
-	return &apfsDir{fs: d.fs, id: e.ref.(uint64)}, nil
+func (d *imageDir) Enter(e Entry) (Dir, error) {
+	return &imageDir{image: d.image, id: e.ref.(uint64)}, nil
 }
 
-func (d *apfsDir) Open(e Entry) (*Content, error) {
+func (d *imageDir) Open(e Entry) (*Content, error) {
 	if e.Kind != File {
 		return nil, fmt.Errorf("%s is not a regular file", e.Name)
 	}
-	file, err := d.fs.OpenFileID(e.ref.(uint64))
+	file, size, err := d.image.Open(e.ref.(uint64))
 	if err != nil {
 		return nil, err
 	}
-	return &Content{ReaderAt: file, Size: file.Size}, nil
+	return &Content{ReaderAt: file, Size: size}, nil
 }
 
-func (d *apfsDir) Stat(e Entry) (Entry, error) {
+func (d *imageDir) Stat(e Entry) (Entry, error) {
 	id := e.ref.(uint64)
-	info, err := d.fs.StatID(id)
+	info, err := d.image.Stat(id)
 	if err != nil {
 		return e, err
 	}
-	e.Mode = info.Mode
+	e.Mode, e.ModTime = info.Mode, info.ModTime
+	if e.Kind == File {
+		e.Size = info.Size
+	}
 	if e.Kind == Link {
-		e.Link, err = d.fs.Readlink(id)
+		e.Link, err = d.image.Readlink(id)
 	}
 	return e, err
 }

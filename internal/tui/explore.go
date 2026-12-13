@@ -15,6 +15,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/blacktop/go-plist"
 	"github.com/blacktop/ipsw/internal/explore"
+	"github.com/blacktop/ipsw/internal/magic"
 )
 
 // level is one folder on the path from the target's root to where the user is.
@@ -74,6 +75,7 @@ type preview struct {
 	lines   []string // text content, or the names inside a folder
 	spans   [][]span // lines split for syntax colouring; nil when plain
 	data    []byte   // content shown as a hex dump
+	macho   bool     // the file is a Mach-O, which enter reports on
 	note    string   // shown in place of content
 	scroll  int
 	pending bool
@@ -86,11 +88,10 @@ type (
 		err     error
 	}
 	enteredMsg struct {
-		from   *level
-		entry  explore.Entry
-		dir    explore.Dir
-		format string
-		err    error
+		from    *level
+		entry   explore.Entry
+		entered explore.Entered
+		err     error
 	}
 	previewDueMsg struct{ gen int }
 	previewMsg    struct {
@@ -132,6 +133,7 @@ type Explorer struct {
 	frame    int
 	slide    float64 // cells the list is still shifted by after entering or leaving a folder
 	preview  preview
+	report   *report // shown over the panes when not nil
 	gen      int
 
 	filter textinput.Model
@@ -200,8 +202,8 @@ func (m *Explorer) enter(e explore.Entry) tea.Cmd {
 	}
 	m.busy = "Opening " + e.Name
 	return func() tea.Msg {
-		dir, format, err := session.Enter(from.dir, e)
-		return enteredMsg{from: from, entry: e, dir: dir, format: format, err: err}
+		entered, err := session.Enter(from.dir, e)
+		return enteredMsg{from: from, entry: e, entered: entered, err: err}
 	}
 }
 
@@ -251,12 +253,12 @@ func buildPreview(session *explore.Session, dir explore.Dir, entry explore.Entry
 		p.kind = "link"
 	case explore.Folder:
 		p.kind = "folder"
-		child, _, err := session.Enter(dir, entry)
+		entered, err := session.Enter(dir, entry)
 		if err != nil {
 			p.note = err.Error()
 			return p
 		}
-		entries, err := session.List(child)
+		entries, err := session.List(entered.Dir)
 		if err != nil {
 			p.note = err.Error()
 			return p
@@ -279,6 +281,7 @@ func buildPreview(session *explore.Session, dir explore.Dir, entry explore.Entry
 		}
 		p.entry.Size = size
 		p.kind, p.lines, p.data = describe(head, int64(len(head)) == size)
+		p.macho, _ = magic.IsMachOData(head)
 		if p.lines != nil {
 			p.spans = highlight(entry.Name, p.lines)
 		}
@@ -339,48 +342,13 @@ func trimPartialRune(b []byte) []byte {
 	return b
 }
 
-// hexPerRow is how many bytes a hex dump line shows in a pane inner cells wide.
-func hexPerRow(inner int) int {
-	if inner < 80 {
-		return 8
-	}
-	return 16
-}
-
 // rows is how many lines the content takes in a pane inner cells wide.
 func (p preview) rows(inner int) int {
 	if p.data == nil {
 		return len(p.lines)
 	}
-	perRow := hexPerRow(inner)
+	perRow := hexShapeFor(len(p.data), inner).perRow
 	return (len(p.data) + perRow - 1) / perRow
-}
-
-// hexLines dumps count lines of data from line first, perRow bytes on each, as
-// the offset, hex and text columns.
-func hexLines(data []byte, perRow, first, count int) [][3]string {
-	lines := make([][3]string, 0, max(0, count))
-	for off := first * perRow; off < min(len(data), (first+count)*perRow); off += perRow {
-		row := data[off:min(off+perRow, len(data))]
-		var hex, text strings.Builder
-		for i, b := range row {
-			if i == 8 {
-				hex.WriteByte(' ')
-			}
-			fmt.Fprintf(&hex, "%02x ", b)
-			if b >= 0x20 && b < 0x7f {
-				text.WriteByte(b)
-			} else {
-				text.WriteByte('.')
-			}
-		}
-		lines = append(lines, [3]string{
-			fmt.Sprintf("%08x  ", off),
-			fmt.Sprintf("%-*s ", perRow*3+perRow/9, hex.String()),
-			text.String(),
-		})
-	}
-	return lines
 }
 
 func (m *Explorer) extract() tea.Cmd {
@@ -439,6 +407,9 @@ func (m *Explorer) update(msg tea.Msg) tea.Cmd {
 		m.width, m.height = msg.Width, msg.Height
 	case tea.BackgroundColorMsg:
 		m.styles = newExploreStyles(msg.IsDark())
+		if m.report != nil {
+			m.report.lines = nil
+		}
 	case spinner.TickMsg:
 		if !m.animating() {
 			m.spinning = false
@@ -525,8 +496,11 @@ func (m *Explorer) entered(msg enteredMsg) tea.Cmd {
 		return m.say(msg.entry.Name+" is not an archive or disk image, so there is nothing to open", false)
 	case msg.err != nil:
 		return m.say(fmt.Sprintf("Failed to open %s: %v", msg.entry.Name, msg.err), true)
+	case msg.entered.MachO != nil:
+		m.report = newReport(msg.entry.Name, msg.entered)
+		return nil
 	}
-	return m.push(&level{dir: msg.dir, name: msg.entry.Name, format: msg.format})
+	return m.push(&level{dir: msg.entered.Dir, name: msg.entry.Name, format: msg.entered.Format})
 }
 
 // push makes next the current folder, listing it if that has not been done.
@@ -574,6 +548,9 @@ func (m *Explorer) back(n int) tea.Cmd {
 func (m *Explorer) key(msg tea.KeyPressMsg) tea.Cmd {
 	if m.filter.Focused() {
 		return m.filterKey(msg)
+	}
+	if m.report != nil {
+		return m.reportKey(msg)
 	}
 	l, page := m.current(), m.listHeight()
 	switch msg.String() {
@@ -626,6 +603,45 @@ func (m *Explorer) key(msg tea.KeyPressMsg) tea.Cmd {
 	return nil
 }
 
+// reportKey handles a key while a report covers the panes.
+func (m *Explorer) reportKey(msg tea.KeyPressMsg) tea.Cmd {
+	page := m.reportRoom()
+	switch msg.String() {
+	case "q", "ctrl+c":
+		return tea.Quit
+	case "?":
+		m.help = !m.help
+	case "esc", "left", "h", "backspace", "enter":
+		if m.help {
+			m.help = false
+			return nil
+		}
+		m.report = nil
+	case "tab":
+		m.report.show(m.report.arch + 1)
+	case "shift+tab":
+		m.report.show(m.report.arch - 1)
+	case "up", "k":
+		m.scrollReport(-1)
+	case "down", "j":
+		m.scrollReport(1)
+	case "pgup", "ctrl+u":
+		m.scrollReport(-page)
+	case "pgdown", "ctrl+d", "space":
+		m.scrollReport(page)
+	case "home", "g":
+		m.scrollReport(-1 << 30)
+	case "end", "G":
+		m.scrollReport(1 << 30)
+	}
+	return nil
+}
+
+func (m *Explorer) scrollReport(delta int) {
+	lines := m.report.layout(m.styles, m.width-2)
+	m.report.scrollBy(delta, len(lines)-m.reportRoom())
+}
+
 func (m *Explorer) filterKey(msg tea.KeyPressMsg) tea.Cmd {
 	switch msg.String() {
 	case "esc":
@@ -666,6 +682,8 @@ func (m *Explorer) wheel(msg tea.MouseWheelMsg) tea.Cmd {
 		delta = -3
 	}
 	switch m.zoneAt(msg.X, msg.Y).name {
+	case zoneReport:
+		m.scrollReport(delta)
 	case zonePreview:
 		m.scrollPreview(delta)
 	case zoneList:
@@ -678,7 +696,10 @@ func (m *Explorer) click(x, y int) tea.Cmd {
 	z := m.zoneAt(x, y)
 	switch z.name {
 	case zoneCrumb:
+		m.report = nil
 		return m.back(len(m.stack) - 1 - z.index)
+	case zoneTab:
+		m.report.show(z.index)
 	case zoneParent:
 		if len(m.stack) < 2 || z.index < 0 {
 			return nil

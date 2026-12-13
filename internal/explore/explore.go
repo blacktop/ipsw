@@ -120,10 +120,15 @@ func Open(target string, opts Options) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.Root, s.Format, err = s.archive(s.Name, content); err != nil {
+	entered, err := s.open(s.Name, content)
+	if err == nil && entered.Dir == nil {
+		err = ErrNotArchive // a Mach-O file is not a tree to browse
+	}
+	if err != nil {
 		_ = s.Close()
 		return nil, fmt.Errorf("failed to open %s: %w", s.Name, err)
 	}
+	s.Root, s.Format = entered.Dir, entered.Format
 	return s, nil
 }
 
@@ -205,27 +210,37 @@ func (s *Session) List(d Dir) ([]Entry, error) {
 	return entries, nil
 }
 
-// Enter opens a folder, or a file as the archive it holds. format names the
-// archive's format and is empty for a plain folder. A file that is not an
-// archive returns ErrNotArchive.
-func (s *Session) Enter(d Dir, e Entry) (child Dir, format string, err error) {
+// Entered is what Enter found in an entry.
+type Entered struct {
+	Dir    Dir     // a folder, or the root of the archive a file holds
+	Format string  // what the file holds, outermost first; empty for a plain folder
+	MachO  []MachO // for a Mach-O file, in place of Dir: one for each architecture
+}
+
+// Enter opens a folder, a file as the archive it holds, or a Mach-O file as
+// its header and load commands. Any other file returns ErrNotArchive.
+func (s *Session) Enter(d Dir, e Entry) (Entered, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e.Kind == Folder {
-		child, err = d.Enter(e)
-		return child, "", err
+		child, err := d.Enter(e)
+		return Entered{Dir: child}, err
 	}
 	content, err := d.Open(e)
 	if err != nil {
-		return nil, "", err
+		return Entered{}, err
 	}
-	if child, format, err = s.archive(e.Name, content); err != nil {
-		return nil, "", errors.Join(err, content.close())
-	}
-	if content.closer != nil {
+	entered, err := s.open(e.Name, content)
+	switch {
+	case err != nil:
+		return Entered{}, errors.Join(err, content.close())
+	case entered.Dir == nil:
+		// A Mach-O was read to the end; an archive reads its content later.
+		return entered, content.close()
+	case content.closer != nil:
 		s.closers = append(s.closers, content.closer)
 	}
-	return child, format, nil
+	return entered, nil
 }
 
 // SlowOpen reports whether reading a file in d costs far more than the file's
@@ -261,6 +276,24 @@ func (s *Session) Head(d Dir, e Entry, n int) ([]byte, int64, error) {
 		return nil, 0, err
 	}
 	return head[:read], content.Size, nil
+}
+
+// ReadFile returns a file's bytes. The result grows as bytes arrive, so a size
+// an archive declares wrongly allocates nothing.
+func (s *Session) ReadFile(d Dir, e Entry) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	content, err := d.Open(e)
+	if err != nil {
+		return nil, err
+	}
+	defer content.close()
+	in, err := content.stream()
+	if err != nil {
+		return nil, err
+	}
+	defer in.Close()
+	return io.ReadAll(in)
 }
 
 // maxDepth bounds Extract's recursion. macOS limits a path to 1024 bytes, so
@@ -305,10 +338,11 @@ func (s *Session) extract(root *os.Root, d Dir, e Entry, rel string, progress fu
 
 // extractEach writes the entries of folder e, one at a time, below name.
 func (s *Session) extractEach(root *os.Root, d Dir, e Entry, name string, progress func(int64)) (int, error) {
-	child, _, err := s.Enter(d, e)
+	entered, err := s.Enter(d, e)
 	if err != nil {
 		return 0, err
 	}
+	child := entered.Dir
 	entries, err := s.List(child)
 	if err != nil {
 		return 0, err

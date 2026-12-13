@@ -21,6 +21,8 @@ const (
 	zoneParent  = "parent"
 	zoneList    = "list"
 	zonePreview = "preview"
+	zoneReport  = "report"
+	zoneTab     = "tab"
 	zoneHelp    = "help"
 )
 
@@ -32,8 +34,8 @@ type zone struct {
 }
 
 type exploreStyles struct {
-	accent, accent2, folder, archive, text, muted, border, bad, good color.Color
-	selected, hovered                                                color.Color
+	accent, accent2, folder, archive, text, muted, faint, border, bad, good color.Color
+	selected, hovered                                                       color.Color
 }
 
 func newExploreStyles(dark bool) exploreStyles {
@@ -42,8 +44,9 @@ func newExploreStyles(dark bool) exploreStyles {
 	return exploreStyles{
 		accent: c("#6B4FD8", "#B79CFF"), accent2: c("#0F9E8E", "#5EEAD4"),
 		folder: c("#1D6FD1", "#7CC4FF"), archive: c("#C2337A", "#FF9CCB"),
-		text: c("#1F1F24", "#E6E6EA"), muted: c("#8A8A96", "#7C7C8A"), border: c("#D0D0DA", "#3A3A46"),
-		bad: c("#C81E3A", "#FF6B81"), good: c("#0E8A4A", "#6EE7A0"),
+		text: c("#1F1F24", "#E6E6EA"), muted: c("#8A8A96", "#7C7C8A"), faint: c("#C6C6D0", "#4A4A58"),
+		border: c("#D0D0DA", "#3A3A46"),
+		bad:    c("#C81E3A", "#FF6B81"), good: c("#0E8A4A", "#6EE7A0"),
 		selected: c("#E3DBFF", "#3A2F6B"), hovered: c("#F0F0F4", "#26262E"),
 	}
 }
@@ -142,7 +145,7 @@ func (m *Explorer) zoneAt(x, y int) zone {
 	row := y - hit.Bounds().Min.Y - 1
 	onRow := row >= 0 && row < m.listHeight()
 	switch {
-	case name == zoneCrumb:
+	case name == zoneCrumb, name == zoneTab:
 		z.index, _ = strconv.Atoi(arg)
 	case name == zoneList && onRow:
 		z.index = m.current().top + row
@@ -156,14 +159,12 @@ func (m *Explorer) View() tea.View {
 	if m.width == 0 || m.height == 0 {
 		return tea.NewView("")
 	}
-	parentW, listW, previewW := m.widths()
 	layers := m.header()
-	if parentW > 0 {
-		layers = append(layers, lipgloss.NewLayer(m.parentPane(parentW)).ID(zoneParent).Y(1))
-	}
-	layers = append(layers, lipgloss.NewLayer(m.listPane(listW)).ID(zoneList).X(parentW).Y(1))
-	if previewW > 0 {
-		layers = append(layers, lipgloss.NewLayer(m.previewPane(previewW)).ID(zonePreview).X(parentW+listW).Y(1))
+	if m.report != nil {
+		layers = append(layers, lipgloss.NewLayer(m.reportPane()).ID(zoneReport).Y(1))
+		layers = append(layers, m.reportTabs()...)
+	} else {
+		layers = append(layers, m.panes()...)
 	}
 	layers = append(layers, lipgloss.NewLayer(m.footer()).Y(m.height-1))
 	if m.help {
@@ -184,6 +185,21 @@ func (m *Explorer) View() tea.View {
 		v.ProgressBar = tea.NewProgressBar(tea.ProgressBarIndeterminate, 0)
 	}
 	return v
+}
+
+// panes is the parent folder, the current folder and the preview, as many of
+// them as the width has room for.
+func (m *Explorer) panes() []*lipgloss.Layer {
+	parentW, listW, previewW := m.widths()
+	layers := make([]*lipgloss.Layer, 0, 3)
+	if parentW > 0 {
+		layers = append(layers, lipgloss.NewLayer(m.parentPane(parentW)).ID(zoneParent).Y(1))
+	}
+	layers = append(layers, lipgloss.NewLayer(m.listPane(listW)).ID(zoneList).X(parentW).Y(1))
+	if previewW > 0 {
+		layers = append(layers, lipgloss.NewLayer(m.previewPane(previewW)).ID(zonePreview).X(parentW+listW).Y(1))
+	}
+	return layers
 }
 
 // header is the title, the path as crumbs the mouse can click, and, for a
@@ -372,6 +388,58 @@ func (m *Explorer) previewPane(w int) string {
 	return m.pane(title, lines, w, m.hover.name == zonePreview)
 }
 
+// reportPane draws the report across the whole width, from its scroll
+// position.
+func (m *Explorer) reportPane() string {
+	r, room, inner := m.report, m.reportRoom(), m.width-2
+	lines := r.layout(m.styles, inner)
+	r.scrollBy(0, len(lines)-room)
+	top := r.scroll[r.arch]
+	title := r.name + " · " + r.format
+	if len(lines) > room {
+		title += fmt.Sprintf(" · %d%%", (top+room)*100/len(lines))
+	}
+	lines = lines[top:min(len(lines), top+room)]
+	if r.tabbed() {
+		// The tabs are layers of their own, drawn over the first line.
+		rule := fit(" "+fg(m.styles.border).Render(strings.Repeat("─", max(0, inner-2))), inner)
+		lines = append([]string{strings.Repeat(" ", inner), rule}, lines...)
+	}
+	return m.pane(title, lines, m.width, true)
+}
+
+// reportRoom is how many lines of a report fit under its tabs.
+func (m *Explorer) reportRoom() int {
+	if m.report.tabbed() {
+		return max(1, m.listHeight()-2)
+	}
+	return m.listHeight()
+}
+
+// reportTabs is one tab for each architecture of a universal file, each a
+// layer the mouse can click.
+func (m *Explorer) reportTabs() []*lipgloss.Layer {
+	s, r := m.styles, m.report
+	if !r.tabbed() {
+		return nil
+	}
+	layers := make([]*lipgloss.Layer, 0, len(r.arches))
+	x := 2
+	for i, arch := range r.arches {
+		tab := fg(s.muted)
+		if i == r.arch {
+			tab = fg(s.accent).Bold(true).Background(s.selected)
+		}
+		if m.hover.name == zoneTab && m.hover.index == i {
+			tab = tab.Underline(true)
+		}
+		layer := lipgloss.NewLayer(tab.Render(" " + printable(arch.Arch) + " ")).ID(zoneTab + ":" + strconv.Itoa(i))
+		layers = append(layers, layer.X(x).Y(2).Z(1))
+		x += layer.Width() + 1
+	}
+	return layers
+}
+
 // facts is the line under the name: what the entry is, its size, mode and date.
 func (p preview) facts() string {
 	entry := p.entry
@@ -410,6 +478,9 @@ func (m *Explorer) previewMeta(inner int) []string {
 	if format := explore.FormatHint(entry.Name); format != "" && entry.Kind == explore.File {
 		add(fg(s.archive).Render("◆ press enter to open this " + format + " as a folder"))
 	}
+	if p.macho {
+		add(fg(s.archive).Render("◆ press enter for its load commands"))
+	}
 	add(fg(s.border).Render(strings.Repeat("─", max(0, inner-2))))
 	switch {
 	case p.pending:
@@ -428,9 +499,11 @@ func (m *Explorer) previewBody(inner, room int) []string {
 	last := min(p.rows(inner), p.scroll+room)
 	lines := make([]string, 0, max(0, last-p.scroll))
 	if p.data != nil {
-		for _, col := range hexLines(p.data, hexPerRow(inner), p.scroll, last-p.scroll) {
-			line := fg(s.muted).Render(col[0]) + fg(s.text).Render(col[1]) + fg(s.accent2).Render(col[2])
-			lines = append(lines, fit(" "+line, inner))
+		shape := hexShapeFor(len(p.data), inner)
+		perRow := shape.perRow
+		for off := p.scroll * perRow; off < min(len(p.data), last*perRow); off += perRow {
+			row := p.data[off:min(off+perRow, len(p.data))]
+			lines = append(lines, fit(" "+s.hexLine(off, row, shape), inner))
 		}
 		return lines
 	}
@@ -449,6 +522,12 @@ func (m *Explorer) previewBody(inner, room int) []string {
 func (m *Explorer) footer() string {
 	s := m.styles
 	hints := fg(s.muted).Render("↑↓ move  ↵ open  ← back  / filter  x extract  y copy path  ? help  q quit ")
+	if m.report != nil {
+		hints = fg(s.muted).Render("↑↓ scroll  g G top, bottom  ← back  ? help  q quit ")
+		if m.report.tabbed() {
+			hints = fg(s.muted).Render("↑↓ scroll  ⇥ architecture  ← back  ? help  q quit ")
+		}
+	}
 	var left string
 	switch {
 	case m.filter.Focused():
@@ -490,6 +569,7 @@ func (m *Explorer) helpBox() string {
 	s := m.styles
 	rows := [][2]string{
 		{"↑ ↓  j k", "move"}, {"↵  →  l", "open a folder, archive or disk image"}, {"←  h  esc", "back"},
+		{"↵ on a Mach-O", "show its header and load commands"}, {"tab", "next architecture of a universal Mach-O"},
 		{"space", "read a file that is slow to open"}, {"J K", "scroll the preview"}, {"/", "filter this folder"},
 		{"x", "extract the selection to " + ansi.Truncate(m.output, 28, "…")}, {"y", "copy the path"}, {"g G", "top, bottom"},
 		{"click", "select; double-click to open"}, {"wheel", "scroll the list or the preview"},
