@@ -3,6 +3,9 @@ package explore
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
+	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -43,5 +46,35 @@ func TestReadFile(t *testing.T) {
 		if err != nil || !bytes.Equal(got, want) {
 			t.Errorf("ReadFile(%s) = %d bytes, %v; want %d", e.Name, len(got), err, len(want))
 		}
+	}
+}
+
+type readAtFunc func(p []byte, off int64) (int, error)
+
+func (f readAtFunc) ReadAt(p []byte, off int64) (int, error) { return f(p, off) }
+
+// oneFileDir opens every entry as the same content.
+type oneFileDir struct{ content *Content }
+
+func (d oneFileDir) List() ([]Entry, error)       { return nil, nil }
+func (d oneFileDir) Enter(Entry) (Dir, error)     { return nil, ErrNotArchive }
+func (d oneFileDir) Open(Entry) (*Content, error) { return d.content, nil }
+
+// TestHead checks that a file shorter than its listed size gives the bytes it
+// has, and that a failed read is not taken for one: a dropped connection
+// reports an error that wraps io.EOF.
+func TestHead(t *testing.T) {
+	short := oneFileDir{&Content{ReaderAt: bytes.NewReader([]byte("fake")), Size: 64}}
+	head, size, err := new(Session).Head(short, Entry{Name: "fake"}, 16)
+	if err != nil || string(head) != "fake" || size != 64 {
+		t.Errorf("short file: Head = %q, %d, %v", head, size, err)
+	}
+
+	dropped := &url.Error{Op: "Get", URL: "http://fake.test/fake.ipsw", Err: io.EOF}
+	failing := oneFileDir{&Content{Size: 64, ReaderAt: readAtFunc(func([]byte, int64) (int, error) {
+		return 0, dropped
+	})}}
+	if head, _, err := new(Session).Head(failing, Entry{Name: "fake"}, 16); !errors.Is(err, dropped) {
+		t.Errorf("failed read: Head = %q, %v, want the read error", head, err)
 	}
 }

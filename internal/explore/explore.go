@@ -270,12 +270,11 @@ func (s *Session) Head(d Dir, e Entry, n int) ([]byte, int64, error) {
 		return nil, 0, err
 	}
 	defer content.close()
-	head := make([]byte, max(0, min(int64(n), content.Size)))
-	read, err := content.ReadAt(head, 0)
-	if err != nil && !errors.Is(err, io.EOF) {
+	head, err := probe(content, 0, max(0, min(int64(n), content.Size)))
+	if err != nil {
 		return nil, 0, err
 	}
-	return head[:read], content.Size, nil
+	return head, content.Size, nil
 }
 
 // ReadFile returns a file's bytes. The result grows as bytes arrive, so a size
