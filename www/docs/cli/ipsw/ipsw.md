@@ -35,6 +35,7 @@ Download and Parse IPSWs (and SO much more)
 * [ipsw dtree](/docs/cli/ipsw/dtree)	 - Parse DeviceTree
 * [ipsw dyld](/docs/cli/ipsw/dyld)	 - Parse dyld_shared_cache
 * [ipsw ent](/docs/cli/ipsw/ent)	 - Manage and search entitlements database
+* [ipsw explore](/docs/cli/ipsw/explore)	 - Browse firmware in place, local or remote
 * [ipsw extract](/docs/cli/ipsw/extract)	 - Extract kernelcache, dyld_shared_cache or DeviceTree from IPSW/OTA
 * [ipsw fw](/docs/cli/ipsw/fw)	 - Firmware commands
 * [ipsw idev](/docs/cli/ipsw/idev)	 - USB connected device commands
