@@ -358,6 +358,37 @@ func TestExtractFromMountedDscDMGsExplicitArchesSkipPicker(t *testing.T) {
 	}
 }
 
+func TestDscCandidatesWithoutTerminal(t *testing.T) {
+	oneCache := []dscCandidate{
+		{path: "/mnt/sys/dyld_shared_cache_arm64e"},
+		{path: "/mnt/sys/dyld_shared_cache_arm64e.01"},
+		{path: "/mnt/sys/dyld_shared_cache_arm64e.map"},
+	}
+	got, err := dscCandidatesWithoutTerminal(oneCache)
+	if err != nil {
+		t.Fatalf("the files of one cache must need no choice: %v", err)
+	}
+	if !slices.Equal(got, oneCache) {
+		t.Fatalf("one cache = %v, want %v", got, oneCache)
+	}
+
+	twoCaches := append(slices.Clone(oneCache),
+		dscCandidate{path: "/mnt/rosetta/aot_shared_cache.0"},
+		dscCandidate{path: "/mnt/rosetta/aot_shared_cache.1"},
+	)
+	got, err = dscCandidatesWithoutTerminal(twoCaches)
+	if !errors.Is(err, ErrDscSelectionNeeded) {
+		t.Fatalf("two caches error = %v, want ErrDscSelectionNeeded", err)
+	}
+	if got != nil {
+		t.Fatalf("two caches = %v, want none", got)
+	}
+	want := "found dyld_shared_cache_arm64e, aot_shared_cache and"
+	if !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "--dyld-arch") {
+		t.Fatalf("error %q does not name each cache once and the flag", err)
+	}
+}
+
 func writeDscFixture(t *testing.T, root, path, contents string) string {
 	t.Helper()
 	path = filepath.Join(root, filepath.FromSlash(path))

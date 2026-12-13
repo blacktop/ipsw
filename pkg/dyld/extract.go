@@ -26,11 +26,13 @@ import (
 	"github.com/blacktop/ipsw/pkg/ota/ridiff"
 	"github.com/vbauerster/mpb/v8"
 	"github.com/vbauerster/mpb/v8/decor"
+	"golang.org/x/term"
 )
 
 var ErrNoCryptex = errors.New("cryptex-system NOT found in remote zip")
 var ErrNoDscFound = errors.New("failed to find dyld_shared_cache(s)")
 var ErrNoDscForArch = errors.New("no dyld_shared_cache files found matching the specified archs")
+var ErrDscSelectionNeeded = errors.New("more than one dyld_shared_cache to choose from")
 
 var DscArches = []string{
 	"arm64", "arm64e", "arm64e_x1", "arm64_32", "x86_64", "x86_64h", "aot",
@@ -554,7 +556,31 @@ func collectDscCandidates(i *info.Info, dmgs []mountedDscDMG, driverkit, all boo
 	return candidates, nil
 }
 
+// dscCandidatesWithoutTerminal resolves the cache selection when nobody can
+// answer a prompt: the files of one cache need no choice, several caches need
+// an architecture.
+func dscCandidatesWithoutTerminal(candidates []dscCandidate) ([]dscCandidate, error) {
+	var caches []string
+	for _, candidate := range candidates {
+		name, _, _ := strings.Cut(filepath.Base(candidate.path), ".")
+		if !slices.Contains(caches, name) {
+			caches = append(caches, name)
+		}
+	}
+	if len(caches) <= 1 {
+		return candidates, nil
+	}
+	return nil, fmt.Errorf(
+		"%w: found %s and there is no terminal to choose on; name the architecture(s) to extract (--dyld-arch)",
+		ErrDscSelectionNeeded, strings.Join(caches, ", "),
+	)
+}
+
 func promptForDscCandidates(candidates []dscCandidate) ([]dscCandidate, error) {
+	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
+		return dscCandidatesWithoutTerminal(candidates)
+	}
+
 	options := make([]string, 0, len(candidates))
 	for _, candidate := range candidates {
 		options = append(options, candidate.path)
