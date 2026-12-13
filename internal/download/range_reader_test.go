@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -88,6 +89,55 @@ func TestRangeReader(t *testing.T) {
 				t.Fatal("accepted negative offset")
 			}
 		})
+	}
+}
+
+func TestRangeReaderPinsGETValidator(t *testing.T) {
+	data := make([]byte, 3*rangePageSize)
+	matches := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodHead {
+			w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+			return
+		}
+		switch req.Header.Get("Range") {
+		case fmt.Sprintf("bytes=0-%d", rangePageSize-1):
+			w.Header().Set("ETag", `"one"`)
+		case fmt.Sprintf("bytes=%d-%d", rangePageSize, 2*rangePageSize-1):
+			w.Header().Set("ETag", `"two"`)
+		default:
+			matches <- req.Header.Get("If-Match")
+			w.Header().Set("ETag", `"three"`)
+		}
+		serveRange(w, req, data)
+	}))
+	defer server.Close()
+	r, err := NewRangeReader(server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Either page can pin the validator, but only that page may succeed.
+	var errs [2]error
+	var wg sync.WaitGroup
+	for i := range errs {
+		wg.Go(func() {
+			_, errs[i] = r.ReadAt(make([]byte, 1), int64(i*rangePageSize))
+		})
+	}
+	wg.Wait()
+	if (errs[0] == nil) == (errs[1] == nil) {
+		t.Fatalf("expected one successful read, got %v", errs)
+	}
+	want := `"one"`
+	if errs[1] == nil {
+		want = `"two"`
+	}
+	_, err = r.ReadAt(make([]byte, 1), 2*rangePageSize)
+	if err == nil || !strings.Contains(err.Error(), "ETag") {
+		t.Fatalf("changed GET validator returned %v", err)
+	}
+	if got := <-matches; got != want {
+		t.Fatalf("If-Match = %q, want %q", got, want)
 	}
 }
 

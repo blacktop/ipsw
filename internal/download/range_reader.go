@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -22,7 +23,7 @@ type RangeReader struct {
 	client                *http.Client
 	url, agent            string
 	size                  int64
-	etag                  string
+	etag                  atomic.Pointer[string]    // first strong validator from HEAD or a range GET
 	cache                 *lru.Cache[int64, []byte] // page offset -> page, never modified
 	pages                 singleflight.Group
 	requests, transferred atomic.Int64
@@ -68,16 +69,21 @@ func NewRangeReader(url string, config *RemoteConfig) (*RangeReader, error) {
 	if resp.StatusCode != http.StatusOK || resp.ContentLength <= 0 {
 		return nil, fmt.Errorf("remote image size unavailable: %s", resp.Status)
 	}
-	etag := resp.Header.Get("ETag")
-	if len(etag) > 2 && etag[:2] == "W/" {
-		etag = ""
-	}
 	cache, err := lru.New[int64, []byte](rangeCacheSize / rangePageSize)
 	if err != nil {
 		return nil, err
 	}
-	return &RangeReader{client: &bounded, url: url, agent: agent, size: resp.ContentLength, etag: etag, cache: cache}, nil
+	r := &RangeReader{client: &bounded, url: url, agent: agent, size: resp.ContentLength, cache: cache}
+	r.pinETag(resp.Header.Get("ETag"))
+	return r, nil
 }
+
+func (r *RangeReader) pinETag(tag string) {
+	if tag != "" && !strings.HasPrefix(tag, "W/") {
+		r.etag.CompareAndSwap(nil, &tag)
+	}
+}
+
 func (r *RangeReader) Size() int64 { return r.size }
 func (r *RangeReader) Stats() (requests, bytes int64) {
 	return r.requests.Load(), r.transferred.Load()
@@ -104,8 +110,9 @@ func (r *RangeReader) fetchOnce(offset int64, dst []byte) (retry bool, err error
 	req.Header.Set("User-Agent", r.agent)
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+int64(size)-1))
-	if r.etag != "" {
-		req.Header.Set("If-Match", r.etag)
+	pinned := r.etag.Load()
+	if pinned != nil {
+		req.Header.Set("If-Match", *pinned)
 	}
 	r.requests.Add(1)
 	resp, err := r.client.Do(req)
@@ -119,9 +126,17 @@ func (r *RangeReader) fetchOnce(offset int64, dst []byte) (retry bool, err error
 	want := fmt.Sprintf("bytes %d-%d/%d", offset, offset+int64(size)-1, r.size)
 	if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Range") != want ||
 		(resp.ContentLength >= 0 && resp.ContentLength != int64(size)) ||
-		(r.etag != "" && resp.Header.Get("ETag") != "" && resp.Header.Get("ETag") != r.etag) ||
 		(resp.Header.Get("Content-Encoding") != "" && resp.Header.Get("Content-Encoding") != "identity") {
 		return false, fmt.Errorf("invalid HTTP range response: %s, Content-Range=%q, expected %q", resp.Status, resp.Header.Get("Content-Range"), want)
+	}
+	tag := resp.Header.Get("ETag")
+	if pinned == nil {
+		// Concurrent first requests may have gone out without If-Match.
+		r.pinETag(tag)
+		pinned = r.etag.Load()
+	}
+	if pinned != nil && tag != "" && *pinned != tag {
+		return false, fmt.Errorf("remote image ETag changed from %q to %q", *pinned, tag)
 	}
 	n, err := io.ReadFull(resp.Body, dst)
 	r.transferred.Add(int64(n))
