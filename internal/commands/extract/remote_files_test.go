@@ -23,18 +23,12 @@ import (
 	"github.com/blacktop/ipsw/pkg/plist"
 )
 
-// A small synthetic sealed APFS tree with a physical extent tree and a single
-// file near the end of an otherwise unread 8 MiB volume. No Apple data is used.
-func rangedFixture(t *testing.T) []byte {
-	t.Helper()
+func rangedSuperblocks(block func(int) []byte, seal func([]byte), blocks int) {
 	le := binary.LittleEndian
-	image := make([]byte, 8<<20)
-	seal := func(b []byte) { le.PutUint64(b, types.CreateChecksum(b[8:])) }
-	block := func(index int) []byte { return image[index*4096 : (index+1)*4096] }
 	b := block(0)
 	copy(b[32:], "NXSB")
 	le.PutUint32(b[36:], 4096)
-	le.PutUint64(b[40:], uint64(len(image)/4096))
+	le.PutUint64(b[40:], uint64(blocks))
 	le.PutUint64(b[16:], 1)
 	le.PutUint64(b[160:], 1)
 	le.PutUint64(b[184:], 100)
@@ -44,15 +38,27 @@ func rangedFixture(t *testing.T) []byte {
 	seal(b)
 	b = block(3)
 	copy(b[32:], "APSB")
-	le.PutUint64(b[56:], uint64(types.APFS_INCOMPAT_SEALED_VOLUME)) // permits the header-less hashed leaf
+	le.PutUint64(b[56:], uint64(types.APFS_INCOMPAT_SEALED_VOLUME))
 	le.PutUint64(b[128:], 4)
 	le.PutUint64(b[136:], 200)
+	le.PutUint64(b[1024:], 202) // apfs_integrity_meta_oid
 	le.PutUint64(b[1032:], 8)
 	seal(b)
 	b = block(4)
 	le.PutUint64(b[48:], 5)
 	le.PutUint64(b[16:], 1)
 	seal(b)
+}
+
+// A small synthetic sealed APFS tree with a physical extent tree and a single
+// file near the end of an otherwise unread 8 MiB volume. No Apple data is used.
+func rangedFixture(t *testing.T) []byte {
+	t.Helper()
+	le := binary.LittleEndian
+	image := make([]byte, 8<<20)
+	seal := func(b []byte) { le.PutUint64(b, types.CreateChecksum(b[8:])) }
+	block := func(index int) []byte { return image[index*4096 : (index+1)*4096] }
+	rangedSuperblocks(block, seal, len(image)/4096)
 	type rec struct{ k, v []byte }
 	pair := func(oid, physical uint64) rec {
 		k := make([]byte, 16)
@@ -91,7 +97,12 @@ func rangedFixture(t *testing.T) []byte {
 		}
 	}
 	node(2, 3, 0, []rec{pair(100, 3)})
-	node(5, 3, 0, []rec{pair(200, 6), pair(201, 7)})
+	node(5, 3, 0, []rec{pair(200, 6), pair(201, 7), pair(202, 9)})
+	meta := block(9)
+	le.PutUint32(meta[24:], uint32(types.OBJECT_TYPE_INTEGRITY_META))
+	le.PutUint32(meta[32:], types.INTEGRITY_META_VERSION_2)
+	le.PutUint32(meta[40:], uint32(types.APFS_HASH_SHA256))
+	seal(meta)
 	key := func(id, kind uint64, size int) []byte {
 		b := make([]byte, size)
 		le.PutUint64(b, id|kind<<60)
@@ -123,6 +134,7 @@ func rangedFixture(t *testing.T) []byte {
 	copy(block(2047), "fixture")
 	return image
 }
+
 func TestRangedRemoteFilesystem(t *testing.T) {
 	for _, encrypted := range []bool{false, true} {
 		t.Run(fmt.Sprint("aea=", encrypted), func(t *testing.T) {
