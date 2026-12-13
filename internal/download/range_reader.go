@@ -5,24 +5,27 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sync"
+	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/blacktop/ipsw/internal/utils"
 	lru "github.com/hashicorp/golang-lru/v2"
+	"golang.org/x/sync/singleflight"
 )
 
 // RangeReader is a bounded, immutable HTTP ReaderAt. Unlike the ZIP reader's
 // sequential-download cache, it is intended for sparse filesystem access.
-// A mutex serializes requests and protects the page LRU.
+// ReadAt may be called concurrently: each call sends its own requests, and
+// concurrent misses of one page share a single request.
 type RangeReader struct {
-	mu                    sync.Mutex
 	client                *http.Client
 	url, agent            string
 	size                  int64
 	etag                  string
-	cache                 *lru.Cache[int64, []byte] // page offset -> page
-	requests, transferred int64
+	cache                 *lru.Cache[int64, []byte] // page offset -> page, never modified
+	pages                 singleflight.Group
+	requests, transferred atomic.Int64
 }
 
 // rangeRetryDelay is scaled by the attempt number.
@@ -77,9 +80,7 @@ func NewRangeReader(url string, config *RemoteConfig) (*RangeReader, error) {
 }
 func (r *RangeReader) Size() int64 { return r.size }
 func (r *RangeReader) Stats() (requests, bytes int64) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.requests, r.transferred
+	return r.requests.Load(), r.transferred.Load()
 }
 
 // fetch fills dst with the bytes at offset. Transport failures and transient
@@ -106,7 +107,7 @@ func (r *RangeReader) fetchOnce(offset int64, dst []byte) (retry bool, err error
 	if r.etag != "" {
 		req.Header.Set("If-Match", r.etag)
 	}
-	r.requests++
+	r.requests.Add(1)
 	resp, err := r.client.Do(req)
 	if err != nil {
 		return !errors.Is(err, ErrDevPortalAuthRequired), err
@@ -123,19 +124,44 @@ func (r *RangeReader) fetchOnce(offset int64, dst []byte) (retry bool, err error
 		return false, fmt.Errorf("invalid HTTP range response: %s, Content-Range=%q, expected %q", resp.Status, resp.Header.Get("Content-Range"), want)
 	}
 	n, err := io.ReadFull(resp.Body, dst)
-	r.transferred += int64(n)
+	r.transferred.Add(int64(n))
 	if err != nil {
 		return true, fmt.Errorf("truncated range body: %d != %d: %v", n, size, err)
 	}
 	if extra, _ := resp.Body.Read(make([]byte, 1)); extra > 0 {
-		r.transferred += int64(extra)
+		r.transferred.Add(int64(extra))
 		return false, fmt.Errorf("oversized range body: expected %d bytes", size)
 	}
 	return false, nil
 }
+
+// page returns the cached page that starts at offset, fetching it on a miss.
+func (r *RangeReader) page(offset int64) ([]byte, error) {
+	if data, ok := r.cache.Get(offset); ok {
+		return data, nil
+	}
+	fetched, err, _ := r.pages.Do(strconv.FormatInt(offset, 10), func() (any, error) {
+		if data, ok := r.cache.Get(offset); ok {
+			return data, nil
+		}
+		data := make([]byte, min(int64(rangePageSize), r.size-offset))
+		if err := r.fetch(offset, data); err != nil {
+			return nil, err
+		}
+		r.cache.Add(offset, data)
+		return data, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	data, ok := fetched.([]byte)
+	if !ok {
+		return nil, fmt.Errorf("range page at offset %d has type %T", offset, fetched)
+	}
+	return data, nil
+}
+
 func (r *RangeReader) ReadAt(p []byte, off int64) (int, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if off < 0 {
 		return 0, fmt.Errorf("negative read offset: %d", off)
 	}
@@ -152,13 +178,9 @@ func (r *RangeReader) ReadAt(p []byte, off int64) (int, error) {
 			continue
 		}
 		page := off / int64(rangePageSize) * int64(rangePageSize)
-		data, ok := r.cache.Get(page)
-		if !ok {
-			data = make([]byte, min(int64(rangePageSize), r.size-page))
-			if err := r.fetch(page, data); err != nil {
-				return n, err
-			}
-			r.cache.Add(page, data)
+		data, err := r.page(page)
+		if err != nil {
+			return n, err
 		}
 		count := copy(p[n:], data[off-page:])
 		n += count

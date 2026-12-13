@@ -6,9 +6,19 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
+
+// serveRange answers a range request with the bytes of payload it asks for.
+func serveRange(w http.ResponseWriter, r *http.Request, payload []byte) {
+	var start, end int
+	fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+	w.WriteHeader(206)
+	w.Write(payload[start : end+1])
+}
 
 func TestRangeReader(t *testing.T) {
 	payload := bytes.Repeat([]byte("range"), 3<<20)
@@ -102,11 +112,7 @@ func TestRangeReaderRetries(t *testing.T) {
 					w.WriteHeader(http.StatusServiceUnavailable)
 					return
 				}
-				var start, end int
-				fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
-				w.WriteHeader(206)
-				w.Write(payload[start : end+1])
+				serveRange(w, r, payload)
 			}))
 			defer s.Close()
 			r, err := NewRangeReader(s.URL, nil)
@@ -122,5 +128,95 @@ func TestRangeReaderRetries(t *testing.T) {
 				t.Fatalf("requests: %d", requests)
 			}
 		})
+	}
+}
+
+func TestRangeReaderConcurrentReads(t *testing.T) {
+	const readers = 4
+	delay := rangeRetryDelay
+	t.Cleanup(func() { rangeRetryDelay = delay })
+	rangeRetryDelay = time.Millisecond
+	payload := make([]byte, readers*rangePageSize)
+	for i := range payload {
+		payload[i] = byte(i / rangePageSize)
+	}
+	var (
+		mu       sync.Mutex
+		inFlight int
+		together = make(chan struct{})
+	)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "HEAD" {
+			w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+			return
+		}
+		mu.Lock()
+		if inFlight++; inFlight == readers {
+			close(together)
+		}
+		mu.Unlock()
+		// Hold every request until all of them have arrived. A reader that
+		// sends one request at a time never gets there.
+		select {
+		case <-together:
+		case <-time.After(2 * time.Second):
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		serveRange(w, r, payload)
+	}))
+	defer s.Close()
+	r, err := NewRangeReader(s.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range readers {
+		wg.Go(func() {
+			b := make([]byte, 16)
+			if _, err := r.ReadAt(b, int64(i*rangePageSize)+7); err != nil {
+				t.Error(err)
+			} else if !bytes.Equal(b, bytes.Repeat([]byte{byte(i)}, len(b))) {
+				t.Errorf("page %d holds %x", i, b)
+			}
+		})
+	}
+	wg.Wait()
+	if requests, _ := r.Stats(); requests != readers {
+		t.Fatalf("requests: %d, want %d", requests, readers)
+	}
+}
+
+func TestRangeReaderSharesOnePageFetch(t *testing.T) {
+	const readers = 8
+	payload := bytes.Repeat([]byte("share"), 1000)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "HEAD" {
+			w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+			return
+		}
+		// Long enough for every reader to have asked for the page.
+		time.Sleep(200 * time.Millisecond)
+		serveRange(w, r, payload)
+	}))
+	defer s.Close()
+	r, err := NewRangeReader(s.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range readers {
+		wg.Go(func() {
+			b := make([]byte, 10)
+			if _, err := r.ReadAt(b, int64(i*5)); err != nil {
+				t.Error(err)
+			} else if !bytes.Equal(b, payload[i*5:i*5+10]) {
+				t.Errorf("reader %d got %q", i, b)
+			}
+		})
+	}
+	wg.Wait()
+	if requests, _ := r.Stats(); requests != 1 {
+		t.Fatalf("requests: %d, want 1", requests)
 	}
 }

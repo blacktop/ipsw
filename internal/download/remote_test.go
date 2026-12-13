@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -251,5 +253,65 @@ func TestNewRemoteHTTPClientStopsRedirectLoops(t *testing.T) {
 	_, err := NewRemoteHTTPClient("", false).Get(server.URL + "/loop")
 	if err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
 		t.Fatalf("err = %v, want redirect loop to be stopped", err)
+	}
+}
+
+// TestNewRemoteHTTPClientReusesConnectionsOfConcurrentRequests sends two
+// rounds of concurrent requests and checks that the second round opens no
+// connection of its own.
+func TestNewRemoteHTTPClientReusesConnectionsOfConcurrentRequests(t *testing.T) {
+	const together = 6
+	var opened atomic.Int64
+	arrived := make(chan struct{}, together)
+	release := make(chan struct{})
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrived <- struct{}{}
+		<-release
+		_, _ = w.Write([]byte("ok"))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	client := NewRemoteHTTPClient("", false)
+	for round := 1; round <= 2; round++ {
+		var group sync.WaitGroup
+		failed := make(chan error, together)
+		for range together {
+			group.Go(func() {
+				resp, err := client.Get(server.URL)
+				if err != nil {
+					failed <- err
+					return
+				}
+				defer resp.Body.Close()
+				if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+					failed <- err
+				}
+			})
+		}
+		// Every request of the round is in flight before any is answered.
+		for range together {
+			select {
+			case <-arrived:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("round %d: requests did not all arrive", round)
+			}
+		}
+		for range together {
+			release <- struct{}{}
+		}
+		group.Wait()
+		close(failed)
+		for err := range failed {
+			t.Fatal(err)
+		}
+	}
+	if got := opened.Load(); got != together {
+		t.Fatalf("%d connections opened for two rounds of %d requests, want %d", got, together, together)
 	}
 }

@@ -58,13 +58,24 @@ func NormalizeRemoteZipBlockSize(blockSize int) int {
 	}
 }
 
+// remoteIdleConnsPerHost is how many idle connections a remote client keeps
+// to one host. A caller that reads N ranges at once needs N of them, or each
+// round of reads opens N-2 new TLS connections (net/http keeps 2). Measured
+// on 2026-12-12 against updates.cdn-apple.com, which speaks HTTP/1.1 only,
+// 6 ranges at once over a 170 ms round trip: 13 to 31 new connections for
+// 27 to 50 requests with 2 kept, 6 to 10 with enough kept, and 19% to 35%
+// less time. Connections are only kept after they were used, so the number
+// bounds sockets, not speed.
+const remoteIdleConnsPerHost = 16
+
 // NewRemoteHTTPClient returns an HTTP client configured for remote ZIP range
 // requests.
 func NewRemoteHTTPClient(proxy string, insecure bool) *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
-			Proxy:           GetProxy(proxy),
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: insecure},
+			Proxy:               GetProxy(proxy),
+			TLSClientConfig:     &tls.Config{InsecureSkipVerify: insecure},
+			MaxIdleConnsPerHost: remoteIdleConnsPerHost,
 		},
 		CheckRedirect: rejectAppleIDSignInRedirect,
 	}
