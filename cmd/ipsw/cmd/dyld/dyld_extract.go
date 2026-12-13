@@ -340,13 +340,11 @@ func extractFromCache(dscPath string, dylibs []string, o extractOptions) error {
 				}
 				// Each address maps to one name, so address order is a total order.
 				slices.Sort(stubAddresses)
+				stubs := make([]macho.Symbol, 0, len(stubAddresses))
 				for _, addr := range stubAddresses {
-					syms = append(syms, macho.Symbol{
-						Name:  stubIslands[addr],
-						Value: addr,
-						Desc:  0xa00,
-					})
+					stubs = append(stubs, macho.Symbol{Name: stubIslands[addr], Value: addr})
 				}
+				syms = appendNewSymbols(syms, m, stubs)
 			}
 
 			if err := dyld.ExportMacho(m, fname, dcf, m.GetBaseAddress(), syms); err != nil {
