@@ -317,7 +317,9 @@ func newZipDir(s *Session, zr *zip.Reader, source io.ReaderAt) Dir {
 			if err != nil {
 				return nil, err
 			}
-			return &Content{ReaderAt: io.NewSectionReader(source, offset, size), Size: size}, nil
+			return &Content{
+				ReaderAt: io.NewSectionReader(source, offset, size), Size: size, Stream: f.Open,
+			}, nil
 		}
 		return s.sequential(size, f.Open), nil
 	}}

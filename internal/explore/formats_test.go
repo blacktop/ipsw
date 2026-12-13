@@ -1,6 +1,7 @@
 package explore
 
 import (
+	"archive/zip"
 	"bytes"
 	"errors"
 	"io"
@@ -161,6 +162,43 @@ func TestFormatReadErrors(t *testing.T) {
 		if _, err := new(Session).open("disk.dmg", content); !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("open returned %v, want the source error", err)
 		}
+	}
+}
+
+func TestStoredZipChecksum(t *testing.T) {
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	w, err := zw.CreateHeader(&zip.FileHeader{Name: "data", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := archive.Bytes()
+	data[bytes.Index(data, []byte("fixture"))] ^= 1
+	s := new(Session)
+	content := &Content{ReaderAt: bytes.NewReader(data), Size: int64(len(data))}
+	opened, err := s.open("fake.zip", content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := s.List(opened.Dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("List = %v, %v", entries, err)
+	}
+	if _, err := s.ReadFile(opened.Dir, entries[0]); !errors.Is(err, zip.ErrChecksum) {
+		t.Errorf("ReadFile = %v, want checksum error", err)
+	}
+	dst := t.TempDir()
+	if _, err := s.Extract(opened.Dir, entries[0], dst, nil); !errors.Is(err, zip.ErrChecksum) {
+		t.Errorf("Extract = %v, want checksum error", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "data")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("corrupt output published, Stat = %v", err)
 	}
 }
 
