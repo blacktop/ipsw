@@ -214,7 +214,7 @@ var MachoCmd = &cobra.Command{
 
 					if _, err := os.Stat(fname); os.IsNotExist(err) || forceExtract {
 						var dcf *fixupchains.DyldChainedFixups
-						if m.HasFixups() {
+						if m.HasDyldChainedFixups() {
 							dcf, err = m.DyldChainedFixups()
 							if err != nil {
 								return fmt.Errorf("failed to parse fixups from in memory MachO: %v", err)

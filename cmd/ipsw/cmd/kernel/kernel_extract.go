@@ -176,7 +176,7 @@ var kerExtractCmd = &cobra.Command{
 		}
 
 		var dcf *fixupchains.DyldChainedFixups
-		if m.File.HasFixups() {
+		if m.File.HasDyldChainedFixups() {
 			dcf, err = m.File.DyldChainedFixups()
 			if err != nil {
 				return fmt.Errorf("failed to parse fixups from in memory MachO: %v", err)
