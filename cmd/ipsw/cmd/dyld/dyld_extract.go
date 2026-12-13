@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,6 +36,7 @@ import (
 	"github.com/apex/log"
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/pkg/fixupchains"
+	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/ipsw/internal/profile"
 	"github.com/blacktop/ipsw/pkg/dyld"
 	"github.com/spf13/cobra"
@@ -323,7 +325,7 @@ func extractFromCache(dscPath string, dylibs []string, o extractOptions) error {
 
 			if o.objc && m.HasObjC() {
 				log.Info("Adding ObjC symbols")
-				syms = append(syms, objcSymbols(m)...)
+				syms = appendNewSymbols(syms, m, objcSymbols(m))
 			}
 
 			if o.stubs {
@@ -383,6 +385,42 @@ func extractFromCache(dscPath string, dylibs []string, o extractOptions) error {
 	return nil
 }
 
+// appendNewSymbols adds the names in added that neither syms nor the image's
+// own symbol table already give at the same address. Each one becomes a local
+// symbol of the section that holds its address, or an absolute one when no
+// section of the image does.
+func appendNewSymbols(syms []macho.Symbol, m *macho.File, added []macho.Symbol) []macho.Symbol {
+	type nameAt struct {
+		name  string
+		value uint64
+	}
+	seen := make(map[nameAt]struct{}, len(syms))
+	for _, sym := range syms {
+		seen[nameAt{sym.Name, sym.Value}] = struct{}{}
+	}
+	if m.Symtab != nil {
+		for _, sym := range m.Symtab.Syms {
+			seen[nameAt{sym.Name, sym.Value}] = struct{}{}
+		}
+	}
+	for _, sym := range added {
+		key := nameAt{sym.Name, sym.Value}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		sym.Type, sym.Sect, sym.Desc = types.N_ABS, 0, 0
+		for idx, sec := range m.Sections {
+			if idx < math.MaxUint8 && sec.Addr <= sym.Value && sym.Value-sec.Addr < sec.Size {
+				sym.Type, sym.Sect = types.N_SECT, uint8(idx+1)
+				break
+			}
+		}
+		syms = append(syms, sym)
+	}
+	return syms
+}
+
 // objcSymbols names a dylib's ObjC protocols, classes, categories and methods
 // at their addresses.
 func objcSymbols(m *macho.File) []macho.Symbol {
@@ -392,7 +430,6 @@ func objcSymbols(m *macho.File) []macho.Symbol {
 			syms = append(syms, macho.Symbol{
 				Name:  proto.Name,
 				Value: proto.Ptr,
-				Desc:  0xa00,
 			})
 		}
 	} else if !errors.Is(err, macho.ErrObjcSectionNotFound) {
@@ -403,20 +440,17 @@ func objcSymbols(m *macho.File) []macho.Symbol {
 			syms = append(syms, macho.Symbol{
 				Name:  class.Name,
 				Value: class.ClassPtr,
-				Desc:  0xa00,
 			})
 			for _, cmeth := range class.ClassMethods {
 				syms = append(syms, macho.Symbol{
 					Name:  fmt.Sprintf("+[%s %s]", class.Name, cmeth.Name),
 					Value: cmeth.ImpVMAddr,
-					Desc:  0xa00,
 				})
 			}
 			for _, imeth := range class.InstanceMethods {
 				syms = append(syms, macho.Symbol{
 					Name:  fmt.Sprintf("-[%s %s]", class.Name, imeth.Name),
 					Value: imeth.ImpVMAddr,
-					Desc:  0xa00,
 				})
 			}
 		}
@@ -428,13 +462,11 @@ func objcSymbols(m *macho.File) []macho.Symbol {
 			syms = append(syms, macho.Symbol{
 				Name:  cat.Name,
 				Value: cat.VMAddr,
-				Desc:  0xa00,
 			})
 			for _, imeth := range cat.InstanceMethods {
 				syms = append(syms, macho.Symbol{
 					Name:  fmt.Sprintf("-[%s %s]", cat.Name, imeth.Name),
 					Value: imeth.ImpVMAddr,
-					Desc:  0xa00,
 				})
 			}
 		}
