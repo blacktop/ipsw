@@ -110,10 +110,13 @@ func extractFromFirmware(target string, dylibs []string, o extractOptions) error
 		if err != nil {
 			return err
 		}
-		if err := outputs.add(installPath); err != nil {
+		fresh, err := outputs.add(installPath)
+		if err != nil {
 			return err
 		}
-		selected = append(selected, installPath)
+		if fresh {
+			selected = append(selected, installPath)
+		}
 	}
 
 	if err := os.MkdirAll(o.output, 0o755); err != nil {

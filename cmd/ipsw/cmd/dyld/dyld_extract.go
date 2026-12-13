@@ -231,13 +231,39 @@ var dyldExtractCmd = &cobra.Command{
 // before writing, even when --force allows replacing existing files.
 type dylibOutputs map[string]string
 
-func (outputs dylibOutputs) add(installPath string) error {
+// add records the file an image writes. It reports false for an image that is
+// already selected, and fails for two images that write the same file.
+func (outputs dylibOutputs) add(installPath string) (bool, error) {
 	name := filepath.Base(installPath)
-	if previous, ok := outputs[name]; ok {
-		return fmt.Errorf("%q and %q both write %q; extract them separately", previous, installPath, name)
+	previous, ok := outputs[name]
+	if !ok {
+		outputs[name] = installPath
+		return true, nil
 	}
-	outputs[name] = installPath
-	return nil
+	if previous == installPath {
+		return false, nil
+	}
+	return false, fmt.Errorf("%q and %q both write %q; extract them separately", previous, installPath, name)
+}
+
+// selectImages finds each named image once, in the order given.
+func selectImages(names []string, find func(string) (*dyld.CacheImage, error)) ([]*dyld.CacheImage, error) {
+	images := make([]*dyld.CacheImage, 0, len(names))
+	outputs := make(dylibOutputs)
+	for _, name := range names {
+		image, err := find(name)
+		if err != nil {
+			return nil, err
+		}
+		fresh, err := outputs.add(image.Name)
+		if err != nil {
+			return nil, err
+		}
+		if fresh {
+			images = append(images, image)
+		}
+	}
+	return images, nil
 }
 
 // extractFromCache extracts dylibs from a dyld_shared_cache file. With no
@@ -299,18 +325,9 @@ func extractFromCache(dscPath string, dylibs []string, o extractOptions) error {
 		)
 		log.Infof("Extracting all dylibs from %s", dscPath)
 	} else {
-		// get images from args
-		images = make([]*dyld.CacheImage, 0, len(dylibs))
-		outputs := make(dylibOutputs)
-		for _, arg := range dylibs {
-			image, err := f.Image(arg)
-			if err != nil {
-				return err
-			}
-			if err := outputs.add(image.Name); err != nil {
-				return err
-			}
-			images = append(images, image)
+		images, err = selectImages(dylibs, f.Image)
+		if err != nil {
+			return err
 		}
 	}
 

@@ -107,8 +107,9 @@ func TestResolveDylib(t *testing.T) {
 // fakeCacheImage is a disk image with one dyld shared cache in the iOS cache
 // folder. It records how each dylib was asked for.
 type fakeCacheImage struct {
-	fail error // returned by an extraction after it has written
-	how  explore.CacheExtract
+	fail      error // returned by an extraction after it has written
+	how       explore.CacheExtract
+	extracted []string
 }
 
 const (
@@ -162,6 +163,7 @@ func (f *fakeCacheImage) ExtractCacheImage(dir uint64, name, path string, how ex
 		return fmt.Errorf("no cache %s in folder %d", name, dir)
 	}
 	f.how = how
+	f.extracted = append(f.extracted, path)
 	if _, err := io.WriteString(w, "dylib "+path); err != nil {
 		return err
 	}
@@ -251,6 +253,17 @@ func TestExtractFromFirmware(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a dylib named twice is extracted once", func(t *testing.T) {
+		image.extracted = nil
+		opts := extractOptions{device: "fake1ap", output: t.TempDir(), force: true}
+		if err := extractFromFirmware(target, []string{"libfake.dylib", fakeDylib}, opts); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(image.extracted, []string{fakeDylib}) {
+			t.Fatalf("extracted %v, want %s once", image.extracted, fakeDylib)
+		}
+	})
 
 	t.Run("an existing dylib is kept without force", func(t *testing.T) {
 		if err := os.WriteFile(written, []byte("mine"), 0o644); err != nil {

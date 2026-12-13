@@ -1,11 +1,14 @@
 package dyld
 
 import (
+	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/types"
+	dyldpkg "github.com/blacktop/ipsw/pkg/dyld"
 )
 
 func TestAppendNewSymbols(t *testing.T) {
@@ -40,5 +43,37 @@ func TestAppendNewSymbols(t *testing.T) {
 	)
 	if !slices.Equal(got, want) {
 		t.Fatalf("appendNewSymbols() =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+func TestSelectImages(t *testing.T) {
+	fake := &dyldpkg.CacheImage{Name: "/usr/lib/libfake.dylib"}
+	first := &dyldpkg.CacheImage{Name: "/first/libsame.dylib"}
+	second := &dyldpkg.CacheImage{Name: "/second/libsame.dylib"}
+	missing := errors.New("image not found")
+	find := func(name string) (*dyldpkg.CacheImage, error) {
+		switch name {
+		case "libfake.dylib", fake.Name:
+			return fake, nil
+		case first.Name:
+			return first, nil
+		case second.Name:
+			return second, nil
+		}
+		return nil, missing
+	}
+
+	got, err := selectImages([]string{"libfake.dylib", first.Name, fake.Name, "libfake.dylib"}, find)
+	if want := []*dyldpkg.CacheImage{fake, first}; err != nil || !slices.Equal(got, want) {
+		t.Errorf("an image named three times: got %v, %v", got, err)
+	}
+
+	_, err = selectImages([]string{first.Name, fake.Name, second.Name}, find)
+	if err == nil || !strings.Contains(err.Error(), first.Name) || !strings.Contains(err.Error(), second.Name) {
+		t.Errorf("two images with one file name: got %v, want both install paths", err)
+	}
+
+	if _, err := selectImages([]string{fake.Name, "libreal.dylib"}, find); !errors.Is(err, missing) {
+		t.Errorf("an unknown image: got %v, want the lookup error", err)
 	}
 }
