@@ -419,8 +419,8 @@ func newPayloadDir(s *Session, member *Content) (Dir, error) {
 	}, nil
 }
 
-// payloadFolder unpacks one folder of a payload below dst. It is staged
-// inside dst, so putting it in place is a rename on one file system.
+// payloadFolder stages one payload folder inside dst so a new folder can
+// be moved into place with one rename after links have been removed.
 func payloadFolder(member *Content, folder *node, dst string) (files int, err error) {
 	if folder == nil {
 		return 0, errors.New("no such folder in this payload")
@@ -438,17 +438,67 @@ func payloadFolder(member *Content, folder *node, dst string) (files int, err er
 	if err := ota.ExtractPayload(in, member.Size, stage, folder.path); err != nil {
 		return 0, err
 	}
-	staged := filepath.Join(stage, filepath.FromSlash(folder.path))
-	err = filepath.WalkDir(staged, func(_ string, d fs.DirEntry, err error) error {
-		if err == nil && d.Type().IsRegular() {
-			files++
+	target := filepath.Join(dst, folder.entry.Name)
+	info, err := os.Lstat(target)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return movePayloadFolder(filepath.Join(stage, filepath.FromSlash(folder.path)), target)
+	case err != nil:
+		return 0, err
+	case !info.IsDir():
+		return 0, fmt.Errorf("cannot extract folder into %s: not a directory", target)
+	}
+	return mergePayloadFolder(dst, path.Join(filepath.Base(stage), folder.path))
+}
+
+func movePayloadFolder(staged, target string) (int, error) {
+	files := 0
+	err := filepath.WalkDir(staged, func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
 		}
-		return err
+		if !d.Type().IsRegular() {
+			return os.Remove(name)
+		}
+		files++
+		return nil
 	})
 	if err != nil {
 		return 0, err
 	}
-	return files, os.Rename(staged, filepath.Join(dst, folder.entry.Name))
+	if err := os.Rename(staged, target); err != nil {
+		return 0, err
+	}
+	return files, nil
+}
+
+// mergePayloadFolder replaces only the staged files, leaving unrelated files
+// in the existing destination intact. Both paths stay below the output root.
+func mergePayloadFolder(dst, staged string) (files int, err error) {
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
+	prefix := path.Dir(staged) + "/"
+	err = fs.WalkDir(root.FS(), staged, func(name string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		to := filepath.FromSlash(strings.TrimPrefix(name, prefix))
+		if d.IsDir() {
+			return root.MkdirAll(to, 0o755)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		if err := root.Rename(filepath.FromSlash(name), to); err != nil {
+			return err
+		}
+		files++
+		return nil
+	})
+	return files, err
 }
 
 func (s *Session) payloadFile(member *Content, name string) (*Content, error) {
