@@ -85,7 +85,7 @@ func (d *treeDir) Open(e Entry) (*Content, error) {
 // byte asked for.
 func (s *Session) sequential(size int64, open func() (io.ReadCloser, error)) *Content {
 	spool := &spool{session: s, size: size, open: open}
-	return &Content{ReaderAt: spool, Size: size, Stream: open, closer: spool}
+	return &Content{ReaderAt: spool, Size: size, Stream: open, sequential: true, closer: spool}
 }
 
 type spool struct {

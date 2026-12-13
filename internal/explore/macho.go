@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/blacktop/go-macho"
-	"github.com/blacktop/ipsw/internal/magic"
 )
 
 // MachO is one architecture of a Mach-O file: its header and load commands.
@@ -46,16 +45,6 @@ type MachOSection struct {
 	Size   uint64
 	Offset uint32
 	Flags  string
-}
-
-// isMachO reports whether content starts as a Mach-O or universal file.
-func isMachO(content *Content) bool {
-	var head [4]byte
-	if _, err := content.ReadAt(head[:], 0); err != nil {
-		return false
-	}
-	ok, _ := magic.IsMachOData(head[:])
-	return ok
 }
 
 // readMachO reads the header and load commands of a Mach-O file, one for

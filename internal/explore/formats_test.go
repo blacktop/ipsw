@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/blacktop/ipsw/pkg/img4"
@@ -110,11 +114,66 @@ func TestExtractPayloadFolderConflict(t *testing.T) {
 	}
 }
 
+func TestOpenRangeFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", "4096")
+			return
+		}
+		if r.URL.Path == "/disconnect" {
+			panic(http.ErrAbortHandler) // close before sending response headers
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	t.Run("503", func(t *testing.T) {
+		_, err := Open(server.URL+"/fake.ipsw", Options{})
+		if err == nil || errors.Is(err, ErrNotArchive) || !strings.Contains(err.Error(), "503") {
+			t.Fatalf("Open = %v, want the range request failure", err)
+		}
+	})
+	t.Run("disconnect", func(t *testing.T) {
+		_, err := Open(server.URL+"/disconnect", Options{})
+		if _, ok := errors.AsType[*url.Error](err); !ok {
+			t.Fatalf("Open = %v, want the HTTP connection error", err)
+		}
+	})
+}
+
+type failingReaderAt struct {
+	io.ReaderAt
+	failAt int64
+}
+
+func (r failingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off >= r.failAt {
+		return 0, io.ErrUnexpectedEOF
+	}
+	return r.ReaderAt.ReadAt(p, off)
+}
+
+func TestFormatReadErrors(t *testing.T) {
+	dmg := make([]byte, 4096)
+	wrapped := im4pVersion(t, dmg, "none", strings.Repeat("v", 1500))
+	for _, data := range [][]byte{dmg, wrapped} {
+		source := failingReaderAt{ReaderAt: bytes.NewReader(data), failAt: 1024}
+		content := &Content{ReaderAt: source, Size: int64(len(data))}
+		if _, err := new(Session).open("disk.dmg", content); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("open returned %v, want the source error", err)
+		}
+	}
+}
+
 // im4p returns data as an Image4 payload file of type rdsk.
 func im4p(t *testing.T, data []byte, compression string) []byte {
 	t.Helper()
+	return im4pVersion(t, data, compression, "0")
+}
+
+func im4pVersion(t *testing.T, data []byte, compression, version string) []byte {
+	t.Helper()
 	payload, err := img4.CreatePayload(&img4.CreatePayloadConfig{
-		Type: "rdsk", Version: "0", Data: data, Compression: compression,
+		Type: "rdsk", Version: version, Data: data, Compression: compression,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -135,6 +194,8 @@ func TestImage4PayloadOpensAsWhatItHolds(t *testing.T) {
 	// Its octet string declares one byte more than the file holds.
 	long := bytes.Clone(stored)
 	long[len(long)-len(container)-1]++
+	shortSequence := bytes.Clone(stored)
+	shortSequence[3]-- // the last byte of the payload falls outside the DER sequence
 	// Its LZSS header declares more compressed bytes than the payload has.
 	damaged := im4p(t, container, "lzss")
 	copy(damaged[bytes.Index(damaged, []byte("complzss"))+16:], "\xff\xff\xff\xff")
@@ -145,11 +206,13 @@ func TestImage4PayloadOpensAsWhatItHolds(t *testing.T) {
 		want error // nil when it opens as a disk image
 	}{
 		{"stored disk image", stored, nil},
+		{"long description", im4pVersion(t, container, "none", strings.Repeat("v", 1500)), nil},
 		{"LZFSE disk image", im4p(t, container, "lzfse"), nil},
 		{"LZSS disk image", im4p(t, container, "lzss"), nil},
 		{"stored other payload", im4p(t, other, "none"), ErrNotArchive},
 		{"LZFSE other payload", im4p(t, other, "lzfse"), ErrNotArchive},
 		{"payload longer than the file", long, ErrNotArchive},
+		{"payload longer than the sequence", shortSequence, ErrNotArchive},
 		{"not Image4", container[32:], ErrNotArchive},
 		{"damaged compressed payload", damaged, errAny},
 	} {

@@ -49,11 +49,11 @@ type Entry struct {
 type Content struct {
 	io.ReaderAt
 	Size int64
-	// Stream reads from the start. It is set when the source is sequential,
-	// where ReaderAt has to keep a copy of what it has read.
+	// Stream reads from the start, including whole-file checks such as ZIP CRCs.
 	Stream func() (io.ReadCloser, error)
 
-	closer io.Closer
+	sequential bool // ReaderAt must spool everything before the requested bytes
+	closer     io.Closer
 }
 
 // close releases what opening the content took. A content an archive was

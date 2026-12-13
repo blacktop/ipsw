@@ -55,12 +55,46 @@ func FormatHint(name string) string {
 	return ""
 }
 
+// probe returns the available prefix at offset. A short file can still have
+// a recognizable header, but a source failure must reach the caller.
+func probe(r io.ReaderAt, offset, size int64) ([]byte, error) {
+	buf := make([]byte, size)
+	n, err := r.ReadAt(buf, offset)
+	// A failed HTTP request can wrap EOF in a transport error.
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
 // sniff names a file's format from its content, or returns "" when it is not
 // one this package opens.
-func sniff(content *Content, name string) string {
-	head := make([]byte, 1024)
-	n, _ := content.ReadAt(head, 0)
-	head = head[:n]
+func sniff(content *Content, name string) (string, error) {
+	head, err := probe(content, 0, 512+int64(len("EFI PART")))
+	if err != nil {
+		return "", err
+	}
+	if format := headerFormat(head, name); format != "" {
+		return format, nil
+	}
+	// A UDIF image is known by its trailer. Looking there on a sequential
+	// source reads the whole file, so do it only where the name asks for it.
+	if content.Size >= 512 && (!content.sequential || FormatHint(name) == formatDMG) {
+		footer, err := probe(content, content.Size-512, 4)
+		if err != nil {
+			return "", err
+		}
+		if string(footer) == "koly" {
+			return formatDMG, nil
+		}
+	}
+	return "", nil
+}
+
+func headerFormat(head []byte, name string) string {
+	if rest, _, ok := derValue(head, 0x30); ok && bytes.HasPrefix(rest, []byte("\x16\x04IM4P")) {
+		return formatIM4P
+	}
 	at := func(off int, magic string) bool {
 		return len(head) >= off+len(magic) && string(head[off:off+len(magic)]) == magic
 	}
@@ -81,16 +115,8 @@ func sniff(content *Content, name string) string {
 	case at(32, "NXSB"), at(512, "EFI PART"):
 		return formatAPFS
 	}
-	if _, _, ok := im4pHeader(head, content.Size); ok {
-		return formatIM4P
-	}
-	// A UDIF image is known by its trailer. Looking there on a sequential
-	// source reads the whole file, so do it only where the name asks for it.
-	if content.Size >= 512 && (content.Stream == nil || FormatHint(name) == formatDMG) {
-		footer := make([]byte, 4)
-		if _, err := content.ReadAt(footer, content.Size-512); err == nil && string(footer) == "koly" {
-			return formatDMG
-		}
+	if ok, _ := magic.IsMachOData(head); ok {
+		return formatMachO
 	}
 	return ""
 }
@@ -100,7 +126,10 @@ func sniff(content *Content, name string) string {
 // archive and an Image4 payload file for either. Anything else returns
 // ErrNotArchive.
 func (s *Session) open(name string, content *Content) (Entered, error) {
-	format := sniff(content, name)
+	format, err := sniff(content, name)
+	if err != nil {
+		return Entered{}, err
+	}
 	inner, innerName := content, name
 	switch format {
 	case formatAEA:
@@ -115,20 +144,20 @@ func (s *Session) open(name string, content *Content) (Entered, error) {
 		inner, innerName = &Content{ReaderAt: reader, Size: reader.Size()}, strings.TrimSuffix(name, ".aea")
 		if imageReader != nil {
 			// An image reader takes the archive itself, with its key.
-			if imageFormat := sniff(inner, innerName); imageFormat == formatDMG || imageFormat == formatAPFS {
+			imageFormat, err := sniff(inner, innerName)
+			if err != nil {
+				return Entered{}, err
+			}
+			if imageFormat == formatDMG || imageFormat == formatAPFS {
 				dir, innerFormat, err := s.image(imageFormat, content, key)
 				return Entered{Dir: dir, Format: format + " › " + innerFormat}, err
 			}
 		}
 	case formatIM4P:
-		var err error
 		if inner, err = im4pContent(content); err != nil {
 			return Entered{}, err
 		}
-	case "":
-		if !isMachO(content) {
-			return Entered{}, ErrNotArchive
-		}
+	case formatMachO:
 		arches, err := readMachO(content)
 		return Entered{Format: formatMachO, MachO: arches}, err
 	default:
@@ -164,59 +193,69 @@ func (s *Session) archive(format string, content *Content) (dir Dir, _ string, e
 	return dir, format, err
 }
 
-// im4pHeader reads the start of an Image4 payload file: a DER sequence of the
-// string "IM4P", a type, a description and the payload as one octet string.
-// It returns where the payload's bytes start and how many there are. A payload
-// that reaches past the file's total bytes is not one.
-func im4pHeader(head []byte, total int64) (offset, size int64, ok bool) {
-	rest, _, ok := derValue(head, 0x30)
-	if !ok {
-		return 0, 0, false
+// im4pHeader skips the identifier, type and description by their DER lengths.
+// Only the field headers are needed to locate the payload octet string.
+func im4pHeader(content *Content) (offset, size int64, err error) {
+	offset, size, err = derField(content, 0, content.Size, 0x30)
+	if err != nil {
+		return 0, 0, err
 	}
-	rest, tag, ok := derString(rest)
-	if !ok || tag != "IM4P" {
-		return 0, 0, false
-	}
-	for range 2 { // the type and the description
-		if rest, _, ok = derString(rest); !ok {
-			return 0, 0, false
+	end := offset + size
+	for range 3 {
+		offset, size, err = derField(content, offset, end, 0x16)
+		if err != nil {
+			return 0, 0, err
 		}
+		offset += size
 	}
-	payload, size, ok := derValue(rest, 0x04)
-	offset = int64(len(head) - len(payload))
-	return offset, size, ok && size <= total-offset
+	return derField(content, offset, end, 0x04)
+}
+
+// derField bounds the value by its enclosing sequence before advancing.
+func derField(r io.ReaderAt, offset, end int64, tag byte) (int64, int64, error) {
+	if end-offset < 2 {
+		return 0, 0, ErrNotArchive
+	}
+	// Tag, length octet and at most eight bytes of file offset.
+	header, err := probe(r, offset, min(10, end-offset))
+	if err != nil {
+		return 0, 0, err
+	}
+	rest, size, ok := derValue(header, tag)
+	offset += int64(len(header) - len(rest))
+	if !ok || size > end-offset {
+		return 0, 0, ErrNotArchive
+	}
+	return offset, size, nil
 }
 
 // im4pContent returns what an Image4 payload file holds as a content of its
 // own. A payload stored as it is, such as a restore ramdisk, is read in
 // place. A compressed one is read whole and decompressed in memory.
 func im4pContent(content *Content) (*Content, error) {
-	head := make([]byte, 1024)
-	n, _ := content.ReadAt(head, 0)
-	offset, size, ok := im4pHeader(head[:n], content.Size)
-	if !ok {
-		return nil, ErrNotArchive
+	offset, size, err := im4pHeader(content)
+	if err != nil {
+		return nil, err
 	}
-	start := make([]byte, 16)
-	n, _ = content.ReadAt(start, offset)
-	lzss, _ := magic.IsLZSS(start[:n])
-	lzfse, _ := magic.IsLZFSE(start[:n])
+	start, err := probe(content, offset, min(16, size))
+	if err != nil {
+		return nil, err
+	}
+	lzss, _ := magic.IsLZSS(start)
+	lzfse, _ := magic.IsLZFSE(start)
 	if !lzss && !lzfse {
-		inner := &Content{ReaderAt: io.NewSectionReader(content, offset, size), Size: size}
-		if content.Stream != nil {
-			// Still a sequential source: reading its end reads all of it.
-			inner.Stream = func() (io.ReadCloser, error) {
-				return io.NopCloser(io.NewSectionReader(content, offset, size)), nil
-			}
-		}
-		return inner, nil
+		return &Content{
+			ReaderAt:   io.NewSectionReader(content, offset, size),
+			Size:       size,
+			sequential: content.sequential,
+		}, nil
 	}
 	stream, err := content.stream()
 	if err != nil {
 		return nil, err
 	}
-	file := make([]byte, content.Size)
-	_, err = io.ReadFull(stream, file)
+	// ZIP readers validate the checksum when the stream reaches EOF.
+	file, err := io.ReadAll(stream)
 	if err = errors.Join(err, stream.Close()); err != nil {
 		return nil, fmt.Errorf("failed to read the Image4 payload: %w", err)
 	}
@@ -242,23 +281,13 @@ func derValue(b []byte, tag byte) (rest []byte, length int64, ok bool) {
 		return b[2:], int64(b[1]), true
 	}
 	count := int(b[1] & 0x7f)
-	// A length of more than 7 bytes does not fit a file offset.
-	if count == 0 || count > 7 || len(b) < 2+count {
+	if count == 0 || count > 8 || len(b) < 2+count || (count == 8 && b[2] >= 0x80) {
 		return nil, 0, false
 	}
 	for _, digit := range b[2 : 2+count] {
 		length = length<<8 | int64(digit)
 	}
 	return b[2+count:], length, true
-}
-
-// derString reads the IA5 string at the start of b and returns what follows.
-func derString(b []byte) (rest []byte, value string, ok bool) {
-	rest, length, ok := derValue(b, 0x16)
-	if !ok || length > int64(len(rest)) {
-		return nil, "", false
-	}
-	return rest[length:], string(rest[:length]), true
 }
 
 func aeaMetadataKey(content *Content, opts Options) ([]byte, error) {
