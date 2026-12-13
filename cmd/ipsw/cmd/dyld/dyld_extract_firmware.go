@@ -104,9 +104,13 @@ func extractFromFirmware(target string, dylibs []string, o extractOptions) error
 	}
 	// Find every name before extracting any, so a wrong one costs nothing.
 	selected := make([]string, 0, len(dylibs))
+	outputs := make(dylibOutputs)
 	for _, name := range dylibs {
 		installPath, err := resolveDylib(paths, name)
 		if err != nil {
+			return err
+		}
+		if err := outputs.add(installPath); err != nil {
 			return err
 		}
 		selected = append(selected, installPath)

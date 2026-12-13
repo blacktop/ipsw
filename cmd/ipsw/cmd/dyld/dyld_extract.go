@@ -227,6 +227,19 @@ var dyldExtractCmd = &cobra.Command{
 	},
 }
 
+// Explicitly selected images share a flat output folder. Check all names
+// before writing, even when --force allows replacing existing files.
+type dylibOutputs map[string]string
+
+func (outputs dylibOutputs) add(installPath string) error {
+	name := filepath.Base(installPath)
+	if previous, ok := outputs[name]; ok {
+		return fmt.Errorf("%q and %q both write %q; extract them separately", previous, installPath, name)
+	}
+	outputs[name] = installPath
+	return nil
+}
+
 // extractFromCache extracts dylibs from a dyld_shared_cache file. With no
 // output folder set they go beside the cache.
 func extractFromCache(dscPath string, dylibs []string, o extractOptions) error {
@@ -288,9 +301,13 @@ func extractFromCache(dscPath string, dylibs []string, o extractOptions) error {
 	} else {
 		// get images from args
 		images = make([]*dyld.CacheImage, 0, len(dylibs))
+		outputs := make(dylibOutputs)
 		for _, arg := range dylibs {
 			image, err := f.Image(arg)
 			if err != nil {
+				return err
+			}
+			if err := outputs.add(image.Name); err != nil {
 				return err
 			}
 			images = append(images, image)

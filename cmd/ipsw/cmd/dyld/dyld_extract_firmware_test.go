@@ -114,6 +114,8 @@ type fakeCacheImage struct {
 const (
 	fakeCacheMain = "dyld_shared_cache_fake64"
 	fakeDylib     = "/usr/lib/libfake.dylib"
+	firstDylib    = "/first/libsame.dylib"
+	secondDylib   = "/second/libsame.dylib"
 )
 
 var fakeFolders = map[uint64][]explore.ImageEntry{
@@ -152,7 +154,7 @@ func (f *fakeCacheImage) CacheImages(dir uint64, name string) ([]string, error) 
 	if dir != 5 || name != fakeCacheMain {
 		return nil, fmt.Errorf("no cache %s in folder %d", name, dir)
 	}
-	return []string{"/usr/lib/libother.dylib", fakeDylib}, nil
+	return []string{"/usr/lib/libother.dylib", fakeDylib, firstDylib, secondDylib}, nil
 }
 
 func (f *fakeCacheImage) ExtractCacheImage(dir uint64, name, path string, how explore.CacheExtract, w io.Writer) error {
@@ -234,6 +236,20 @@ func TestExtractFromFirmware(t *testing.T) {
 	}
 	if want := (explore.CacheExtract{Slide: true, ObjC: true}); image.how != want {
 		t.Fatalf("extracted with %+v, want %+v", image.how, want)
+	}
+
+	for _, force := range []bool{false, true} {
+		t.Run(fmt.Sprintf("colliding basenames force=%t", force), func(t *testing.T) {
+			opts := extractOptions{device: "fake1ap", output: t.TempDir(), force: force}
+			err := extractFromFirmware(target, []string{fakeDylib, firstDylib, secondDylib}, opts)
+			if err == nil || !strings.Contains(err.Error(), firstDylib) ||
+				!strings.Contains(err.Error(), secondDylib) {
+				t.Errorf("got %v, want both conflicting install paths", err)
+			}
+			if files, err := os.ReadDir(opts.output); err != nil || len(files) != 0 {
+				t.Fatalf("expected no output, got %v, %v", files, err)
+			}
+		})
 	}
 
 	t.Run("an existing dylib is kept without force", func(t *testing.T) {
