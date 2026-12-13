@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -81,9 +82,14 @@ func RandomAgent() string {
 	return userAgents[rand.Int()%len(userAgents)]
 }
 
+// indentMu keeps one Indent call's padding from reaching another's line.
+var indentMu sync.Mutex
+
 // Indent indents apex log line to supplied level
 func Indent(f func(s string), level int) func(string) {
 	return func(s string) {
+		indentMu.Lock()
+		defer indentMu.Unlock()
 		cli.Default.Padding = normalPadding * level
 		f(s)
 		cli.Default.Padding = normalPadding
