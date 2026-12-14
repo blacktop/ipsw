@@ -303,7 +303,7 @@ func notFound(paths []string, name string) error {
 // files that hold an archive or a disk image. A part that is missing gives an
 // error that wraps fs.ErrNotExist.
 func enter(s *explore.Session, d explore.Dir, slashPath string) (explore.Dir, error) {
-	for _, part := range strings.Split(strings.Trim(slashPath, "/"), "/") {
+	for part := range strings.SplitSeq(strings.Trim(slashPath, "/"), "/") {
 		e, err := find(s, d, part)
 		if err != nil {
 			return nil, err

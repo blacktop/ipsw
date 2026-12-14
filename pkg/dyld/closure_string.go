@@ -102,9 +102,9 @@ const _linkKind_name = "regularweakupwardreExport"
 var _linkKind_index = [...]uint8{0, 7, 11, 17, 25}
 
 func (i linkKind) String() string {
-	idx := int(i) - 0
-	if i < 0 || idx >= len(_linkKind_index)-1 {
+	if i < 0 || i > 3 {
 		return "linkKind(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := uint64(i) - 0
 	return _linkKind_name[_linkKind_index[idx]:_linkKind_index[idx+1]]
 }

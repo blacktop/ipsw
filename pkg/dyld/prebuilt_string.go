@@ -37,9 +37,9 @@ const _dyld_section_location_kind_name = "text_swift5_protostext_swift5_prototex
 var _dyld_section_location_kind_index = [...]uint16{0, 18, 35, 52, 71, 91, 111, 126, 139, 152, 167, 182, 200, 215, 239, 253, 271, 290, 317, 335, 352, 364, 369}
 
 func (i dyld_section_location_kind) String() string {
-	idx := int(i) - 0
-	if i < 0 || idx >= len(_dyld_section_location_kind_index)-1 {
+	if i < 0 || i > 21 {
 		return "dyld_section_location_kind(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := uint64(i) - 0
 	return _dyld_section_location_kind_name[_dyld_section_location_kind_index[idx]:_dyld_section_location_kind_index[idx+1]]
 }

@@ -13,10 +13,10 @@ import (
 
 func TestAppendNewSymbols(t *testing.T) {
 	m := &macho.File{
-		FileTOC: macho.FileTOC{Sections: []*types.Section{
-			{SectionHeader: types.SectionHeader{Name: "__text", Seg: "__TEXT", Addr: 0x1000, Size: 0x100}},
-			{SectionHeader: types.SectionHeader{Name: "__objc_data", Seg: "__DATA", Addr: 0x4000, Size: 0x50}},
-		}},
+		Sections: []*types.Section{
+			{Name: "__text", Seg: "__TEXT", Addr: 0x1000, Size: 0x100},
+			{Name: "__objc_data", Seg: "__DATA", Addr: 0x4000, Size: 0x50},
+		},
 		Symtab: &macho.Symtab{Syms: []macho.Symbol{
 			{Name: "-[Fake exported]", Type: types.N_SECT | types.N_EXT, Sect: 1, Value: 0x1020},
 		}},

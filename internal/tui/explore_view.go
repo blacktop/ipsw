@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image/color"
 	"io/fs"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -226,7 +227,7 @@ func (m *Explorer) header() []*lipgloss.Layer {
 	// Show the crumbs nearest the current folder; drop the far ones if the
 	// line is too narrow for all of them.
 	room := m.width - len(title) - lipgloss.Width(stats) - 2
-	for i := len(m.stack) - 1; i >= 0; i-- {
+	for i := range slices.Backward(m.stack) {
 		label := m.crumb(i)
 		w := lipgloss.Width(label)
 		if w > room {
@@ -486,7 +487,7 @@ func (m *Explorer) previewMeta(inner int) []string {
 	case p.pending:
 		add(m.spin.View() + fg(s.muted).Render(" reading"))
 	case p.note != "":
-		for _, line := range strings.Split(ansi.Wordwrap(printable(p.note), max(8, inner-2), ""), "\n") {
+		for line := range strings.SplitSeq(ansi.Wordwrap(printable(p.note), max(8, inner-2), ""), "\n") {
 			add(fg(s.muted).Render(line))
 		}
 	}

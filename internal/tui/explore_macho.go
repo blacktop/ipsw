@@ -198,7 +198,7 @@ func (p *machoPage) commands(m explore.MachO) {
 		// A detail of several lines is a list of fields, each indented to
 		// line up in a terminal as wide as the longest of them.
 		var detail []string
-		for _, line := range strings.Split(command.Detail, "\n") {
+		for line := range strings.SplitSeq(command.Detail, "\n") {
 			if line = strings.TrimSpace(line); line != "" {
 				detail = append(detail, p.s.spanLine(machoSpans(line)))
 			}
