@@ -10882,8 +10882,8 @@
     },
     "149042": {
       "name": "macOS Tahoe 26.7",
-      "etag": "\"3fe1a-65ec46935d300\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:32 GMT",
+      "etag": "\"3fe1a-65ec469174e80\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:30 GMT",
       "vulnerabilities": {
         "CVE-2019-5598": {
           "component": "Kernel",
