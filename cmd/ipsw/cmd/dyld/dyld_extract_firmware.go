@@ -31,6 +31,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/apex/log"
 	"github.com/blacktop/ipsw/internal/atomicfile"
@@ -39,6 +40,10 @@ import (
 	"github.com/blacktop/ipsw/pkg/dyld"
 	"github.com/blacktop/ipsw/pkg/info"
 	"github.com/blacktop/ipsw/pkg/plist"
+	"github.com/dustin/go-humanize"
+	"github.com/vbauerster/mpb/v8"
+	"github.com/vbauerster/mpb/v8/decor"
+	"golang.org/x/term"
 )
 
 const (
@@ -152,17 +157,84 @@ func extractFromWholeCache(s *explore.Session, folder explore.Dir, main string, 
 	if err != nil {
 		return err
 	}
-	log.Infof("Extracting %s", main)
-	for _, e := range entries {
-		// The cache's other files are its main file's name, a dot and a suffix.
-		if e.Kind != explore.File || (e.Name != main && !strings.HasPrefix(e.Name, main+".")) {
-			continue
-		}
-		if _, err := s.Extract(folder, e, tmp, nil); err != nil {
+	files := cacheFiles(entries, main)
+	total := copySize(s, folder, files)
+	if total < 0 {
+		log.Infof("Copying the whole %s (%d files) out of the image", main, len(files))
+	} else {
+		log.Infof("Copying the whole %s (%d files, %s) out of the image", main, len(files), humanize.IBytes(uint64(total)))
+	}
+	progress, done := copyProgress(total)
+	for _, e := range files {
+		if _, err := s.Extract(folder, e, tmp, progress); err != nil {
+			done(false)
 			return fmt.Errorf("failed to extract %s: %w", e.Name, err)
 		}
 	}
+	done(true)
 	return extractFromCache(filepath.Join(tmp, main), dylibs, o)
+}
+
+// cacheFiles returns the files of the cache whose main file is main.
+func cacheFiles(entries []explore.Entry, main string) []explore.Entry {
+	var files []explore.Entry
+	for _, e := range entries {
+		// The cache's other files are its main file's name, a dot and a suffix.
+		if e.Kind == explore.File && (e.Name == main || strings.HasPrefix(e.Name, main+".")) {
+			files = append(files, e)
+		}
+	}
+	return files
+}
+
+// copySize returns the total size of files, opening each file whose size the
+// listing left out, or -1 when one cannot be opened: the copy that follows
+// reports that error.
+func copySize(s *explore.Session, folder explore.Dir, files []explore.Entry) int64 {
+	var total int64
+	for _, e := range files {
+		size := e.Size
+		if size < 0 {
+			var err error
+			if _, size, err = s.Head(folder, e, 0); err != nil {
+				return -1
+			}
+		}
+		total += size
+	}
+	return total
+}
+
+// copyProgress draws a bar for a copy of total bytes when stderr is a
+// terminal and total is known. done stops the bar; ok says the copy finished.
+func copyProgress(total int64) (progress func(int64), done func(ok bool)) {
+	if total <= 0 || !term.IsTerminal(int(os.Stderr.Fd())) {
+		return nil, func(bool) {}
+	}
+	p := mpb.New(
+		mpb.WithWidth(60),
+		mpb.WithOutput(os.Stderr),
+		mpb.WithRefreshRate(180*time.Millisecond),
+	)
+	bar := p.New(total,
+		mpb.BarStyle().Lbound("[").Filler("=").Tip(">").Padding("-").Rbound("|"),
+		mpb.PrependDecorators(
+			decor.CountersKibiByte("\t% .2f / % .2f"),
+		),
+		mpb.AppendDecorators(
+			decor.OnComplete(decor.AverageETA(decor.ET_STYLE_GO), "✅ "),
+			decor.Name(" ] "),
+			decor.AverageSpeed(decor.SizeB1024(0), "% .2f", decor.WCSyncWidth),
+		),
+	)
+	return func(n int64) { bar.IncrInt64(n) }, func(ok bool) {
+		if ok {
+			bar.SetTotal(-1, true) // the listed sizes may differ from the bytes read
+		} else {
+			bar.Abort(false)
+		}
+		p.Wait()
+	}
 }
 
 // cacheDMG returns the path in the IPSW of the disk image that holds the

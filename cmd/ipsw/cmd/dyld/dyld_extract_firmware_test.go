@@ -51,6 +51,39 @@ func TestMainCache(t *testing.T) {
 	}
 }
 
+func TestCacheFiles(t *testing.T) {
+	const main = "dyld_shared_cache_fake64"
+	file := func(name string, size int64) explore.Entry {
+		return explore.Entry{Name: name, Kind: explore.File, Size: size}
+	}
+	listing := []explore.Entry{
+		file(main, 100),
+		file(main+".01", 20),
+		file(main+".symbols", 3),
+		file(main+"_x", 1000),
+		file("notes.txt", 5),
+		{Name: main + ".dir", Kind: explore.Folder, Size: 7},
+	}
+	for _, tc := range []struct {
+		name    string
+		entries []explore.Entry
+		want    []string
+	}{
+		{"cache files only", listing, []string{main, main + ".01", main + ".symbols"}},
+		{"no cache", []explore.Entry{file("notes.txt", 5)}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var names []string
+			for _, e := range cacheFiles(tc.entries, main) {
+				names = append(names, e.Name)
+			}
+			if !slices.Equal(names, tc.want) {
+				t.Fatalf("cacheFiles = %v; want %v", names, tc.want)
+			}
+		})
+	}
+}
+
 func TestResolveDylib(t *testing.T) {
 	paths := []string{
 		"/usr/lib/libfake.dylib",
@@ -374,8 +407,8 @@ func TestExtractFromFirmwareWithoutCacheReader(t *testing.T) {
 	if err == nil || errors.Is(err, explore.ErrNoCacheReader) {
 		t.Fatalf("got %v, want the failure to parse the copied cache", err)
 	}
-	slices.Sort(image.opened)
-	if !slices.Equal(image.opened, []uint64{6, 7}) {
+	slices.Sort(image.opened) // each file is opened once for its size, once to copy it
+	if !slices.Equal(slices.Compact(image.opened), []uint64{6, 7}) {
 		t.Fatalf("copied files %v, want the cache's two", image.opened)
 	}
 	for _, dir := range []string{tmp, out} {
