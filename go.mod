@@ -35,7 +35,7 @@ require (
 	github.com/briandowns/spinner v1.23.2
 	github.com/caarlos0/ctrlc v1.2.0
 	github.com/caarlos0/env/v8 v8.0.0
-	github.com/charmbracelet/x/ansi v0.12.0
+	github.com/charmbracelet/x/ansi v0.12.1
 	github.com/coder/acp-go-sdk v0.20.0
 	github.com/disintegration/imaging v1.6.2
 	github.com/docker/docker v28.5.2+incompatible
@@ -53,7 +53,7 @@ require (
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/gocolly/colly/v2 v2.3.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
-	github.com/gomarkdown/markdown v0.0.0-20261212190629-88835f076b9d
+	github.com/gomarkdown/markdown v0.0.0-20261214172538-5eb045d7c8d0
 	github.com/google/gousb v1.1.3
 	github.com/google/uuid v1.6.0
 	github.com/hashicorp/go-version v1.9.0
@@ -80,7 +80,7 @@ require (
 	github.com/vbauerster/mpb/v8 v8.17.0
 	github.com/xi2/xz v0.0.0-20171230120015-48954b6210f8
 	golang.org/x/crypto v0.61.0
-	golang.org/x/exp v0.0.0-20261211212107-2c960c75c82f
+	golang.org/x/exp v0.0.0-20261214193729-c46b427933ef
 	golang.org/x/image v0.49.0
 	golang.org/x/net v0.65.0
 	golang.org/x/oauth2 v0.38.0
