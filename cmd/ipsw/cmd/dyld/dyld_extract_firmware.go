@@ -24,6 +24,7 @@ package dyld
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/url"
 	"os"
@@ -144,25 +145,70 @@ func extractFromFirmware(target string, dylibs []string, o extractOptions) error
 	return nil
 }
 
+// pendingDylibs reads the main cache in place. Resolve all names, including
+// aliases, before skipping outputs so colliding requests still fail.
+func pendingDylibs(
+	folder explore.Dir, entry explore.Entry, names []string, o extractOptions,
+) ([]string, error) {
+	content, err := folder.Open(entry)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open %s: %w", entry.Name, err)
+	}
+	cache, err := dyld.NewFile(io.NewSectionReader(content, 0, content.Size))
+	if err != nil {
+		return nil, fmt.Errorf("failed to list the dylibs in %s: %w", entry.Name, err)
+	}
+	defer cache.Close()
+	images, err := selectImages(names, cache.Image)
+	if err != nil {
+		return nil, err
+	}
+	var pending []string
+	for _, image := range images {
+		name := filepath.Join(o.output, filepath.Base(image.Name))
+		if !o.force {
+			if _, err := os.Stat(name); err == nil {
+				log.Warnf("Dylib already exists: %s", name)
+				continue
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return nil, fmt.Errorf("failed to check output %s: %w", name, err)
+			}
+		}
+		pending = append(pending, image.Name)
+	}
+	return pending, nil
+}
+
 // extractFromWholeCache copies the cache's files out of the image to a
 // temporary folder and takes the dylibs out of that copy.
-func extractFromWholeCache(s *explore.Session, folder explore.Dir, main string, dylibs []string, o extractOptions) error {
+func extractFromWholeCache(
+	s *explore.Session, folder explore.Dir, main string, dylibs []string, o extractOptions,
+) error {
+	entries, err := s.List(folder)
+	if err != nil {
+		return err
+	}
+	files := cacheFiles(entries, main)
+	idx := slices.IndexFunc(files, func(e explore.Entry) bool { return e.Name == main })
+	if idx < 0 {
+		return fmt.Errorf("%s: %w", main, fs.ErrNotExist)
+	}
+	pending, err := pendingDylibs(folder, files[idx], dylibs, o)
+	if err != nil || len(pending) == 0 {
+		return err
+	}
 	tmp, err := os.MkdirTemp("", "ipsw_dyld_extract")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
 
-	entries, err := s.List(folder)
-	if err != nil {
-		return err
-	}
-	files := cacheFiles(entries, main)
 	total := copySize(s, folder, files)
 	if total < 0 {
 		log.Infof("Copying the whole %s (%d files) out of the image", main, len(files))
 	} else {
-		log.Infof("Copying the whole %s (%d files, %s) out of the image", main, len(files), humanize.IBytes(uint64(total)))
+		log.Infof("Copying the whole %s (%d files, %s) out of the image",
+			main, len(files), humanize.IBytes(uint64(total)))
 	}
 	progress, done := copyProgress(total)
 	for _, e := range files {
@@ -172,7 +218,7 @@ func extractFromWholeCache(s *explore.Session, folder explore.Dir, main string, 
 		}
 	}
 	done(true)
-	return extractFromCache(filepath.Join(tmp, main), dylibs, o)
+	return extractFromCache(filepath.Join(tmp, main), pending, o)
 }
 
 // cacheFiles returns the files of the cache whose main file is main.

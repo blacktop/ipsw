@@ -2,6 +2,8 @@ package dyld
 
 import (
 	"archive/zip"
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -375,6 +377,7 @@ func TestExtractFromFirmware(t *testing.T) {
 // be read, and it records which were.
 type plainImage struct {
 	explore.Image
+	main   []byte
 	opened []uint64
 }
 
@@ -384,7 +387,92 @@ func (p *plainImage) OpenImage(io.ReaderAt, int64, []byte) (explore.Image, uint6
 
 func (p *plainImage) Open(id uint64) (io.ReaderAt, int64, error) {
 	p.opened = append(p.opened, id)
+	if id == 6 {
+		return bytes.NewReader(p.main), int64(len(p.main)), nil
+	}
 	return strings.NewReader("not a cache"), int64(len("not a cache")), nil
+}
+
+// fakeCacheIndex holds install names and an empty signature, with no Mach-O data.
+func fakeCacheIndex(t *testing.T) []byte {
+	t.Helper()
+	var header dyldpkg.CacheHeader
+	copy(header.Magic[:], "dyld_v1arm64ex1")
+	header.UUID[0] = 1
+	header.MappingOffset = uint32(binary.Size(header))
+	header.ImagesOffset = header.MappingOffset
+	names := []string{fakeDylib, firstDylib, secondDylib}
+	header.ImagesCount = uint32(len(names))
+	images := make([]dyldpkg.CacheImageInfo, len(names))
+	offset := header.ImagesOffset + uint32(binary.Size(images))
+	for i, name := range names {
+		images[i].PathFileOffset = offset
+		offset += uint32(len(name) + 1)
+	}
+	header.CodeSignatureOffset = uint64(offset)
+	header.CodeSignatureSize = 12
+	var buf bytes.Buffer
+	if err := binary.Write(&buf, binary.LittleEndian, header); err != nil {
+		t.Fatal(err)
+	}
+	if err := binary.Write(&buf, binary.LittleEndian, images); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		buf.WriteString(name + "\x00")
+	}
+	if err := binary.Write(&buf, binary.BigEndian, []uint32{0xfade0cc0, 12, 0}); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestWholeCachePreflight(t *testing.T) {
+	container := make([]byte, 4096)
+	copy(container[32:], "NXSB")
+	target := fakeIPSW(t, map[string][]byte{
+		buildManifestName: fakeManifest(t, fakeIdentity("fake1ap", "fake.dmg")),
+		"fake.dmg":        container,
+	})
+	image := &plainImage{Image: &fakeCacheImage{}, main: fakeCacheIndex(t)}
+	explore.RegisterImageReader(image)
+	t.Cleanup(func() { explore.RegisterImageReader(nil) })
+	opts := extractOptions{output: t.TempDir()}
+	written := filepath.Join(opts.output, "libfake.dylib")
+	if err := os.WriteFile(written, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		fail string
+	}{
+		{"unknown", []string{fakeDylib, "/missing"}, "not found in cache"},
+		{"ambiguous", []string{"libsame.dylib"}, "multiple images"},
+		{"collision", []string{firstDylib, secondDylib}, "both write"},
+		{"existing", []string{"LIBFAKE.dylib", fakeDylib}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			image.opened = nil
+			err := extractFromFirmware(target, tc.args, opts)
+			if tc.fail == "" && err != nil || tc.fail != "" &&
+				(err == nil || !strings.Contains(err.Error(), tc.fail)) {
+				t.Errorf("got %v, want %q", err, tc.fail)
+			}
+			if !slices.Equal(image.opened, []uint64{6}) {
+				t.Errorf("opened %v, want only the main cache once", image.opened)
+			}
+		})
+	}
+	opts.force = true
+	image.opened = nil
+	if err := extractFromFirmware(target, []string{fakeDylib}, opts); err == nil ||
+		!slices.Contains(image.opened, 7) {
+		t.Fatalf("--force opened %v, got %v, want a copy then a Mach-O error", image.opened, err)
+	}
+	if data, err := os.ReadFile(written); err != nil || string(data) != "mine" {
+		t.Fatalf("existing output = %q, %v", data, err)
+	}
 }
 
 // Without a cache reader the cache's own files, and no others, are copied to
@@ -396,7 +484,7 @@ func TestExtractFromFirmwareWithoutCacheReader(t *testing.T) {
 		buildManifestName: fakeManifest(t, fakeIdentity("fake1ap", "fake.dmg")),
 		"fake.dmg":        container,
 	})
-	image := &plainImage{Image: &fakeCacheImage{}}
+	image := &plainImage{Image: &fakeCacheImage{}, main: fakeCacheIndex(t)}
 	explore.RegisterImageReader(image)
 	t.Cleanup(func() { explore.RegisterImageReader(nil) })
 	tmp := t.TempDir()
@@ -405,9 +493,9 @@ func TestExtractFromFirmwareWithoutCacheReader(t *testing.T) {
 	out := t.TempDir()
 	err := extractFromFirmware(target, []string{fakeDylib}, extractOptions{output: out})
 	if err == nil || errors.Is(err, explore.ErrNoCacheReader) {
-		t.Fatalf("got %v, want the failure to parse the copied cache", err)
+		t.Fatalf("got %v, want the failure to read the copied image", err)
 	}
-	slices.Sort(image.opened) // each file is opened once for its size, once to copy it
+	slices.Sort(image.opened)
 	if !slices.Equal(slices.Compact(image.opened), []uint64{6, 7}) {
 		t.Fatalf("copied files %v, want the cache's two", image.opened)
 	}
