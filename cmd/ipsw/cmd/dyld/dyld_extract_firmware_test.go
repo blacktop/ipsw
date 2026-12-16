@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blacktop/go-macho/types"
 	goplist "github.com/blacktop/go-plist"
 	"github.com/blacktop/ipsw/internal/explore"
 	dyldpkg "github.com/blacktop/ipsw/pkg/dyld"
@@ -378,9 +379,10 @@ func TestExtractFromFirmware(t *testing.T) {
 // be read, and it records which were.
 type plainImage struct {
 	explore.Image
-	main   []byte
-	sub    io.ReaderAt
-	opened []uint64
+	main     []byte
+	sub      io.ReaderAt
+	firstSub *explore.Content
+	opened   []uint64
 }
 
 func (p *plainImage) OpenImage(io.ReaderAt, int64, []byte) (explore.Image, uint64, error) {
@@ -391,6 +393,13 @@ func (p *plainImage) Open(id uint64) (io.ReaderAt, int64, error) {
 	p.opened = append(p.opened, id)
 	if id == 6 {
 		return bytes.NewReader(p.main), int64(len(p.main)), nil
+	}
+	if first := p.firstSub; first != nil {
+		p.firstSub = nil
+		return first, first.Size, nil
+	}
+	if sub, ok := p.sub.(*bytes.Reader); ok {
+		return sub, sub.Size(), nil
 	}
 	if p.sub != nil {
 		return p.sub, 8 << 20, nil
@@ -432,6 +441,151 @@ func fakeCacheIndex(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
+const (
+	fakeAlias      = "/usr/lib/libalias.dylib"
+	fakeTrieOffset = 0x900
+)
+
+// The second image has an alias in .01 and enough Mach-O data to export it.
+func splitCache(t *testing.T) *plainImage {
+	t.Helper()
+	const base, subBase = 0x180000000, 0x180010000
+	main, sub := make([]byte, 0x3000), make([]byte, 0x1000)
+	put := func(dst []byte, v any) {
+		t.Helper()
+		if _, err := binary.Encode(dst, binary.LittleEndian, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	header := dyldpkg.CacheHeader{
+		UUID: types.UUID{1}, MappingCount: 1, SharedRegionStart: base,
+		MappingOffset:       uint32(binary.Size(dyldpkg.CacheHeader{})),
+		CodeSignatureOffset: 0x800, CodeSignatureSize: 12,
+	}
+	copy(header.Magic[:], "dyld_v1arm64ex1")
+	for _, data := range [][]byte{main, sub} {
+		copy(data[0x800:], []byte{0xfa, 0xde, 0x0c, 0xc0, 0, 0, 0, 12})
+	}
+	member := header
+	member.UUID[0] = 2
+	put(sub, member)
+	put(sub[member.MappingOffset:], dyldpkg.CacheMappingInfo{
+		Address: subBase, Size: 0xf00, FileOffset: 0x100,
+	})
+	// One edge to a terminal containing image index 1.
+	nodes := append([]byte{0, 1}, fakeAlias...)
+	nodes = append(nodes, 0, byte(len(nodes)+2), 1, 1, 0)
+	copy(sub[fakeTrieOffset:], nodes)
+	header.DylibsTrieAddr, header.DylibsTrieSize = subBase+0x800, uint64(len(nodes))
+	header.SubCacheArrayOffset, header.SubCacheArrayCount = 0x400, 1
+	header.ImagesOffset, header.ImagesCount = 0x500, 2
+	header.ImagesTextOffset, header.ImagesTextCount = 0x600, 2
+	put(main, header)
+	put(main[header.MappingOffset:], dyldpkg.CacheMappingInfo{Address: base, Size: uint64(len(main))})
+	copy(main[0x400:], member.UUID[:])
+	put(main[0x410:], uint64(subBase-base))
+	copy(main[0x418:], ".01")
+	put(main[0x500:], []dyldpkg.CacheImageInfo{
+		{PathFileOffset: 0x700}, {Address: base + 0x1000, PathFileOffset: 0x740},
+	})
+	copy(main[0x700:], secondDylib)
+	copy(main[0x740:], firstDylib)
+	put(main[0x600:], []dyldpkg.CacheImageTextInfo{
+		{}, {LoadAddress: base + 0x1000, TextSegmentSize: 0x1000, PathOffset: 0x740},
+	})
+	segment := func(name string, off uint64) types.Segment64 {
+		seg := types.Segment64{
+			LoadCmd: types.LC_SEGMENT_64, Len: 72, Addr: base + off,
+			Offset: off, Filesz: 0x1000, Memsz: 0x1000,
+		}
+		copy(seg.Name[:], name)
+		return seg
+	}
+	put(main[0x1000:], types.FileHeader{
+		Magic: types.Magic64, CPU: types.CPUArm64, Type: types.MH_DYLIB,
+		NCommands: 4, SizeCommands: 72*2 + 24 + 80, Flags: types.DylibInCache,
+	})
+	put(main[0x1020:], []types.Segment64{segment("__TEXT", 0x1000), segment("__LINKEDIT", 0x2000)})
+	put(main[0x10b0:], types.SymtabCmd{
+		LoadCmd: types.LC_SYMTAB, Len: 24, Symoff: 0x2000, Stroff: 0x2080, Strsize: 1,
+	})
+	put(main[0x10c8:], types.DysymtabCmd{LoadCmd: types.LC_DYSYMTAB, Len: 80})
+	return &plainImage{Image: &fakeCacheImage{}, main: main, sub: bytes.NewReader(sub)}
+}
+
+func TestSplitCachePreflight(t *testing.T) {
+	container := make([]byte, 4096)
+	copy(container[32:], "NXSB")
+	target := fakeIPSW(t, map[string][]byte{
+		buildManifestName: fakeManifest(t, fakeIdentity("fake1ap", "fake.dmg")),
+		"fake.dmg":        container,
+	})
+	image := splitCache(t)
+	explore.RegisterImageReader(image)
+	t.Cleanup(func() { explore.RegisterImageReader(nil) })
+	opts := extractOptions{output: t.TempDir(), noLocals: true}
+	written := filepath.Join(opts.output, filepath.Base(firstDylib))
+	if err := os.WriteFile(written, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		fail string
+	}{
+		{"existing", []string{fakeAlias}, ""},
+		{"missing", []string{"/missing"}, "not found in cache"},
+		{"collision", []string{fakeAlias, secondDylib}, "both write"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			image.opened = nil
+			err := extractFromFirmware(target, tc.args, opts)
+			if tc.fail == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.fail) {
+				t.Fatalf("got %v, want %q", err, tc.fail)
+			}
+			if !slices.Equal(image.opened, []uint64{6, 7}) {
+				t.Errorf("opened %v, want only one open of each member", image.opened)
+			}
+		})
+	}
+	// Only the first open is limited. The copy can read the complete member.
+	// The alias must still collide with a name whose output already exists.
+	sub := image.sub.(*bytes.Reader)
+	for name, first := range map[string]*explore.Content{
+		"past member end": {ReaderAt: sub, Size: fakeTrieOffset},
+		"short trie read": {ReaderAt: io.NewSectionReader(sub, 0, fakeTrieOffset), Size: sub.Size()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			image.opened = nil
+			image.firstSub = first
+			err := extractFromFirmware(target, []string{fakeAlias, secondDylib}, opts)
+			if err == nil || !strings.Contains(err.Error(), "both write") {
+				t.Fatalf("got %v, want a collision after copying", err)
+			}
+			if len(image.opened) <= 2 {
+				t.Fatalf("opened %v, want selection after copying", image.opened)
+			}
+		})
+	}
+	if data, err := os.ReadFile(written); err != nil || string(data) != "mine" {
+		t.Fatalf("existing output = %q, %v", data, err)
+	}
+	t.Run("force", func(t *testing.T) {
+		opts.force = true
+		if err := extractFromFirmware(target, []string{fakeAlias}, opts); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(written)
+		if err != nil || len(data) < 4 || binary.LittleEndian.Uint32(data) != uint32(types.Magic64) {
+			t.Fatalf("--force did not replace %s with a Mach-O: %v", written, err)
+		}
+	})
+}
+
 func TestWholeCachePreflight(t *testing.T) {
 	container := make([]byte, 4096)
 	copy(container[32:], "NXSB")
@@ -452,7 +606,7 @@ func TestWholeCachePreflight(t *testing.T) {
 		args []string
 		fail string
 	}{
-		{"unknown", []string{fakeDylib, "/missing"}, "not found in cache"},
+		{"unknown", []string{fakeDylib, "missing"}, "not found in cache"},
 		{"ambiguous", []string{"libsame.dylib"}, "multiple images"},
 		{"collision", []string{firstDylib, secondDylib}, "both write"},
 		{"existing", []string{"LIBFAKE.dylib", fakeDylib}, ""},

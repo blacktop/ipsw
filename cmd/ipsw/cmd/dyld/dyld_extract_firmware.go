@@ -22,11 +22,14 @@ THE SOFTWARE.
 package dyld
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/url"
 	"os"
 	"path"
@@ -36,6 +39,7 @@ import (
 	"time"
 
 	"github.com/apex/log"
+	"github.com/blacktop/go-macho/pkg/trie"
 	"github.com/blacktop/ipsw/internal/atomicfile"
 	"github.com/blacktop/ipsw/internal/explore"
 	"github.com/blacktop/ipsw/internal/magic"
@@ -151,10 +155,125 @@ func extractFromFirmware(target string, dylibs []string, o extractOptions) error
 	return nil
 }
 
-// pendingDylibs reads the main cache in place. Resolve all names, including
-// aliases, before skipping outputs so colliding requests still fail.
+// mappedTrie reads only a complete trie within both the mapping and its file.
+func mappedTrie(file *explore.Content, m dyld.CacheMappingInfo, h *dyld.CacheHeader) []byte {
+	if h.DylibsTrieAddr < m.Address || file.Size < 0 || m.FileOffset > uint64(file.Size) {
+		return nil
+	}
+	available := min(m.Size, uint64(file.Size)-m.FileOffset)
+	delta := h.DylibsTrieAddr - m.Address
+	if delta > available || h.DylibsTrieSize > available-delta {
+		return nil
+	}
+	data := make([]byte, int(h.DylibsTrieSize))
+	if n, err := file.ReadAt(data, int64(m.FileOffset+delta)); err != nil || n != len(data) {
+		return nil
+	}
+	return data
+}
+
+// Open only the last subcache starting at or before the trie.
+func subcacheTrie(
+	folder explore.Dir, files []explore.Entry, main string, cache *dyld.File, offset uint64,
+) []byte {
+	var member dyld.SubcacheEntry
+	for _, sub := range cache.SubCacheInfo {
+		if sub.CacheVMOffset <= offset && sub.CacheVMOffset >= member.CacheVMOffset {
+			member = sub
+		}
+	}
+	suffix, err := cache.GetSubCacheExtensionFromUUID(member.UUID)
+	if err != nil {
+		return nil
+	}
+	idx := slices.IndexFunc(files, func(e explore.Entry) bool { return e.Name == main+suffix })
+	if idx < 0 {
+		return nil
+	}
+	file, err := folder.Open(files[idx])
+	if err != nil {
+		return nil
+	}
+	return readMemberTrie(file, cache, member)
+}
+
+// The member's own mappings translate the main header's address to a file offset.
+func readMemberTrie(file *explore.Content, cache *dyld.File, member dyld.SubcacheEntry) []byte {
+	r := io.NewSectionReader(file, 0, file.Size)
+	var header dyld.CacheHeader
+	if binary.Read(r, cache.ByteOrder, &header) != nil || header.UUID != member.UUID {
+		return nil
+	}
+	if _, err := r.Seek(int64(header.MappingOffset), io.SeekStart); err != nil {
+		return nil
+	}
+	h := cache.Headers[cache.UUID]
+	for range header.MappingCount {
+		var m dyld.CacheMappingInfo
+		if binary.Read(r, cache.ByteOrder, &m) != nil {
+			return nil
+		}
+		if data := mappedTrie(file, m, &h); data != nil {
+			return data
+		}
+	}
+	return nil
+}
+
+// preflightTrie looks in the main cache first. A failed lookup or read
+// leaves full paths that might be aliases for selection after the copy.
+func preflightTrie(
+	folder explore.Dir, files []explore.Entry, main string, content *explore.Content, cache *dyld.File,
+) []byte {
+	h := cache.Headers[cache.UUID]
+	if h.DylibsTrieAddr == 0 || h.DylibsTrieSize == 0 || h.DylibsTrieSize > math.MaxInt {
+		return nil
+	}
+	for _, m := range cache.Mappings[cache.UUID] {
+		if data := mappedTrie(content, m.CacheMappingInfo, &h); data != nil {
+			return data
+		}
+	}
+	if h.DylibsTrieAddr < h.SharedRegionStart {
+		return nil
+	}
+	return subcacheTrie(folder, files, main, cache, h.DylibsTrieAddr-h.SharedRegionStart)
+}
+
+// A nil image means only the copied cache can settle a malformed trie entry.
+func trieImage(index *dyld.File, data []byte, name string) (*dyld.CacheImage, error) {
+	node, err := trie.WalkTrie(bytes.NewReader(data), name)
+	if err != nil {
+		// WalkTrie has no sentinel for a miss. Defer decoding errors.
+		if err.Error() == "symbol not in trie" {
+			return index.Image(name)
+		}
+		return nil, nil
+	}
+	if node >= uint64(len(data)) {
+		return nil, nil
+	}
+	idx, n := binary.Uvarint(data[node:])
+	if n <= 0 || idx >= uint64(len(index.Images)) {
+		return nil, nil
+	}
+	return index.Images[idx], nil
+}
+
+func preflightImage(index *dyld.File, data []byte, name string) (*dyld.CacheImage, error) {
+	if data != nil && path.IsAbs(name) {
+		return trieImage(index, data, name)
+	}
+	image, err := index.Image(name)
+	if path.IsAbs(name) && errors.Is(err, dyld.ErrImageNotFound) {
+		return nil, nil
+	}
+	return image, err
+}
+
+// Resolve known names before skipping outputs so colliding requests still fail.
 func pendingDylibs(
-	folder explore.Dir, entry explore.Entry, names []string, o extractOptions,
+	folder explore.Dir, files []explore.Entry, entry explore.Entry, names []string, o extractOptions,
 ) ([]string, error) {
 	content, err := folder.Open(entry)
 	if err != nil {
@@ -165,22 +284,57 @@ func pendingDylibs(
 		return nil, fmt.Errorf("failed to list the dylibs in %s: %w", entry.Name, err)
 	}
 	defer cache.Close()
-	images, err := selectImages(names, cache.Image)
-	if err != nil {
-		return nil, err
+	var data []byte
+	if slices.ContainsFunc(names, path.IsAbs) {
+		data = preflightTrie(folder, files, entry.Name, content, cache)
 	}
-	var pending []string
-	for _, image := range images {
-		name := filepath.Join(o.output, filepath.Base(image.Name))
-		if !o.force {
-			if _, err := os.Stat(name); err == nil {
-				log.Warnf("Dylib already exists: %s", name)
-				continue
-			} else if !errors.Is(err, fs.ErrNotExist) {
-				return nil, fmt.Errorf("failed to check output %s: %w", name, err)
-			}
+	// Use Image's canonical and basename search without rereading the main
+	// file's trie or treating an unavailable alias as a confirmed miss.
+	index := &dyld.File{Images: cache.Images}
+	selected, deferred, err := preflightNames(index, data, names)
+	// A deferred alias could collide even with an existing output.
+	if err != nil || deferred || o.force {
+		return selected, err
+	}
+	return missingOutputs(o.output, selected)
+}
+
+func preflightNames(index *dyld.File, data []byte, names []string) ([]string, bool, error) {
+	outputs := make(dylibOutputs)
+	var selected []string
+	deferred := false
+	for _, name := range names {
+		image, err := preflightImage(index, data, name)
+		if err != nil {
+			return nil, false, err
 		}
-		pending = append(pending, image.Name)
+		if image == nil {
+			deferred = true
+			selected = append(selected, name)
+			continue
+		}
+		fresh, err := outputs.add(image.Name)
+		if err != nil {
+			return nil, false, err
+		}
+		if fresh {
+			selected = append(selected, image.Name)
+		}
+	}
+	return selected, deferred, nil
+}
+
+func missingOutputs(output string, selected []string) ([]string, error) {
+	var pending []string
+	for _, installPath := range selected {
+		name := filepath.Join(output, filepath.Base(installPath))
+		if _, err := os.Stat(name); err == nil {
+			log.Warnf("Dylib already exists: %s", name)
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("failed to check output %s: %w", name, err)
+		}
+		pending = append(pending, installPath)
 	}
 	return pending, nil
 }
@@ -199,7 +353,7 @@ func extractFromWholeCache(
 	if idx < 0 {
 		return fmt.Errorf("%s: %w", main, fs.ErrNotExist)
 	}
-	pending, err := pendingDylibs(folder, files[idx], dylibs, o)
+	pending, err := pendingDylibs(folder, files, files[idx], dylibs, o)
 	if err != nil || len(pending) == 0 {
 		return err
 	}
