@@ -27,6 +27,8 @@ Modern caches are split: `dyld_shared_cache_arm64e` is the main file and dozens 
 (`.01`, `.02`, …, `.dylddata`, `.dyldlinkedit`, `.symbols`) sit beside it. Always pass the main
 file and keep the whole set together when copying. Without `--dyld-arch`, `extract --dyld` pulls
 every architecture in the image (for example x86_64 and Rosetta caches from a macOS IPSW).
+To study one dylib in another tool, skip the cache: `dyld extract` reads it straight from an
+IPSW or URL (see [Extract dylibs](#extract-dylibs)).
 
 ## List and resolve dylibs
 
@@ -158,6 +160,33 @@ ipsw dyld split "$DSC" --output ./split/                      # macOS only; uses
 
 `--objc` and `--stubs` add ObjC and stub-island names to the extracted symtab, which helps
 external disassemblers. `tbd` writes a text stub so you can link against a private framework.
+
+### From an IPSW or URL
+
+On ipsw 3.1.762 and later, `dyld extract` takes a local IPSW or an IPSW URL in place of a cache.
+There is no `--remote` flag; the URL is enough.
+
+```bash
+ipsw dyld extract "$URL" /System/Library/PrivateFrameworks/BlastDoor.framework/BlastDoor --objc -o ./dylibs/
+ipsw dyld extract "$IPSW" /usr/lib/libobjc.A.dylib -o ./dylibs/
+ipsw dyld extract "$URL" SkyLight --device Mac17,2 -o ./dylibs/   # universal macOS IPSW: pick one Mac
+ipsw dyld extract "$URL" DriverKit --driverkit -o ./dylibs/        # the DriverKit cache
+```
+
+- From 3.1.763, Homebrew on Apple silicon and the GitHub release archives for macOS arm64
+  (standard and extras) and Linux amd64/arm64 fetch only what the dylib needs. Measured on 27.3
+  IPSWs with a 3.1.763 Homebrew build: BlastDoor with `--objc` 84 MB (34 MB with
+  `--no-locals`), SkyLight 54 MB, DriverKit 10 MB; a few seconds each on a fast link, and
+  about a second from a local IPSW.
+- Every other build (3.1.762, `go install`, Intel Macs, Windows, the macOS Frida archive)
+  copies the whole selected cache out of the image first (about 7 GB for the iOS 27.3 main
+  cache), then extracts. From 3.1.763 it logs `Copying the whole … out of the image` when it does.
+- `--device` (product type or board) is required when the IPSW holds several system images, as
+  universal macOS IPSWs do; the error lists the devices of each image. `--arch` picks the cache
+  architecture when there is more than one. `--driverkit` reads the DriverKit cache.
+- `--no-locals` leaves local symbols out. `--objc` implies `--slide`, which is otherwise off.
+- `--all` and `--stubs` still need a cache file from `ipsw extract --dyld`.
+- Without `-o` the dylib is written to the current folder.
 
 ## Compare two caches
 

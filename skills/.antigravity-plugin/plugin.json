@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "ipsw",
   "displayName": "ipsw",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Apple firmware and binary reverse engineering with the ipsw CLI",
   "suggestedPrompts": [
     "What's in the latest iPhone IPSW's exclave bundle?",

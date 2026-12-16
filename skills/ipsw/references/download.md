@@ -26,6 +26,7 @@ IPSW/OTA zips with HTTP range requests, fetching only the bytes it needs.
 | Which IM4Ps are encrypted (keybags) | `ipsw extract --remote --kbag "$URL"` (reads IM4P headers) | small |
 | Trust caches | `ipsw fw tc --remote --json "$URL"` | ~120 KB |
 | dyld_shared_cache | `ipsw extract --dyld --dyld-arch arm64e --remote "$URL"` | several GB |
+| One dylib from the cache (ipsw 3.1.762+) | `ipsw dyld extract "$URL" <DYLIB>` (see `dyld.md`) | tens of MB with 3.1.763 Homebrew on Apple silicon and the macOS arm64 (standard and extras) and Linux releases; the whole cache otherwise (see `dyld.md`) |
 | Filesystem files (ipsw 3.1.750+) | `ipsw extract --remote --files --ranged --pattern '^/<path regex>' "$URL"` | the matching files and some APFS metadata |
 | Whole IPSW (restore, full diff, filesystem scans) | `ipsw download ipsw ...` | 10–15 GB |
 
