@@ -1,6 +1,7 @@
 package macho
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -49,5 +50,17 @@ func TestUniqueHeaders(t *testing.T) {
 		if got := hdrs[i].Name; got != want.guard {
 			t.Errorf("header %d guard = %s, want %s", i, got, want.guard)
 		}
+	}
+}
+
+// TestWriteHeaderError checks that a header that cannot be written is
+// reported instead of skipped.
+func TestWriteHeaderError(t *testing.T) {
+	fname := filepath.Join(t.TempDir(), "Fake.h")
+	if err := os.Mkdir(fname, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeHeader(&headerInfo{FileName: fname, Name: "Fake"}); err == nil {
+		t.Fatal("writeHeader over a folder returned no error")
 	}
 }

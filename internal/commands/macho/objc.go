@@ -917,15 +917,14 @@ func writeHeader(hdr *headerInfo) error {
 	}
 	log.Infof("Creating %s", hdr.FileName)
 	if err := os.WriteFile(hdr.FileName, []byte(out.String()), 0644); err != nil {
-		if pe, ok := err.(*os.PathError); ok {
-			if pe.Err == syscall.ENAMETOOLONG {
-				base := filepath.Base(strings.TrimSuffix(hdr.FileName, filepath.Ext(hdr.FileName)))
-				hdr.FileName = filepath.Join(filepath.Dir(hdr.FileName), base[:50]+".h")
-				log.Warnf("Filename too long; truncating to '%s'", hdr.FileName)
-				if err := os.WriteFile(hdr.FileName, []byte(out.String()), 0644); err != nil {
-					return fmt.Errorf("failed to write header %s: %v", hdr.FileName, err)
-				}
-			}
+		if !errors.Is(err, syscall.ENAMETOOLONG) {
+			return fmt.Errorf("failed to write header %s: %w", hdr.FileName, err)
+		}
+		base := filepath.Base(strings.TrimSuffix(hdr.FileName, filepath.Ext(hdr.FileName)))
+		hdr.FileName = filepath.Join(filepath.Dir(hdr.FileName), base[:50]+".h")
+		log.Warnf("Filename too long; truncating to '%s'", hdr.FileName)
+		if err := os.WriteFile(hdr.FileName, []byte(out.String()), 0644); err != nil {
+			return fmt.Errorf("failed to write header %s: %w", hdr.FileName, err)
 		}
 	}
 
