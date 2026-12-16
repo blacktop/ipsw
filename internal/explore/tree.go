@@ -97,6 +97,7 @@ type spool struct {
 	in     io.ReadCloser
 	file   *os.File
 	filled int64
+	err    error
 }
 
 func (p *spool) ReadAt(b []byte, off int64) (int, error) {
@@ -130,14 +131,37 @@ func (p *spool) fill(upTo int64) (*os.File, error) {
 		}
 		p.in, p.file = in, file
 	}
-	if upTo > p.filled {
-		n, err := io.CopyN(p.file, p.in, upTo-p.filled)
-		p.filled += n
-		if err != nil {
-			return nil, err
-		}
+	if upTo > p.filled && p.err == nil {
+		p.err = p.copyTo(upTo)
 	}
-	return p.file, nil
+	return p.file, p.err
+}
+
+func (p *spool) copyTo(upTo int64) error {
+	n, err := io.Copy(p.file, io.LimitReader(p.in, upTo-p.filled))
+	p.filled += n
+	if err != nil {
+		return err
+	}
+	if p.filled < upTo {
+		return io.ErrUnexpectedEOF
+	}
+	if p.filled < p.size {
+		return nil
+	}
+
+	// A ZIP checksum error can arrive with the last bytes or on the next read.
+	// CopyN would discard the former and stop before the latter.
+	var extra [1]byte
+	_, err = io.ReadFull(p.in, extra[:])
+	switch err {
+	case io.EOF:
+		return nil
+	case nil:
+		return fmt.Errorf("stream exceeds declared size of %d bytes", p.size)
+	default:
+		return err
+	}
 }
 
 func (p *spool) Close() error {

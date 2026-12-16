@@ -3,6 +3,7 @@ package explore
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"errors"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blacktop/ipsw/pkg/img4"
 	"github.com/blacktop/ipsw/pkg/ota"
@@ -290,3 +292,62 @@ func TestImage4PayloadOpensAsWhatItHolds(t *testing.T) {
 
 // errAny stands for an error other than ErrNotArchive.
 var errAny = errors.New("any error")
+
+func TestRemoteDeflate(t *testing.T) {
+	// Uncompressed DEFLATE blocks let us flip a payload byte without damaging the stream.
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	zw.RegisterCompressor(zip.Deflate, func(w io.Writer) (io.WriteCloser, error) {
+		return flate.NewWriter(w, flate.NoCompression)
+	})
+	w, err := zw.Create("fake.dmg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte("fake disk image!"), 576<<10)
+	if _, err := w.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, corrupt := range []bool{false, true} {
+		if corrupt {
+			archive.Bytes()[archive.Len()/2] ^= 1
+		}
+		checkRemoteDeflate(t, archive.Bytes(), data, corrupt)
+	}
+}
+
+func checkRemoteDeflate(t *testing.T, archive, want []byte, corrupt bool) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "fake.zip", time.Time{}, bytes.NewReader(archive))
+	}))
+	defer server.Close()
+	s, err := Open(server.URL+"/fake.zip", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	entries, err := s.List(s.Root)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("List = %v, %v", entries, err)
+	}
+	before, _, _, _ := s.Remote()
+	got, _, err := s.Head(s.Root, entries[0], len(want))
+	after, _, _, _ := s.Remote()
+	if n := after - before; n < 3 || n > 4 {
+		t.Errorf("9 MiB took %d requests, want three ranges plus at most one descriptor", n)
+	}
+	if corrupt {
+		if !errors.Is(err, zip.ErrChecksum) {
+			t.Errorf("corrupt member: Head = %v, want checksum error", err)
+		}
+		if _, err := s.ReadFile(s.Root, entries[0]); !errors.Is(err, zip.ErrChecksum) {
+			t.Errorf("corrupt member: ReadFile = %v, want checksum error", err)
+		}
+	} else if err != nil || !bytes.Equal(got, want) {
+		t.Errorf("Head = %d bytes, %v, want %d bytes", len(got), err, len(want))
+	}
+}

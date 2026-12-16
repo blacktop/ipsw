@@ -2,7 +2,9 @@ package explore
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
+	"compress/flate"
 	"errors"
 	"fmt"
 	"io"
@@ -298,9 +300,26 @@ func aeaMetadataKey(content *Content, opts Options) ([]byte, error) {
 	return metadata.SymmetricKey(nil, opts.PemDB, opts.Proxy, opts.Insecure)
 }
 
+// inflateRemote reads one HTTP range per refill. Keep File.Open in charge of
+// the uncompressed length, data descriptor and checksum.
+func inflateRemote(r io.Reader) io.ReadCloser {
+	// One RangeReader request holds 4 MiB, 64 times its 64 KiB metadata page.
+	// Stream larger members (5,678,935,825 compressed bytes for the 26C62 Mac
+	// image) and shrink the buffer to the compressed section for smaller ones.
+	const refill = 4 << 20
+	size := int64(refill)
+	if section, ok := r.(*io.SectionReader); ok {
+		size = min(size, section.Size())
+	}
+	return flate.NewReader(bufio.NewReaderSize(r, int(size)))
+}
+
 // newZipDir lists a ZIP archive. source is the archive's own bytes, which
 // stored members are read from directly.
 func newZipDir(s *Session, zr *zip.Reader, source io.ReaderAt) Dir {
+	if s.remote != nil {
+		zr.RegisterDecompressor(zip.Deflate, inflateRemote)
+	}
 	root := newNode()
 	for _, f := range zr.File {
 		entry := Entry{Size: int64(f.UncompressedSize64), Mode: f.Mode(), ModTime: f.Modified, ref: f}

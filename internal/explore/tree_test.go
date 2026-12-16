@@ -37,3 +37,18 @@ func TestSpoolConcurrentReads(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSpoolWrongSize(t *testing.T) {
+	for _, data := range []string{"ab", "abcd"} {
+		s := &Session{tmp: t.TempDir()}
+		content := s.sequential(3, func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewBufferString(data)), nil
+		})
+		defer content.close()
+		for range 2 {
+			if _, err := content.ReadAt(make([]byte, 1), 2); err == nil {
+				t.Errorf("accepted %q as a three-byte stream", data)
+			}
+		}
+	}
+}
