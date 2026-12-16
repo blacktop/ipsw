@@ -89,6 +89,28 @@ func (i *Imports) uniq(foundation map[string][]string) {
 	})
 }
 
+// headerFiles hands out the header file names of one image. Two objects can
+// want the same file, such as categories that share a name on classes the
+// image does not name; later ones get a number so no header is overwritten.
+type headerFiles map[string]bool
+
+func (h headerFiles) claim(fname string) string {
+	ext := filepath.Ext(fname)
+	stem := strings.TrimSuffix(fname, ext)
+	name := fname
+	for n := 2; h[name]; n++ {
+		name = fmt.Sprintf("%s-%d%s", stem, n, ext)
+	}
+	h[name] = true
+	return name
+}
+
+// headerGuard returns the include-guard name of a header file.
+func headerGuard(fname string) string {
+	base := strings.TrimSuffix(filepath.Base(fname), filepath.Ext(fname))
+	return strings.NewReplacer("+", "_", "-", "_").Replace(base)
+}
+
 type headerInfo struct {
 	FileName      string
 	IpswVersion   string
@@ -433,6 +455,7 @@ func (o *ObjC) Headers() error {
 
 	writeHeaders := func(m *macho.File) error {
 		var headers []string
+		files := make(headerFiles)
 
 		if !m.HasObjC() {
 			return nil
@@ -485,13 +508,13 @@ func (o *ObjC) Headers() error {
 			class.InstanceMethods = slices.DeleteFunc(class.InstanceMethods, func(m objc.Method) bool {
 				return slices.Contains(props, m.Name) || slices.Contains(setters, m.Name)
 			})
-			fname := filepath.Join(o.conf.Output, o.conf.Name, class.Name+".h")
+			fname := files.claim(filepath.Join(o.conf.Output, o.conf.Name, class.Name+".h"))
 			if err := writeHeader(&headerInfo{
 				FileName:      fname,
 				IpswVersion:   o.conf.IpswVersion,
 				BuildVersions: buildVersions,
 				SourceVersion: sourceVersion,
-				Name:          class.Name,
+				Name:          headerGuard(fname),
 				Imports:       imps[class.Name],
 				Object:        o.verboseOrAddrs(&class),
 			}); err != nil {
@@ -533,13 +556,13 @@ func (o *ObjC) Headers() error {
 				proto.OptionalInstanceMethods = slices.DeleteFunc(proto.OptionalInstanceMethods, func(m objc.Method) bool {
 					return slices.Contains(props, m.Name) || slices.Contains(setters, m.Name)
 				})
-				fname := filepath.Join(o.conf.Output, o.conf.Name, proto.Name+"-Protocol.h")
+				fname := files.claim(filepath.Join(o.conf.Output, o.conf.Name, proto.Name+"-Protocol.h"))
 				if err := writeHeader(&headerInfo{
 					FileName:      fname,
 					IpswVersion:   o.conf.IpswVersion,
 					BuildVersions: buildVersions,
 					SourceVersion: sourceVersion,
-					Name:          proto.Name + "_Protocol",
+					Name:          headerGuard(fname),
 					Imports:       imps[proto.Name+"-Protocol"],
 					Object:        o.verboseOrAddrs(&proto),
 				}); err != nil {
@@ -561,22 +584,17 @@ func (o *ObjC) Headers() error {
 			return cmp.Compare(a.Name, b.Name)
 		})
 		for _, cat := range cats {
-			fname := filepath.Join(o.conf.Output, o.conf.Name, cat.Name+".h")
+			base := cat.Name
 			if cat.Class != nil && cat.Class.Name != "" {
-				fname = filepath.Join(o.conf.Output, o.conf.Name, cat.Class.Name+"+"+cat.Name+".h")
+				base = cat.Class.Name + "+" + cat.Name
 			}
-			var name string
-			if cat.Class != nil && cat.Class.Name != "" {
-				name = cat.Class.Name + "_" + cat.Name
-			} else {
-				name = cat.Name
-			}
+			fname := files.claim(filepath.Join(o.conf.Output, o.conf.Name, base+".h"))
 			if err := writeHeader(&headerInfo{
 				FileName:      fname,
 				IpswVersion:   o.conf.IpswVersion,
 				BuildVersions: buildVersions,
 				SourceVersion: sourceVersion,
-				Name:          name,
+				Name:          headerGuard(fname),
 				Imports:       imps[cat.Name],
 				Object:        o.verboseOrAddrs(&cat),
 			}); err != nil {
