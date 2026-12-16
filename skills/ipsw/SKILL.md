@@ -13,7 +13,7 @@ metadata:
 `extract`, `dyld`, `kernel`, `macho`, `fw`, `sb`, `ent`, `diff`, `symbolicate`, `idev`, ...).
 Install it with `brew install blacktop/tap/ipsw` (other platforms: github.com/blacktop/ipsw
 releases). Remote and download commands need network access; `idev` needs a USB-connected
-device. The commands and flags in this skill match ipsw 3.1.752 (commit 30a209c6d), the IPA
+device. The commands and flags in this skill match ipsw 3.1.752 (commit 570f46f6f), the IPA
 and TestFlight commands in `references/apps.md` match 3.1.759, and `dyld extract` from an IPSW
 or URL matches 3.1.763; on 3.1.725 and earlier, apply the "Older releases" table below. Flags
 change between releases: `ipsw version` shows the installed build, and
