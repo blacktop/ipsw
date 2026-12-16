@@ -188,7 +188,11 @@ through `IPSW_SYMBOLICATE_API_TOKEN` (see `references/symbolication.md`).
 - `class-dump --re` requires `-V`; the addresses print as `// 0x…` lines above each method.
 - `swift-dump` on a dylib extracted from a cache can fail with `not within any segment's
   adress range` (its Swift metadata points into other images): run `swift-dump "$DSC" <DYLIB>`
-  on the cache. `class-dump` reads dylibs extracted with `--objc` or `--slide`.
+  on the cache. `class-dump` reads a dylib extracted with `--objc` from an IPSW or URL by a
+  build that fetches only what the dylib needs (3.1.763 on, see `references/dyld.md`), but
+  categories on other dylibs' classes print without the class name. It fails on dylibs
+  extracted from a cache file, with `--slide` alone, or by other builds: run
+  `class-dump "$DSC" <DYLIB>` on the cache.
 - In `sb` commands, `-o` is the operations list and `-O` is output.
 - `download git` and `device-info` take `--product` / `--prod`, not a positional argument.
 
