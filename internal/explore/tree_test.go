@@ -2,7 +2,10 @@ package explore
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
+	"os"
 	"sync"
 	"testing"
 )
@@ -50,5 +53,40 @@ func TestSpoolWrongSize(t *testing.T) {
 				t.Errorf("accepted %q as a three-byte stream", data)
 			}
 		}
+	}
+}
+
+type interruptedStream struct {
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (r *interruptedStream) Read(p []byte) (int, error) {
+	r.reads++
+	if r.reads > 1 {
+		return 0, io.EOF
+	}
+	r.cancel()
+	p[0] = 1
+	return 1, nil
+}
+
+func TestInterruptSpool(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := &Session{ctx: ctx}
+	in := &interruptedStream{cancel: cancel}
+	content := s.sequential(2, func() (io.ReadCloser, error) {
+		return io.NopCloser(in), nil
+	})
+	_, err := content.ReadAt(make([]byte, 1), 1)
+	if !errors.Is(err, context.Canceled) || in.reads != 1 {
+		t.Errorf("spool returned %v after %d reads, want cancellation after one", err, in.reads)
+	}
+	if err := errors.Join(content.close(), s.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(s.tmp); s.tmp == "" || !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("temporary directory %q after close: %v", s.tmp, err)
 	}
 }

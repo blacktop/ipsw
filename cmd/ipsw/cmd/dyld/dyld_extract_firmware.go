@@ -22,6 +22,7 @@ THE SOFTWARE.
 package dyld
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -84,7 +85,12 @@ func extractFromFirmware(target string, dylibs []string, o extractOptions) error
 	if o.output == "" {
 		o.output = "."
 	}
-	s, err := explore.Open(target, explore.Options{Proxy: o.proxy, Insecure: o.insecure, PemDB: o.pemDB})
+	ctx := DyldCmd.Root().Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	opts := explore.Options{Proxy: o.proxy, Insecure: o.insecure, PemDB: o.pemDB}
+	s, err := explore.OpenContext(ctx, target, opts)
 	if err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 package download
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 // ReadAt may be called concurrently: each call sends its own requests, and
 // concurrent misses of one page share a single request.
 type RangeReader struct {
+	ctx                   context.Context
 	client                *http.Client
 	url, agent            string
 	size                  int64
@@ -41,6 +43,13 @@ const (
 )
 
 func NewRangeReader(url string, config *RemoteConfig) (*RangeReader, error) {
+	return NewRangeReaderContext(context.Background(), url, config)
+}
+
+// NewRangeReaderContext binds the initial size check and all subsequent reads to ctx.
+func NewRangeReaderContext(
+	ctx context.Context, url string, config *RemoteConfig,
+) (*RangeReader, error) {
 	if config == nil {
 		config = &RemoteConfig{}
 	}
@@ -48,7 +57,7 @@ func NewRangeReader(url string, config *RemoteConfig) (*RangeReader, error) {
 	if client == nil {
 		client = NewRemoteHTTPClient(config.Proxy, config.Insecure)
 	}
-	req, err := http.NewRequest(http.MethodHead, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +82,9 @@ func NewRangeReader(url string, config *RemoteConfig) (*RangeReader, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &RangeReader{client: &bounded, url: url, agent: agent, size: resp.ContentLength, cache: cache}
+	r := &RangeReader{
+		ctx: ctx, client: &bounded, url: url, agent: agent, size: resp.ContentLength, cache: cache,
+	}
 	r.pinETag(resp.Header.Get("ETag"))
 	return r, nil
 }
@@ -94,16 +105,23 @@ func (r *RangeReader) Stats() (requests, bytes int64) {
 func (r *RangeReader) fetch(offset int64, dst []byte) error {
 	for attempt := 1; ; attempt++ {
 		retry, err := r.fetchOnce(offset, dst)
+		if canceled := r.ctx.Err(); canceled != nil {
+			return canceled
+		}
 		if err == nil || !retry || attempt == rangeAttempts {
 			return err
 		}
-		time.Sleep(time.Duration(attempt) * rangeRetryDelay)
+		select {
+		case <-r.ctx.Done():
+			return r.ctx.Err()
+		case <-time.After(time.Duration(attempt) * rangeRetryDelay):
+		}
 	}
 }
 
 func (r *RangeReader) fetchOnce(offset int64, dst []byte) (retry bool, err error) {
 	size := len(dst)
-	req, err := http.NewRequest(http.MethodGet, r.url, nil)
+	req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, r.url, nil)
 	if err != nil {
 		return false, err
 	}
@@ -177,6 +195,9 @@ func (r *RangeReader) page(offset int64) ([]byte, error) {
 }
 
 func (r *RangeReader) ReadAt(p []byte, off int64) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
 	if off < 0 {
 		return 0, fmt.Errorf("negative read offset: %d", off)
 	}

@@ -5,6 +5,7 @@
 package explore
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -106,6 +107,7 @@ type Session struct {
 	Format string
 	Root   Dir
 
+	ctx     context.Context
 	mu      sync.Mutex
 	opts    Options
 	remote  *download.RangeReader
@@ -115,7 +117,12 @@ type Session struct {
 
 // Open opens a local path or an http(s) URL.
 func Open(target string, opts Options) (*Session, error) {
-	s := &Session{opts: opts}
+	return OpenContext(context.Background(), target, opts)
+}
+
+// OpenContext opens a target whose requests and copies stop when ctx is canceled.
+func OpenContext(ctx context.Context, target string, opts Options) (*Session, error) {
+	s := &Session{ctx: ctx, opts: opts}
 	content, err := s.source(target)
 	if err != nil {
 		return nil, err
@@ -134,7 +141,9 @@ func Open(target string, opts Options) (*Session, error) {
 
 func (s *Session) source(target string) (*Content, error) {
 	if u, err := url.Parse(target); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		remote, err := download.NewRangeReader(target, &download.RemoteConfig{Proxy: s.opts.Proxy, Insecure: s.opts.Insecure})
+		remote, err := download.NewRangeReaderContext(s.ctx, target, &download.RemoteConfig{
+			Proxy: s.opts.Proxy, Insecure: s.opts.Insecure,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -381,16 +390,24 @@ func (s *Session) extractFile(root *os.Root, d Dir, e Entry, name string, progre
 		return err
 	}
 	defer in.Close()
-	return extract.WriteFile(root, name, e.Mode, content.Size, progressReader{in, progress})
+	reader := copyReader{ctx: s.ctx, Reader: in, progress: progress}
+	return extract.WriteFile(root, name, e.Mode, content.Size, reader)
 }
 
-type progressReader struct {
+type copyReader struct {
+	ctx context.Context
 	io.Reader
 	progress func(int64)
 }
 
-func (r progressReader) Read(p []byte) (int, error) {
+func (r copyReader) Read(p []byte) (int, error) {
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return 0, r.ctx.Err()
+	}
 	n, err := r.Reader.Read(p)
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return 0, r.ctx.Err()
+	}
 	if r.progress != nil {
 		r.progress(int64(n))
 	}

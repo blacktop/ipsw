@@ -3,6 +3,7 @@ package dyld
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -378,6 +379,7 @@ func TestExtractFromFirmware(t *testing.T) {
 type plainImage struct {
 	explore.Image
 	main   []byte
+	sub    io.ReaderAt
 	opened []uint64
 }
 
@@ -389,6 +391,9 @@ func (p *plainImage) Open(id uint64) (io.ReaderAt, int64, error) {
 	p.opened = append(p.opened, id)
 	if id == 6 {
 		return bytes.NewReader(p.main), int64(len(p.main)), nil
+	}
+	if p.sub != nil {
+		return p.sub, 8 << 20, nil
 	}
 	return strings.NewReader("not a cache"), int64(len("not a cache")), nil
 }
@@ -563,5 +568,48 @@ func TestEnterMissingFolder(t *testing.T) {
 	}
 	if _, err := enter(s, s.Root, "fake.dmg/System/Library/Caches/com.apple.dyld"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type interruptedSubcache struct {
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (r *interruptedSubcache) ReadAt(p []byte, _ int64) (int, error) {
+	if len(p) > 0 {
+		r.reads++
+		r.cancel()
+	}
+	return len(p), nil
+}
+
+func TestInterruptWholeCacheCopy(t *testing.T) {
+	container := make([]byte, 4096)
+	copy(container[32:], "NXSB")
+	target := fakeIPSW(t, map[string][]byte{
+		buildManifestName: fakeManifest(t, fakeIdentity("fake1ap", "fake.dmg")),
+		"fake.dmg":        container,
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	root := DyldCmd.Root()
+	defer root.SetContext(root.Context())
+	root.SetContext(ctx)
+	sub := &interruptedSubcache{cancel: cancel}
+	image := &plainImage{Image: &fakeCacheImage{}, main: fakeCacheIndex(t), sub: sub}
+	explore.RegisterImageReader(image)
+	t.Cleanup(func() { explore.RegisterImageReader(nil) })
+	out := t.TempDir()
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	err := extractFromFirmware(target, []string{fakeDylib}, extractOptions{output: out})
+	if !errors.Is(err, context.Canceled) || sub.reads != 1 {
+		t.Errorf("copy returned %v after %d reads, want cancellation after one", err, sub.reads)
+	}
+	for _, dir := range []string{tmp, out} {
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Errorf("after cancellation %s holds %v, %v", dir, entries, err)
+		}
 	}
 }

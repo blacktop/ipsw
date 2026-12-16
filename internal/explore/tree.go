@@ -138,7 +138,8 @@ func (p *spool) fill(upTo int64) (*os.File, error) {
 }
 
 func (p *spool) copyTo(upTo int64) error {
-	n, err := io.Copy(p.file, io.LimitReader(p.in, upTo-p.filled))
+	in := copyReader{ctx: p.session.ctx, Reader: p.in}
+	n, err := io.Copy(p.file, io.LimitReader(in, upTo-p.filled))
 	p.filled += n
 	if err != nil {
 		return err
@@ -153,7 +154,7 @@ func (p *spool) copyTo(upTo int64) error {
 	// A ZIP checksum error can arrive with the last bytes or on the next read.
 	// CopyN would discard the former and stop before the latter.
 	var extra [1]byte
-	_, err = io.ReadFull(p.in, extra[:])
+	_, err = io.ReadFull(in, extra[:])
 	switch err {
 	case io.EOF:
 		return nil

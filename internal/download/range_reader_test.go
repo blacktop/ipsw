@@ -2,6 +2,8 @@ package download
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -268,5 +270,31 @@ func TestRangeReaderSharesOnePageFetch(t *testing.T) {
 	wg.Wait()
 	if requests, _ := r.Stats(); requests != 1 {
 		t.Fatalf("requests: %d, want 1", requests)
+	}
+}
+
+func TestRangeReaderCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", "4096")
+			return
+		}
+		cancel()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+			t.Error("range request remained active after cancellation")
+		}
+	}))
+	defer server.Close()
+	reader, err := NewRangeReaderContext(ctx, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = reader.ReadAt(make([]byte, 1), 0)
+	if n, _ := reader.Stats(); !errors.Is(err, context.Canceled) || n != 1 {
+		t.Errorf("ReadAt = %v after %d requests, want cancellation without retry", err, n)
 	}
 }
