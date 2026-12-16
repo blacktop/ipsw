@@ -89,26 +89,41 @@ func (i *Imports) uniq(foundation map[string][]string) {
 	})
 }
 
-// headerFiles hands out the header file names of one image. Two objects can
-// want the same file, such as categories that share a name on classes the
-// image does not name; later ones get a number so no header is overwritten.
-type headerFiles map[string]bool
-
-func (h headerFiles) claim(fname string) string {
-	ext := filepath.Ext(fname)
-	stem := strings.TrimSuffix(fname, ext)
-	name := fname
-	for n := 2; h[name]; n++ {
-		name = fmt.Sprintf("%s-%d%s", stem, n, ext)
+// uniqueHeaders gives each header a file and include guard of its own. Two
+// objects can want the same ones, such as categories that share a name on
+// classes the image does not name. Every header keeps its own file and guard
+// when free, so other headers' imports of it still resolve; a later header
+// that wants a taken one gets a number that no other header wants for itself,
+// so no header replaces another and all can be imported together.
+func uniqueHeaders(hdrs []*headerInfo) {
+	ownFiles, ownGuards := make(map[string]bool), make(map[string]bool)
+	for _, hdr := range hdrs {
+		ownFiles[hdr.FileName], ownGuards[hdr.Name] = true, true
 	}
-	h[name] = true
-	return name
+	files, guards := make(map[string]bool), make(map[string]bool)
+	for _, hdr := range hdrs {
+		fname, guard := hdr.FileName, hdr.Name
+		ext := filepath.Ext(fname)
+		stem := strings.TrimSuffix(fname, ext)
+		hdr.FileName = claimName(files, ownFiles, fname, func(n int) string {
+			return fmt.Sprintf("%s-%d%s", stem, n, ext)
+		})
+		hdr.Name = claimName(guards, ownGuards, guard, func(n int) string {
+			return fmt.Sprintf("%s_%d", guard, n)
+		})
+	}
 }
 
-// headerGuard returns the include-guard name of a header file.
-func headerGuard(fname string) string {
-	base := strings.TrimSuffix(filepath.Base(fname), filepath.Ext(fname))
-	return strings.NewReplacer("+", "_", "-", "_").Replace(base)
+// claimName marks and returns name if it is not taken, or else the first
+// numbered form of it that is neither taken nor wanted by another header.
+func claimName(taken, wanted map[string]bool, name string, numbered func(int) string) string {
+	for n := 2; taken[name]; n++ {
+		if next := numbered(n); !wanted[next] {
+			name = next
+		}
+	}
+	taken[name] = true
+	return name
 }
 
 type headerInfo struct {
@@ -455,7 +470,7 @@ func (o *ObjC) Headers() error {
 
 	writeHeaders := func(m *macho.File) error {
 		var headers []string
-		files := make(headerFiles)
+		var pending []*headerInfo
 
 		if !m.HasObjC() {
 			return nil
@@ -508,19 +523,15 @@ func (o *ObjC) Headers() error {
 			class.InstanceMethods = slices.DeleteFunc(class.InstanceMethods, func(m objc.Method) bool {
 				return slices.Contains(props, m.Name) || slices.Contains(setters, m.Name)
 			})
-			fname := files.claim(filepath.Join(o.conf.Output, o.conf.Name, class.Name+".h"))
-			if err := writeHeader(&headerInfo{
-				FileName:      fname,
+			pending = append(pending, &headerInfo{
+				FileName:      filepath.Join(o.conf.Output, o.conf.Name, class.Name+".h"),
 				IpswVersion:   o.conf.IpswVersion,
 				BuildVersions: buildVersions,
 				SourceVersion: sourceVersion,
-				Name:          headerGuard(fname),
+				Name:          class.Name,
 				Imports:       imps[class.Name],
 				Object:        o.verboseOrAddrs(&class),
-			}); err != nil {
-				return err
-			}
-			headers = append(headers, filepath.Base(fname))
+			})
 		}
 
 		/* generate ObjC protocol headers */
@@ -556,19 +567,15 @@ func (o *ObjC) Headers() error {
 				proto.OptionalInstanceMethods = slices.DeleteFunc(proto.OptionalInstanceMethods, func(m objc.Method) bool {
 					return slices.Contains(props, m.Name) || slices.Contains(setters, m.Name)
 				})
-				fname := files.claim(filepath.Join(o.conf.Output, o.conf.Name, proto.Name+"-Protocol.h"))
-				if err := writeHeader(&headerInfo{
-					FileName:      fname,
+				pending = append(pending, &headerInfo{
+					FileName:      filepath.Join(o.conf.Output, o.conf.Name, proto.Name+"-Protocol.h"),
 					IpswVersion:   o.conf.IpswVersion,
 					BuildVersions: buildVersions,
 					SourceVersion: sourceVersion,
-					Name:          headerGuard(fname),
+					Name:          proto.Name + "_Protocol",
 					Imports:       imps[proto.Name+"-Protocol"],
 					Object:        o.verboseOrAddrs(&proto),
-				}); err != nil {
-					return err
-				}
-				headers = append(headers, filepath.Base(fname))
+				})
 				seen[proto.Ptr] = true
 			}
 		}
@@ -584,23 +591,29 @@ func (o *ObjC) Headers() error {
 			return cmp.Compare(a.Name, b.Name)
 		})
 		for _, cat := range cats {
-			base := cat.Name
+			fname := filepath.Join(o.conf.Output, o.conf.Name, cat.Name+".h")
+			name := cat.Name
 			if cat.Class != nil && cat.Class.Name != "" {
-				base = cat.Class.Name + "+" + cat.Name
+				fname = filepath.Join(o.conf.Output, o.conf.Name, cat.Class.Name+"+"+cat.Name+".h")
+				name = cat.Class.Name + "_" + cat.Name
 			}
-			fname := files.claim(filepath.Join(o.conf.Output, o.conf.Name, base+".h"))
-			if err := writeHeader(&headerInfo{
+			pending = append(pending, &headerInfo{
 				FileName:      fname,
 				IpswVersion:   o.conf.IpswVersion,
 				BuildVersions: buildVersions,
 				SourceVersion: sourceVersion,
-				Name:          headerGuard(fname),
+				Name:          name,
 				Imports:       imps[cat.Name],
 				Object:        o.verboseOrAddrs(&cat),
-			}); err != nil {
+			})
+		}
+
+		uniqueHeaders(pending)
+		for _, hdr := range pending {
+			if err := writeHeader(hdr); err != nil {
 				return err
 			}
-			headers = append(headers, filepath.Base(fname))
+			headers = append(headers, filepath.Base(hdr.FileName))
 		}
 
 		/* generate umbrella header */
