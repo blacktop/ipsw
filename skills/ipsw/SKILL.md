@@ -56,9 +56,9 @@ These are where agents most often go wrong with ipsw.
    `fw <component> --remote` (MBs to tens of MB), and on ipsw 3.1.750 and later
    `extract --remote --files --ranged` reads single filesystem files without fetching the DMG.
    A remote `extract --dyld` is several GB. For one dylib, use `dyld extract "$URL" <DYLIB>`
-   (3.1.762 and later): 3.1.763 Homebrew on Apple silicon, the standard and extras macOS arm64
-   releases and the Linux releases fetch tens of MB, other builds the whole cache (see
-   `references/dyld.md`).
+   (3.1.762 and later; IPSWs only, not OTAs): 3.1.763 Homebrew on Apple silicon, the standard
+   and extras macOS arm64 releases and the Linux releases usually fetch tens of MB, other
+   builds the whole cache (see `references/dyld.md`).
    Download whole images only for filesystem-wide work.
 3. **Keep large output out of the conversation.** Prefer `--json | jq`, write to files with
    `-o`/`--output`, and read the head or counts first. Dumps of a whole DSC or kernel run to
@@ -82,7 +82,7 @@ These are where agents most often go wrong with ipsw.
 | Find, read remotely, download, or extract firmware | `ipsw download appledb ... --urls`, `ipsw extract` | `references/download.md` |
 | Coprocessor, exclave, iBoot, SEP, IMG4, AEA, OTA internals | `ipsw fw <component>`, `ipsw img4`, `ipsw ota` | `references/firmware.md` |
 | Userspace code in the dyld_shared_cache | `ipsw dyld a2s / disass / xref` | `references/dyld.md` |
-| One cache dylib for another disassembler, without downloading the IPSW | `ipsw dyld extract "$URL" <DYLIB>` | `references/dyld.md` |
+| One cache dylib from an IPSW (not an OTA) for another disassembler, without downloading it | `ipsw dyld extract "$URL" <DYLIB>` | `references/dyld.md` |
 | ObjC/Swift interfaces of private frameworks | `ipsw class-dump`, `ipsw swift-dump` | `references/class-dump.md` |
 | Standalone binaries: info, entitlements, signing | `ipsw macho info / disass / search` | `references/macho.md` |
 | Kernelcache: KEXTs, symbols, C++ classes, syscalls | `ipsw kernel ...` | `references/kernel.md` |
@@ -103,7 +103,7 @@ ipsw fw exclave --remote "$URL" --info             # exclave bundle sections (~5
 KC="$(ipsw extract --kernel --remote --json -o ./fw/ "$URL" | jq -r 'keys[0]')"   # just the kernelcache
 ipsw dtree --remote "$URL" --summary               # DeviceTree identity
 ipsw dyld extract "$URL" /System/Library/PrivateFrameworks/BlastDoor.framework/BlastDoor \
-  --objc -o ./dylibs/                              # one cache dylib (size: references/dyld.md)
+  --objc -o ./dylibs/                              # IPSW only (see references/dyld.md)
 ```
 
 `dl` and `db` are aliases for `download` and `appledb`. `--latest` alone means the newest build
@@ -188,7 +188,7 @@ through `IPSW_SYMBOLICATE_API_TOKEN` (see `references/symbolication.md`).
 - `class-dump --re` requires `-V`; the addresses print as `// 0x…` lines above each method.
 - `swift-dump` on a dylib extracted from a cache can fail with `not within any segment's
   adress range` (its Swift metadata points into other images): run `swift-dump "$DSC" <DYLIB>`
-  on the cache. `class-dump` reads extracted dylibs.
+  on the cache. `class-dump` reads dylibs extracted with `--objc` or `--slide`.
 - In `sb` commands, `-o` is the operations list and `-O` is output.
 - `download git` and `device-info` take `--product` / `--prod`, not a positional argument.
 
