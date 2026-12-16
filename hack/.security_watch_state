@@ -5341,8 +5341,8 @@
     },
     "149036": {
       "name": "tvOS 27",
-      "etag": "\"246dc-65ec46a0b7280\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:46 GMT",
+      "etag": "\"246dc-65ec46a29f700\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:48 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -9660,8 +9660,8 @@
     },
     "149041": {
       "name": "iOS 26.7 and iPadOS 26.7",
-      "etag": "\"2870a-65ec468cb0340\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:25 GMT",
+      "etag": "\"2870a-65ec468ac7ec0\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:23 GMT",
       "vulnerabilities": {
         "CVE-2026-112565": {
           "component": "Model I/O",
@@ -13004,8 +13004,8 @@
     },
     "149043": {
       "name": "macOS Sequoia 15.8",
-      "etag": "\"40f1d-65ec468f8ca00\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:28 GMT",
+      "etag": "\"40f1d-65ec468e987c0\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:27 GMT",
       "vulnerabilities": {
         "CVE-2019-5598": {
           "component": "Kernel",
@@ -34586,8 +34586,8 @@
     },
     "150141": {
       "name": "iOS 27.3 and iPadOS 27.3",
-      "etag": "\"3a3ba-6629e772c2300\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:04 GMT",
+      "etag": "\"3a3ba-6629e774aa780\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:06 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -36368,8 +36368,8 @@
     },
     "150142": {
       "name": "iOS 26.7.4 and iPadOS 26.7.4",
-      "etag": "\"2a269-6629e7787b080\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:10 GMT",
+      "etag": "\"2a269-6629e77692c00\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:08 GMT",
       "vulnerabilities": {
         "CVE-2026-112419": {
           "component": "ImageIO",
@@ -46094,8 +46094,8 @@
     },
     "150146": {
       "name": "tvOS 27.3",
-      "etag": "\"1b30d-6629e785d5000\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:24 GMT",
+      "etag": "\"1b30d-6629e787bd480\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:26 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -47710,8 +47710,8 @@
     },
     "150148": {
       "name": "visionOS 27.3",
-      "etag": "\"2aab4-6629e78d76200\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:32 GMT",
+      "etag": "\"2aab4-6629e78e6a440\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:33 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -49545,8 +49545,8 @@
     },
     "150186": {
       "name": "HomeView Software Version 27.3",
-      "etag": "\"1a3a1-6629e796ff880\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:42 GMT",
+      "etag": "\"1a3a1-6629e798e7d00\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:44 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
