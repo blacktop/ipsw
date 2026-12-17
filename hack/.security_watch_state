@@ -6523,8 +6523,8 @@
     },
     "149037": {
       "name": "watchOS 27",
-      "etag": "\"26442-65ec469545780\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:34 GMT",
+      "etag": "\"26442-65ec46972dc00\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:36 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -9660,8 +9660,8 @@
     },
     "149041": {
       "name": "iOS 26.7 and iPadOS 26.7",
-      "etag": "\"2870a-65ec468ac7ec0\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:23 GMT",
+      "etag": "\"2870a-65ec468cb0340\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:25 GMT",
       "vulnerabilities": {
         "CVE-2026-112565": {
           "component": "Model I/O",
@@ -13004,8 +13004,8 @@
     },
     "149043": {
       "name": "macOS Sequoia 15.8",
-      "etag": "\"40f1d-65ec468f8ca00\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:28 GMT",
+      "etag": "\"40f1d-65ec468e987c0\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:27 GMT",
       "vulnerabilities": {
         "CVE-2019-5598": {
           "component": "Kernel",
@@ -34586,8 +34586,8 @@
     },
     "150141": {
       "name": "iOS 27.3 and iPadOS 27.3",
-      "etag": "\"3a3ba-6629e772c2300\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:04 GMT",
+      "etag": "\"3a3ba-6629e774aa780\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:06 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -36367,9 +36367,9 @@
       }
     },
     "150142": {
-      "name": "iOS 26.7.4 and iPadOS 26.7.4",
-      "etag": "\"2a269-6629e7787b080\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:10 GMT",
+      "name": "iPadOS 26.7.4",
+      "etag": "\"268f7-662d1d192a700\"",
+      "last_modified": "Thu, 17 Dec 2026 10:26:04 GMT",
       "vulnerabilities": {
         "CVE-2026-112419": {
           "component": "ImageIO",
@@ -36379,7 +36379,6 @@
             "Amit Schendel"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36391,7 +36390,6 @@
             "Ashish Kunwar"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36412,7 +36410,6 @@
             "trace37 - github.com/trace37labs"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36426,7 +36423,6 @@
             "r3pwnx"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36445,7 +36441,6 @@
             "진규정"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36458,7 +36453,6 @@
             "r3pwnx"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36471,7 +36465,6 @@
             "agenticensor"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36483,7 +36476,6 @@
             "Tucker Willenborg"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36498,7 +36490,6 @@
             "Stanislav Jelezoglo"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36511,7 +36502,6 @@
             "Stanislav Jelezoglo"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36523,7 +36513,6 @@
             "Varik Matevosyan"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36539,7 +36528,6 @@
             "YingQi Shi"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36551,7 +36539,6 @@
             "Nebula Security"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36568,7 +36555,6 @@
             "kaffeindecaf"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36580,7 +36566,6 @@
             "Meta Spark Zero"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36592,7 +36577,6 @@
             "Musaab Khan"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36604,7 +36588,6 @@
             "Sindre Sorhus"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36616,7 +36599,6 @@
             "Surej Sekhar"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36628,7 +36610,6 @@
             "greenbynox"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36648,7 +36629,6 @@
             "정우 하"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36663,7 +36643,6 @@
             "章鱼哥@aipy"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36675,7 +36654,6 @@
             "Jacob Hazak from Zero-Defense Labs"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36693,7 +36671,6 @@
             "고대현"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36706,7 +36683,6 @@
             "章鱼哥@aipy"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36718,7 +36694,6 @@
             "f4\u0026Zhiniang Peng with HUST"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36731,7 +36706,6 @@
             "an anonymous researcher"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36744,7 +36718,6 @@
             "Substrate"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36759,7 +36732,6 @@
             "이재영"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36771,7 +36743,6 @@
             "Musaab Khan"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36786,7 +36757,6 @@
             "f4\u0026Zhiniang Peng with HUST"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36804,7 +36774,6 @@
             "ret2happy"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36816,7 +36785,6 @@
             "ret2happy"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36831,7 +36799,6 @@
             "章鱼哥@aipy"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36844,7 +36811,6 @@
             "Piotr Jerzy Duszynski"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36856,7 +36822,6 @@
             "silo"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36868,7 +36833,6 @@
             "Narendra Singh"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36881,7 +36845,6 @@
             "Milad Nasr with Claude"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36893,7 +36856,6 @@
             "Mateusz Jurczyk of Google Project Zero"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36905,7 +36867,6 @@
             "Mateusz Jurczyk of Google Project Zero"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36919,7 +36880,6 @@
             "mzfr"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36931,7 +36891,6 @@
             "Mateusz Jurczyk of Google Project Zero"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36943,7 +36902,6 @@
             "ZeroClicks.ai Lab"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36956,7 +36914,6 @@
             "章鱼哥@aipy"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36968,7 +36925,6 @@
             "Luke Francis"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36984,7 +36940,6 @@
             "Taj C"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -36996,7 +36951,6 @@
             "Pasquale Scola"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37009,7 +36963,6 @@
             "章鱼哥@aipy"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37021,7 +36974,6 @@
             "Meta Red Team X - Nik Tsytsarkin"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37033,7 +36985,6 @@
             "Mateusz Jurczyk of Google Project Zero"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37045,7 +36996,6 @@
             "Mateusz Jurczyk of Google Project Zero"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37060,7 +37010,6 @@
             "Song Nuri"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37073,7 +37022,6 @@
             "kaltzl"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37088,7 +37036,6 @@
             "章鱼哥@aipy"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37103,7 +37050,6 @@
             "YingMuo"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37117,7 +37063,6 @@
             "준우 이"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37130,7 +37075,6 @@
             "Substrate"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37142,7 +37086,6 @@
             "Abhijeet Singh"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37156,7 +37099,6 @@
             "SCy-Phy Research Group of CISPA Helmholtz Center for Information Security"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37169,7 +37111,6 @@
             "onetwo"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37181,7 +37122,6 @@
             "Garin R"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37193,7 +37133,6 @@
             "pwn.ai"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37206,7 +37145,6 @@
             "Pan Zhenpeng"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37220,7 +37158,6 @@
             "章鱼哥@aipy"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37235,7 +37172,6 @@
             "Jonghoon Han"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37248,7 +37184,6 @@
             "an anonymous researcher"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37261,7 +37196,6 @@
             "章鱼哥@aipy"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37274,7 +37208,6 @@
             "Ye Zhang"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37287,7 +37220,6 @@
             "章鱼哥@aipy"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37299,7 +37231,6 @@
             "Stefan Esser"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37312,7 +37243,6 @@
             "Meta Red Team X - Nik Tsytsarkin"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37324,7 +37254,6 @@
             "Apple"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37333,7 +37262,6 @@
           "impact": "An attacker in physical proximity may be able to corrupt process memory",
           "description": "An out-of-bounds write issue was addressed with improved bounds checking.",
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37345,7 +37273,6 @@
             "Meta Red Team X - Nik Tsytsarkin"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37357,7 +37284,6 @@
             "Tim Michaud"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37369,7 +37295,6 @@
             "Meta Red Team X - Nik Tsytsarkin"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37381,7 +37306,6 @@
             "Kevin Whelan"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37393,7 +37317,6 @@
             "Mateusz Krzywicki"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37405,7 +37328,6 @@
             "Musaab Khan"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37417,7 +37339,6 @@
             "Musaab Khan"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37429,7 +37350,6 @@
             "Musaab Khan"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37441,7 +37361,6 @@
             "Masahiro"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37453,7 +37372,6 @@
             "Stefan Esser"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37466,7 +37384,6 @@
             "Meta Red Team X - Nik Tsytsarkin"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37478,7 +37395,6 @@
             "Apple"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37498,7 +37414,6 @@
             "assisted by Claude"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37510,7 +37425,6 @@
             "Wojciech Regula of SecuRing"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37522,7 +37436,6 @@
             "Mateusz Krzywicki"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37535,7 +37448,6 @@
             "장은태"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37547,7 +37459,6 @@
             "Euntae Jang"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37559,7 +37470,6 @@
             "Mo7 Dawoud"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37571,7 +37481,6 @@
             "Apple"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37586,7 +37495,6 @@
             "hamayanhamayan"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37599,7 +37507,6 @@
             "Franco Belman at Blackwing Intelligence"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37613,7 +37520,6 @@
             "Tucker Willenborg"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37625,7 +37531,6 @@
             "Tomi Garcia"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37637,7 +37542,6 @@
             "Mathis Mansière"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         },
@@ -37651,7 +37555,6 @@
             "Tim Michaud"
           ],
           "fixed": [
-            "APPLE-ios-26_7_4",
             "APPLE-ipados-26_7_4"
           ]
         }
@@ -37659,8 +37562,8 @@
     },
     "150143": {
       "name": "macOS Golden Gate 27.3",
-      "etag": "\"60936-6629e77a63500\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:12 GMT",
+      "etag": "\"60936-6629e77c4b980\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:14 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -40933,8 +40836,8 @@
     },
     "150144": {
       "name": "macOS Tahoe 26.7.4",
-      "etag": "\"4acd9-6629e77e33e00\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:16 GMT",
+      "etag": "\"4acd9-6629e7801c280\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:18 GMT",
       "vulnerabilities": {
         "CVE-2026-112419": {
           "component": "ImageIO",
@@ -46094,8 +45997,8 @@
     },
     "150146": {
       "name": "tvOS 27.3",
-      "etag": "\"1b30d-6629e785d5000\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:24 GMT",
+      "etag": "\"1b30d-6629e787bd480\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:26 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -46979,8 +46882,8 @@
     },
     "150147": {
       "name": "watchOS 27.3",
-      "etag": "\"16803-6629e789a5900\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:28 GMT",
+      "etag": "\"16803-6629e78a99b40\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:29 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
