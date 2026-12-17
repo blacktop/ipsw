@@ -593,80 +593,96 @@ func extractFromDMG(ipswPath, dmgPath, destPath string, opts dmgExtractOptions) 
 		}()
 	}
 
-	var artifacts []string
-	// Track visited to avoid loops/duplicates (symlinks)
-	visited := make(map[string]bool)
+	return extractMountedFiles(mountPoint, destPath, opts.pattern)
+}
 
-	extractMatchingFile := func(path string) error {
-		rel := strings.TrimPrefix(path, mountPoint)
-		rel = strings.TrimPrefix(rel, string(os.PathSeparator))
-		rel = filepath.Clean(rel)
-		if opts.pattern.MatchString(string(os.PathSeparator)+rel) || opts.pattern.MatchString(rel) {
-			fname := filepath.Join(destPath, rel)
-			if err := os.MkdirAll(filepath.Dir(fname), 0o755); err != nil {
-				return fmt.Errorf("failed to create directory %s: %v", filepath.Join(destPath, filepath.Dir(fname)), err)
-			}
-			utils.Indent(log.Debug, 3)(fmt.Sprintf("Extracting to %s", fname))
-			if err := utils.Copy(path, fname); err != nil {
-				log.WithError(err).Errorf("failed to copy %s to %s", path, fname)
-				return nil // keep going
-			}
-			artifacts = append(artifacts, fname)
-		}
-		return nil
+func recordCopy(paths []string, src, dst string, err error) []string {
+	if err != nil {
+		log.WithError(err).Errorf("failed to copy %s to %s", src, dst)
+		return paths
 	}
+	return append(paths, dst)
+}
 
-	// extract files that match regex pattern (follows symlinked directories)
-	if err := filepath.Walk(mountPoint, func(path string, info os.FileInfo, err error) error {
+func extractMountedFiles(mountPoint, destPath string, pattern *regexp.Regexp) ([]string, error) {
+	var artifacts []string
+	err := walkMountedFiles(mountPoint, func(path string) error {
+		rel := strings.TrimPrefix(path, mountPoint)
+		rel = filepath.Clean(strings.TrimPrefix(rel, string(os.PathSeparator)))
+		if !pattern.MatchString(string(os.PathSeparator)+rel) && !pattern.MatchString(rel) {
+			return nil
+		}
+		fname := filepath.Join(destPath, rel)
+		if err := os.MkdirAll(filepath.Dir(fname), 0755); err != nil {
+			dir := filepath.Join(destPath, filepath.Dir(fname))
+			return fmt.Errorf("failed to create directory %s: %v", dir, err)
+		}
+		utils.Indent(log.Debug, 3)(fmt.Sprintf("Extracting to %s", fname))
+		artifacts = recordCopy(artifacts, path, fname, utils.Copy(path, fname))
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to extract File System files from IPSW: %v", err)
+	}
+	return artifacts, nil
+}
+
+type visitedPaths map[string]bool
+
+func (v visitedPaths) first(name string) bool {
+	if v[name] {
+		return false
+	}
+	v[name] = true
+	return true
+}
+
+func walkMountedFiles(mountPoint string, match func(string) error) error {
+	visited := make(visitedPaths)
+	return filepath.Walk(mountPoint, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			if os.IsPermission(err) {
 				log.Debugf("skipping path due to permission denied: %s", path)
 				return nil
 			}
 			log.WithError(err).Debugf("failed to walk %s", mountPoint)
-			return nil // keep going
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			// Follow symlinked directories to find files reachable only through symlinks
-			// (e.g. /sbin -> /usr/sbin on modern Apple firmwares)
-			if linkPath, err := filepath.EvalSymlinks(path); err == nil {
-				linfo, err := os.Stat(linkPath)
-				if err != nil {
-					return nil
-				}
-				if linfo.IsDir() && !visited[linkPath] {
-					visited[linkPath] = true
-					return filepath.Walk(linkPath, func(subPath string, subInfo os.FileInfo, subErr error) error {
-						if subErr != nil {
-							log.WithError(subErr).Debug("failed to walk symlinked path")
-							return nil
-						}
-						if !subInfo.IsDir() && !visited[subPath] {
-							visited[subPath] = true
-							return extractMatchingFile(subPath)
-						}
-						return nil
-					})
-				} else if !linfo.IsDir() {
-					// Symlink to a file — check against pattern
-					return extractMatchingFile(linkPath)
-				}
-			}
 			return nil
 		}
-		if info.IsDir() {
-			return nil // skip directories
+		if info.Mode()&os.ModeSymlink != 0 {
+			return followMountedLink(path, visited, match)
 		}
-		if !visited[path] {
-			visited[path] = true
-			return extractMatchingFile(path)
+		if !info.IsDir() && visited.first(path) {
+			return match(path)
 		}
 		return nil
-	}); err != nil {
-		return nil, fmt.Errorf("failed to extract File System files from IPSW: %v", err)
-	}
+	})
+}
 
-	return artifacts, nil
+func followMountedLink(path string, visited visitedPaths, match func(string) error) error {
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return nil
+	}
+	if !info.IsDir() {
+		return match(target)
+	}
+	if !visited.first(target) {
+		return nil
+	}
+	return filepath.Walk(target, func(name string, info os.FileInfo, err error) error {
+		if err != nil {
+			log.WithError(err).Debug("failed to walk symlinked path")
+			return nil
+		}
+		if !info.IsDir() && visited.first(name) {
+			return match(name)
+		}
+		return nil
+	})
 }
 
 // FirmwareType returns the type of the firmware: IPSW or OTA

@@ -96,16 +96,25 @@ func copyFile(src, dst string, mode os.FileMode) error {
 	}
 	defer original.Close()
 
-	new, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-	if err != nil {
-		return fmt.Errorf("failed to open '%s': %w", dst, err)
-	}
-	defer new.Close()
+	_, err = CopyReader(os.OpenFile, dst, mode, original)
+	return err
+}
 
-	if _, err := io.Copy(new, original); err != nil {
-		return fmt.Errorf("failed to copy: %w", err)
+// CopyReader copies src in place, retaining existing permissions and applying
+// the umask on creation. Pass root.OpenFile to confine dst to an open root.
+func CopyReader(
+	open func(string, int, os.FileMode) (*os.File, error),
+	dst string, mode os.FileMode, src io.Reader,
+) (int64, error) {
+	out, err := open(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return 0, fmt.Errorf("failed to open '%s': %w", dst, err)
 	}
-	return nil
+	n, err := io.Copy(out, src)
+	if err := errors.Join(err, out.Close()); err != nil {
+		return n, fmt.Errorf("failed to copy: %w", err)
+	}
+	return n, nil
 }
 
 // CodeSign codesigns a given binary

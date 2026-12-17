@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/apex/log"
@@ -17,6 +18,7 @@ import (
 	"github.com/blacktop/go-apfs/types"
 	"github.com/blacktop/ipsw/internal/download"
 	"github.com/blacktop/ipsw/internal/explore"
+	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/aea"
 	"github.com/blacktop/ipsw/pkg/info"
 )
@@ -229,7 +231,8 @@ type imageWalk struct {
 	dest      string
 	pattern   *regexp.Regexp
 	matcher   *prefixMatcher
-	ancestors map[uint64]bool
+	ranged    bool
+	visited   visitedPaths
 	root      *os.Root
 	artifacts []string
 }
@@ -237,15 +240,17 @@ type imageWalk struct {
 func (s dmgSearch) copyFiles(image explore.Image, id uint64) ([]string, error) {
 	w := imageWalk{
 		image: image, dest: s.dest, pattern: s.pattern,
-		matcher: newPrefixMatcher(s.pattern.String()), ancestors: make(map[uint64]bool),
+		matcher: newPrefixMatcher(s.pattern.String()), ranged: s.config.Ranged,
 	}
 	// A mounted search only creates the destination on its first match.
-	if s.config.Ranged {
+	if w.ranged {
 		if err := w.openRoot(); err != nil {
 			return nil, err
 		}
+	} else {
+		w.visited = make(visitedPaths)
 	}
-	err := w.walk(id, "")
+	err := w.walk(&imageNode{entry: explore.ImageEntry{ID: id, Kind: explore.Folder}}, false)
 	if w.root != nil {
 		err = errors.Join(err, w.root.Close())
 	}
@@ -261,65 +266,252 @@ func (w *imageWalk) openRoot() error {
 	return err
 }
 
-func (w *imageWalk) walk(id uint64, dir string) error {
-	if len(w.ancestors) > maxRangedDepth || w.ancestors[id] {
-		return fmt.Errorf("APFS directory cycle or depth limit")
+// Image nodes retain their physical parent for relative link resolution.
+// No target is looked up on the host.
+type imageNode struct {
+	parent  *imageNode
+	name    string
+	entry   explore.ImageEntry
+	entries []explore.ImageEntry
+}
+
+func (d *imageNode) child(entry explore.ImageEntry) (*imageNode, error) {
+	if entry.Kind == explore.Folder {
+		depth := 0
+		for p := d; p != nil; p = p.parent {
+			depth++
+			if depth > maxRangedDepth || p.entry.ID == entry.ID {
+				return nil, fmt.Errorf("APFS directory cycle or depth limit")
+			}
+		}
 	}
-	w.ancestors[id] = true
-	defer delete(w.ancestors, id)
-	entries, err := w.image.ReadDir(id)
+	return &imageNode{parent: d, name: path.Join(d.name, entry.Name), entry: entry}, nil
+}
+
+func (w *imageWalk) list(dir *imageNode) error {
+	if dir.entries != nil {
+		return nil
+	}
+	entries, err := w.image.ReadDir(dir.entry.ID)
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if entry.Name == "." || !filepath.IsLocal(entry.Name) || filepath.Base(entry.Name) != entry.Name {
-			return fmt.Errorf("invalid image entry %q in %q", entry.Name, dir)
+	if !w.ranged {
+		// Match filepath.Walk's lexical order, including the first visit via a link.
+		slices.SortFunc(entries, func(a, b explore.ImageEntry) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+	}
+	dir.entries = entries
+	return nil
+}
+
+func validImageName(name string) bool {
+	return name != "." && filepath.IsLocal(name) && filepath.Base(name) == name
+}
+
+func (w *imageWalk) walk(dir *imageNode, linked bool) error {
+	if err := w.list(dir); err != nil {
+		return err
+	}
+	for _, entry := range dir.entries {
+		if !validImageName(entry.Name) {
+			return fmt.Errorf("invalid image entry %q in %q", entry.Name, dir.name)
 		}
-		if err := w.visit(entry, path.Join(dir, entry.Name)); err != nil {
+		if err := w.visit(dir, entry, linked); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (w *imageWalk) visit(entry explore.ImageEntry, name string) error {
+func (w *imageWalk) visit(dir *imageNode, entry explore.ImageEntry, linked bool) error {
+	name := path.Join(dir.name, entry.Name)
 	switch entry.Kind {
 	case explore.Folder:
-		if w.matcher.directory(name) {
-			return w.walk(entry.ID, name)
+		if !w.matcher.directory(name) {
+			return nil
+		}
+		child, err := dir.child(entry)
+		if err != nil {
+			return err
+		}
+		return w.walk(child, linked)
+	case explore.Link:
+		if w.ranged {
+			return nil
+		}
+		if !linked {
+			return w.follow(&imageNode{parent: dir, entry: entry, name: name})
 		}
 	case explore.File:
-		if w.pattern.MatchString(name) || w.pattern.MatchString("/"+name) {
-			return w.copyFile(entry.ID, name)
-		}
-	case explore.Link:
-		// Mounted searches match the resolved path, which the walk visits
-		// directly. Ranged searches also omit the alias.
+	default:
+		return nil
 	}
-	return nil
+	return w.match(entry, name, false)
 }
 
-func (w *imageWalk) copyFile(id uint64, name string) error {
-	stat, err := w.image.Stat(id)
+// A mounted walk visits a file alias independently of the physical file.
+// In a linked directory it copies nested links themselves, once per path.
+func (w *imageWalk) follow(link *imageNode) error {
+	target, err := w.resolve(link)
+	if err != nil {
+		log.WithError(err).Debugf("skipping link %s", link.name)
+		return nil
+	}
+	if target.entry.Kind == explore.File {
+		return w.match(target.entry, target.name, true)
+	}
+	if !w.visited.first(target.name) || (target.name != "" && !w.matcher.directory(target.name)) {
+		return nil
+	}
+	return w.walk(target, true)
+}
+
+func (w *imageWalk) resolve(node *imageNode) (*imageNode, error) {
+	var rest string
+	for hops := 1; node.entry.Kind == explore.Link; hops++ {
+		// Match filepath.EvalSymlinks (path/filepath/symlink.go, walkSymlinks).
+		if hops > 255 {
+			return nil, fmt.Errorf("image link count %d exceeds 255", hops)
+		}
+		target, err := w.image.Readlink(node.entry.ID)
+		if err != nil {
+			return nil, err
+		}
+		if target == "" || path.IsAbs(target) {
+			return nil, fmt.Errorf("invalid relative image link %q", target)
+		}
+		node, rest, err = w.resolvePath(node.parent, target+rest)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return node, nil
+}
+
+// Resolve each component before processing "..". A link in the middle
+// of the path must be expanded before we can continue with the suffix.
+func (w *imageWalk) resolvePath(node *imageNode, name string) (*imageNode, string, error) {
+	for name != "" {
+		part, tail, more := strings.Cut(name, "/")
+		next, err := w.lookup(node, part)
+		if err != nil {
+			return nil, "", err
+		}
+		if next.entry.Kind == explore.Link {
+			return next, name[len(part):], nil
+		}
+		if more && next.entry.Kind != explore.Folder {
+			return nil, "", os.ErrInvalid
+		}
+		node, name = next, tail
+	}
+	return node, "", nil
+}
+
+func (w *imageWalk) lookup(dir *imageNode, name string) (*imageNode, error) {
+	switch name {
+	case ".", "":
+		return dir, nil
+	case "..":
+		if dir.parent == nil {
+			return nil, os.ErrInvalid
+		}
+		return dir.parent, nil
+	}
+	if !validImageName(name) {
+		return nil, os.ErrInvalid
+	}
+	if err := w.list(dir); err != nil {
+		return nil, err
+	}
+	i, ok := slices.BinarySearchFunc(dir.entries, name, func(e explore.ImageEntry, s string) int {
+		return strings.Compare(e.Name, s)
+	})
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return dir.child(dir.entries[i])
+}
+
+func (w *imageWalk) match(entry explore.ImageEntry, name string, alias bool) error {
+	if !w.pattern.MatchString(name) && !w.pattern.MatchString("/"+name) {
+		return nil
+	}
+	if !w.ranged && !alias && !w.visited.first(name) {
+		return nil
+	}
+	return w.copyMatch(entry, name)
+}
+
+func (w *imageWalk) copyMatch(entry explore.ImageEntry, name string) error {
+	if entry.Kind == explore.Link {
+		return w.copyOrdinary(entry, name, 0)
+	}
+	stat, err := w.image.Stat(entry.ID)
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", name, err)
 	}
 	if !stat.Mode.IsRegular() {
 		return nil
 	}
-	file, size, err := w.image.Open(id)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", name, err)
+	if !w.ranged {
+		return w.copyOrdinary(entry, name, stat.Mode)
 	}
+	if err := w.copyFile(entry.ID, name, stat.Mode); err != nil {
+		return err
+	}
+	w.artifacts = append(w.artifacts, filepath.Join(w.dest, filepath.FromSlash(name)))
+	return nil
+}
+
+func (w *imageWalk) copyOrdinary(entry explore.ImageEntry, name string, mode os.FileMode) error {
 	if w.root == nil {
 		if err := w.openRoot(); err != nil {
 			return err
 		}
 	}
-	in := io.NewSectionReader(file, 0, size)
-	if err := explore.WriteFile(w.root, name, stat.Mode, size, in); err != nil {
-		return fmt.Errorf("copy %s: %w", name, err)
+	dst := filepath.Join(w.dest, filepath.FromSlash(name))
+	if err := w.root.MkdirAll(filepath.Dir(filepath.FromSlash(name)), 0755); err != nil {
+		return fmt.Errorf("failed to create directory %s: %w", filepath.Dir(dst), err)
 	}
-	w.artifacts = append(w.artifacts, filepath.Join(w.dest, filepath.FromSlash(name)))
+	var err error
+	if entry.Kind == explore.Link {
+		err = w.copyLink(entry.ID, name)
+	} else {
+		err = w.copyFile(entry.ID, name, mode)
+	}
+	w.artifacts = recordCopy(w.artifacts, name, dst, err)
 	return nil
+}
+
+func (w *imageWalk) copyFile(id uint64, name string, mode os.FileMode) error {
+	file, size, err := w.image.Open(id)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", name, err)
+	}
+	in := io.NewSectionReader(file, 0, size)
+	if w.ranged {
+		if err := explore.WriteFile(w.root, name, mode, size, in); err != nil {
+			return fmt.Errorf("copy %s: %w", name, err)
+		}
+		return nil
+	}
+	n, err := utils.CopyReader(w.root.OpenFile, filepath.FromSlash(name), mode.Perm(), in)
+	if err == nil && n != size {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+func (w *imageWalk) copyLink(id uint64, name string) error {
+	target, err := w.image.Readlink(id)
+	if err != nil {
+		return err
+	}
+	if filepath.IsAbs(target) || !filepath.IsLocal(filepath.Join(filepath.Dir(name), target)) {
+		return fmt.Errorf("link target %q outside image", target)
+	}
+	return w.root.Symlink(target, filepath.FromSlash(name))
 }

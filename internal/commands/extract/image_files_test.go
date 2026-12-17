@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -79,17 +80,26 @@ func (f *testImage) Close() error {
 
 func imageArchive(t *testing.T, name string, payload []byte) []byte {
 	t.Helper()
+	return imageArchiveMembers(t, map[string]zipEntry{"OS": {name, payload}})
+}
+
+func imageArchiveMembers(t *testing.T, images map[string]zipEntry) []byte {
+	t.Helper()
 	i := testKernelInfo("kernelcache.release.n66")
 	manifest := i.Plists.BuildManifest
 	manifest.ProductBuildVersion = "99A1"
-	manifest.BuildIdentities[0].Manifest["OS"] = plist.IdentityManifest{
-		Info: map[string]any{"Path": name},
+	var members []zipEntry
+	for key, image := range images {
+		manifest.BuildIdentities[0].Manifest[key] = plist.IdentityManifest{
+			Info: map[string]any{"Path": image.name},
+		}
+		members = append(members, image)
 	}
 	data, err := gplist.Marshal(manifest, gplist.XMLFormat)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return zipArchive(t, []zipEntry{{"BuildManifest.plist", data}, {name, payload}})
+	return zipArchive(t, append(members, zipEntry{"BuildManifest.plist", data}))
 }
 
 func registerTestImage(t *testing.T, f *testImage) {
@@ -117,13 +127,22 @@ func TestSearchImageReader(t *testing.T) {
 			dir := t.TempDir()
 			paths, err := Search(c, dir)
 			want := filepath.Join(dir, "bin", "tool")
-			if err != nil || len(paths) != 1 || paths[0] != want {
+			expected := []string{want}
+			if !c.Ranged {
+				// The mounted walk also visits the file through its alias.
+				expected = append(expected, want)
+			}
+			if err != nil || !slices.Equal(paths, expected) {
 				t.Fatalf("outputs %v, error %v", paths, err)
 			}
 			if got, err := os.ReadFile(want); err != nil || string(got) != "data" {
 				t.Fatalf("content %q, error %v", got, err)
 			}
-			if stat, err := os.Lstat(want); err != nil || stat.Mode() != 0755 {
+			mode := os.FileMode(0755)
+			if !c.Ranged {
+				mode = creationMode(t, mode)
+			}
+			if stat, err := os.Lstat(want); err != nil || stat.Mode() != mode {
 				t.Fatalf("stat %v, error %v", stat, err)
 			}
 			if _, err := os.Lstat(filepath.Join(dir, "bin", "alias")); !errors.Is(err, fs.ErrNotExist) {
@@ -150,6 +169,25 @@ func TestSearchImageNoMatchesAndPartialOutput(t *testing.T) {
 		t.Fatalf("unexpected destination: %v", err)
 	}
 	c.Pattern = "^bin/(tool|broken)$"
+	logs := captureCopyLogs(t)
+	out, err := Search(c, dir)
+	checkCopyDiagnostics(t, logs, []string{filepath.Join(dir, "bin", "broken")})
+	tool := filepath.Join(dir, "bin", "tool")
+	if err != nil || !slices.Equal(out, []string{tool, tool}) {
+		t.Fatalf("ordinary output %v, error %v", out, err)
+	}
+	if f.opens != 2 || f.closes != 2 {
+		t.Fatalf("opened %d, closed %d", f.opens, f.closes)
+	}
+}
+
+func TestRangedImagePartialOutput(t *testing.T) {
+	f := &testImage{payload: []byte("image")}
+	registerTestImage(t, f)
+	c, _ := exclaveTestSource(t, imageArchive(t, "image.dmg", f.payload), true)
+	defer c.Close()
+	c.DMGs, c.Ranged, c.Pattern = true, true, "^bin/(tool|broken)$"
+	dir := t.TempDir()
 	out, err := Search(c, dir)
 	if !errors.Is(err, io.ErrUnexpectedEOF) || len(out) != 1 ||
 		out[0] != filepath.Join(dir, "bin", "tool") {
@@ -157,9 +195,6 @@ func TestSearchImageNoMatchesAndPartialOutput(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "bin", "broken")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("unexpected partial file: %v", err)
-	}
-	if f.opens != 2 || f.closes != 2 {
-		t.Fatalf("opened %d, closed %d", f.opens, f.closes)
 	}
 }
 
