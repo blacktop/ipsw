@@ -272,6 +272,31 @@ func TestRangedRejectsDeflatedDMG(t *testing.T) {
 	}
 }
 
+func TestRangedRejectsStoredSizeMismatch(t *testing.T) {
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	w, err := zw.CreateRaw(&zip.FileHeader{
+		Name:               "system.dmg",
+		Method:             zip.Store,
+		CompressedSize64:   4,
+		UncompressedSize64: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write([]byte("fake"))
+	zw.Close()
+	zr, err := zip.NewReader(bytes.NewReader(archive.Bytes()), int64(archive.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pattern := regexp.MustCompile(".*")
+	_, err = extractRemoteDMGRanged(&Config{}, zr, "system.dmg", t.TempDir(), "", pattern)
+	if err == nil || !strings.Contains(err.Error(), "4 stored and 5 uncompressed bytes") {
+		t.Fatalf("size mismatch not reported: %v", err)
+	}
+}
+
 func TestAPFSPartition(t *testing.T) {
 	le := binary.LittleEndian
 	image := make([]byte, 64*512)

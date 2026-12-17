@@ -34,10 +34,14 @@ func extractRemoteDMGRanged(c *Config, zr *zip.Reader, name, destination, pemDB 
 		return nil, fmt.Errorf("expected exactly one ZIP member %s, found %d", name, len(members))
 	}
 	member := members[0]
-	if member.Method != zip.Store || member.CompressedSize64 != member.UncompressedSize64 {
+	if member.Method != zip.Store {
 		return nil, fmt.Errorf("--ranged cannot read %s: it is compressed inside the IPSW; "+
 			"run without --ranged or --ranged-dmg to download it "+
 			"(add --lookup for an older, encrypted image)", name)
+	}
+	if member.CompressedSize64 != member.UncompressedSize64 {
+		return nil, fmt.Errorf("ZIP member %s is stored uncompressed but lists %d stored "+
+			"and %d uncompressed bytes", name, member.CompressedSize64, member.UncompressedSize64)
 	}
 	remote, err := download.NewRangeReader(c.URL, &download.RemoteConfig{Client: c.remoteHTTPClient()})
 	if err != nil {
