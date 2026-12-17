@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -344,12 +345,19 @@ func Decrypt(data, iv, key []byte) ([]byte, error) {
 	return img3.DecryptData(iv, key)
 }
 
-// ExtractData extracts and decompresses data from an unencrypted IMG3 file
-// This function is for IMG3 files that don't require decryption
+// ErrEncrypted is returned by ExtractData for an IMG3 that carries a KBAG,
+// whose DATA is encrypted.
+var ErrEncrypted = errors.New("encrypted IMG3")
+
+// ExtractData extracts and decompresses data from an unencrypted IMG3 file.
+// It returns ErrEncrypted for an encrypted one; use Decrypt for those.
 func ExtractData(data []byte) ([]byte, error) {
 	img3, err := ParseImg3(data)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse IMG3: %v", err)
+	}
+	if _, err := img3.GetKBagTag(); err == nil {
+		return nil, ErrEncrypted
 	}
 
 	dataTag, err := img3.GetDataTag()

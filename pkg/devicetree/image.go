@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/img3"
 	"github.com/blacktop/ipsw/pkg/img4"
 )
@@ -14,19 +13,11 @@ var ErrEncryptedDeviceTree = errors.New("encrypted device tree")
 
 // ParseImg3Data parses a img3 data containing a DeviceTree
 func ParseImg3Data(data []byte) (*DeviceTree, error) {
-	// First try to extract data (handles both encrypted detection and data extraction)
 	extractedData, err := img3.ExtractData(data)
+	if errors.Is(err, img3.ErrEncrypted) {
+		return nil, ErrEncryptedDeviceTree
+	}
 	if err != nil {
-		// Check if this might be an encrypted IMG3 by parsing and looking for KBAG tags
-		i, parseErr := img3.ParseImg3(data)
-		if parseErr == nil {
-			for _, tag := range i.Tags {
-				magic := string(utils.ReverseBytes(tag.Magic[:]))
-				if magic == "KBAG" {
-					return nil, ErrEncryptedDeviceTree
-				}
-			}
-		}
 		return nil, fmt.Errorf("failed to extract IMG3 data: %v", err)
 	}
 
