@@ -348,11 +348,11 @@ func (w *imageWalk) visit(dir *imageNode, entry explore.ImageEntry, linked bool)
 	default:
 		return nil
 	}
-	return w.match(entry, name, false)
+	return w.match(entry, name)
 }
 
-// A mounted walk visits a file alias independently of the physical file.
-// In a linked directory it copies nested links themselves, once per path.
+// File aliases share the physical target's visit. A linked directory walk
+// copies nested links themselves, once per path.
 func (w *imageWalk) follow(link *imageNode) error {
 	target, err := w.resolve(link)
 	if err != nil {
@@ -360,7 +360,7 @@ func (w *imageWalk) follow(link *imageNode) error {
 		return nil
 	}
 	if target.entry.Kind == explore.File {
-		return w.match(target.entry, target.name, true)
+		return w.match(target.entry, target.name)
 	}
 	if !w.visited.first(target.name) || (target.name != "" && !w.matcher.directory(target.name)) {
 		return nil
@@ -435,11 +435,11 @@ func (w *imageWalk) lookup(dir *imageNode, name string) (*imageNode, error) {
 	return dir.child(dir.entries[i])
 }
 
-func (w *imageWalk) match(entry explore.ImageEntry, name string, alias bool) error {
-	if !w.pattern.MatchString(name) && !w.pattern.MatchString("/"+name) {
+func (w *imageWalk) match(entry explore.ImageEntry, name string) error {
+	if !w.ranged && !w.visited.first(name) {
 		return nil
 	}
-	if !w.ranged && !alias && !w.visited.first(name) {
+	if !matchesImagePath(w.pattern, name) {
 		return nil
 	}
 	return w.copyMatch(entry, name)

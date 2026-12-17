@@ -1,6 +1,7 @@
 package extract
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -30,12 +31,15 @@ func (f *copyTestImage) OpenImage(
 
 func (f *copyTestImage) ReadDir(uint64) ([]explore.ImageEntry, error) {
 	return []explore.ImageEntry{
+		{ID: 5, Name: ".shared", Kind: explore.Link},
 		{ID: 1, Name: "blocked"},
 		{ID: 2, Name: "shared"},
 		{ID: 3, Name: "writable"},
 		{ID: 4, Name: f.content},
 	}, nil
 }
+
+func (f *copyTestImage) Readlink(uint64) (string, error) { return "shared", nil }
 
 func (f *copyTestImage) Stat(id uint64) (explore.ImageInfo, error) {
 	mode := os.FileMode(0777)
@@ -78,14 +82,15 @@ func TestSearchImageCopies(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := []string{first, shared, writable, second, writable}
-			failures := []string{blocked, blocked, shared}
+			// .shared sorts first. Skipping aliases would move shared after first.
+			want := []string{shared, first, writable, second, writable}
+			failures := []string{blocked, shared, blocked}
 			content := "first"
 			// Privileged processes can overwrite 0444. Probe actual writability.
 			if canWriteFile(t, shared) {
 				content = "second"
-				want = slices.Insert(want, 4, shared)
-				failures = failures[:2]
+				want = slices.Insert(want, 3, shared)
+				failures = []string{blocked, blocked}
 			}
 			if !slices.Equal(got, want) {
 				t.Errorf("successful copies %v, want %v", got, want)
@@ -201,12 +206,200 @@ func (f *linkedTestImage) Readlink(id uint64) (string, error) {
 	return f.nested, nil
 }
 
-func linkedTree(t *testing.T) string {
+// Use a symlink in the parent, like /tmp/<name>.mount on macOS.
+func mountTree(t *testing.T, linked bool) string {
 	t.Helper()
-	mount, err := filepath.EvalSymlinks(t.TempDir())
+	parent, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
+	if linked {
+		alias := filepath.Join(t.TempDir(), "tmp")
+		if err := os.Symlink(parent, alias); err != nil {
+			t.Fatal(err)
+		}
+		parent = alias
+	}
+	mount := filepath.Join(parent, "image.mount")
+	if err := os.Mkdir(mount, 0755); err != nil {
+		t.Fatal(err)
+	}
+	return mount
+}
+
+func TestImageMountBoundary(t *testing.T) {
+	mount := mountTree(t, false)
+	pattern := regexp.MustCompile(".")
+	missing := filepath.Join(mount, "missing")
+	if _, err := extractMountedFiles(missing, t.TempDir(), pattern); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing mount error %v", err)
+	}
+	outside := mount + ".other"
+	if err := os.WriteFile(outside, []byte("outside"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(mount, "alias")
+	if err := os.Symlink("../"+filepath.Base(outside), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := walkMountedFiles(mount, func(path string) error {
+		return fmt.Errorf("walk left mount at %s", path)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const (
+	versionPath  = "System/Library/CoreServices/SystemVersion.plist"
+	versionAlias = ".SystemVersionPlatform.plist"
+)
+
+type versionImage struct{ copyTestImage }
+
+func (f *versionImage) ReadDir(id uint64) ([]explore.ImageEntry, error) {
+	switch id {
+	case 42:
+		return []explore.ImageEntry{{ID: 10, Name: "System", Kind: explore.Folder}}, nil
+	case 10:
+		return []explore.ImageEntry{{ID: 11, Name: "Library", Kind: explore.Folder}}, nil
+	case 11:
+		return []explore.ImageEntry{{ID: 12, Name: "CoreServices", Kind: explore.Folder}}, nil
+	case 12:
+		return []explore.ImageEntry{
+			{ID: 2, Name: "SystemVersion.plist"},
+			{ID: 3, Name: versionAlias, Kind: explore.Link},
+		}, nil
+	}
+	return nil, fmt.Errorf("unexpected directory %d", id)
+}
+
+func (f *versionImage) Readlink(uint64) (string, error) {
+	return "SystemVersion.plist", nil
+}
+
+func versionTree(t *testing.T, linked bool, content string) string {
+	t.Helper()
+	mount := mountTree(t, linked)
+	file := filepath.Join(mount, versionPath)
+	dir := filepath.Dir(file)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(content), 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(file), filepath.Join(dir, versionAlias)); err != nil {
+		t.Fatal(err)
+	}
+	return mount
+}
+
+func TestImageVersionCopies(t *testing.T) {
+	patterns := map[string]string{
+		"anchored": `^/System/Library/CoreServices/SystemVersion\.plist$`,
+		"suffix":   `SystemVersion[.]plist$`,
+	}
+	for _, linked := range []bool{false, true} {
+		for label, pattern := range patterns {
+			for _, writable := range []bool{false, true} {
+				name := fmt.Sprintf("%s/linked=%t/writable=%t", label, linked, writable)
+				t.Run(name, func(t *testing.T) {
+					checkVersionWalks(t, regexp.MustCompile(pattern), linked, writable)
+				})
+			}
+		}
+	}
+}
+
+func versionDestination(t *testing.T, writable bool) string {
+	t.Helper()
+	dir := t.TempDir()
+	if writable {
+		file := filepath.Join(dir, versionPath)
+		if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("previous"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func checkVersionWalks(t *testing.T, pattern *regexp.Regexp, linked, writable bool) {
+	t.Helper()
+	ref := versionDestination(t, writable)
+	dest := versionDestination(t, writable)
+	search := dmgSearch{config: &Config{}, pattern: pattern, dest: dest}
+	mode := creationMode(t, 0444)
+	if writable {
+		mode = 0600
+	}
+	for _, content := range []string{"first", "second"} {
+		mount := versionTree(t, linked, content)
+		image := &versionImage{copyTestImage{content: content}}
+		success := content == "first" || canWriteFile(t, filepath.Join(ref, versionPath))
+		checkVersionCopy(t, ref, success, func() ([]string, error) {
+			return extractMountedFiles(mount, ref, pattern)
+		})
+		checkVersionCopy(t, dest, success, func() ([]string, error) {
+			return search.copyFiles(image, 42)
+		})
+		expected := content
+		if !success {
+			expected = "first"
+		}
+		checkVersionOutput(t, ref, expected, mode)
+		checkVersionOutput(t, dest, expected, mode)
+	}
+}
+
+func checkVersionOutput(t *testing.T, dir, content string, mode os.FileMode) {
+	t.Helper()
+	file := filepath.Join(dir, versionPath)
+	checkCopyBytes(t, map[string]string{file: content})
+	if info, err := os.Lstat(file); err != nil || info.Mode() != mode {
+		t.Errorf("%s stat %v, want mode %v, err %v", file, info, mode, err)
+	}
+}
+
+func checkVersionCopy(
+	t *testing.T, dir string, success bool, walk func() ([]string, error),
+) {
+	t.Helper()
+	logs := captureCopyLogs(t)
+	got, err := walk()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(dir, versionPath)
+	var paths, failures []string
+	if success {
+		paths = []string{dst}
+	} else {
+		failures = []string{dst}
+	}
+	if !slices.Equal(got, paths) {
+		t.Errorf("paths %v, want %v", got, paths)
+	}
+	checkCopyDiagnostics(t, logs, failures)
+	for _, entry := range logs.Entries {
+		if entry.Level == log.ErrorLevel {
+			want := "failed to copy " + versionPath + " to " + dst
+			if entry.Message != want || entry.Fields["error"] != os.ErrPermission.Error() {
+				t.Errorf("diagnostic %q %v, want %q %v", entry.Message, entry.Fields,
+					want, os.ErrPermission)
+			}
+		}
+	}
+}
+
+func linkedTree(t *testing.T, linked bool) string {
+	t.Helper()
+	mount := mountTree(t, linked)
 	if err := os.Mkdir(filepath.Join(mount, "bin"), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -222,12 +415,23 @@ func linkedTree(t *testing.T) string {
 }
 
 func TestImageNestedLink(t *testing.T) {
-	mount := linkedTree(t)
-	pattern := regexp.MustCompile("^/(alias|bin)/(alias|tool)$")
+	for _, linked := range []bool{false, true} {
+		mount := linkedTree(t, linked)
+		for _, pattern := range []string{"^/(alias|bin)/(alias|tool)$", "bin/(alias|tool)$"} {
+			t.Run(fmt.Sprintf("linked=%t/%s", linked, pattern), func(t *testing.T) {
+				checkNestedWalks(t, mount, regexp.MustCompile(pattern))
+			})
+		}
+	}
+}
+
+func checkNestedWalks(t *testing.T, mount string, pattern *regexp.Regexp) {
+	t.Helper()
+	logs := captureCopyLogs(t)
 	ref := t.TempDir()
-	want, err := extractMountedFiles(mount, ref, pattern)
-	if err != nil || len(want) != 3 {
-		t.Fatalf("mounted outputs %v, err %v", want, err)
+	mounted, err := extractMountedFiles(mount, ref, pattern)
+	if err != nil {
+		t.Fatal(err)
 	}
 	search := dmgSearch{config: &Config{}, pattern: pattern, dest: t.TempDir()}
 	image := &linkedTestImage{outer: "bin", nested: "tool"}
@@ -235,13 +439,9 @@ func TestImageNestedLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, name := range want {
-		want[i] = filepath.Join(search.dest, strings.TrimPrefix(name, ref))
-	}
-	if !slices.Equal(got, want) {
-		t.Errorf("reader paths %v, mounted paths %v", got, want)
-	}
-	checkNestedLinks(t, ref, search.dest)
+	checkNestedLinks(t, ref, mounted)
+	checkNestedLinks(t, search.dest, got)
+	checkCopyDiagnostics(t, logs, nil)
 
 	search.config.Ranged = true
 	search.dest = t.TempDir()
@@ -251,19 +451,19 @@ func TestImageNestedLink(t *testing.T) {
 	}
 }
 
-func checkNestedLinks(t *testing.T, ref, dest string) {
+func checkNestedLinks(t *testing.T, dir string, got []string) {
 	t.Helper()
-	for _, dir := range []string{ref, dest} {
-		link, err := os.Readlink(filepath.Join(dir, "bin", "alias"))
-		if err != nil || link != "tool" {
-			t.Errorf("%s nested link %q, err %v", dir, link, err)
-		}
-		data, err := os.ReadFile(filepath.Join(dir, "bin", "tool"))
-		if err != nil || string(data) != "data" {
-			t.Errorf("%s target %q, err %v", dir, data, err)
-		}
+	alias, tool := filepath.Join(dir, "bin", "alias"), filepath.Join(dir, "bin", "tool")
+	if !slices.Equal(got, []string{alias, tool}) {
+		t.Errorf("outputs %v, want %v", got, []string{alias, tool})
 	}
-
+	if link, err := os.Readlink(alias); err != nil || link != "tool" {
+		t.Errorf("%s nested link %q, err %v", dir, link, err)
+	}
+	checkCopyBytes(t, map[string]string{tool: "data"})
+	if info, err := os.Stat(tool); err != nil || info.Mode() != creationMode(t, 0755) {
+		t.Errorf("%s tool mode %v, err %v", dir, info, err)
+	}
 }
 
 func TestImageLinkBounds(t *testing.T) {
@@ -271,11 +471,11 @@ func TestImageLinkBounds(t *testing.T) {
 		outer, nested string
 		want          int
 	}{
-		{"alias", "tool", 2}, // cycle in the outer link
-		{"../bin", "tool", 2},
+		{"alias", "tool", 1}, // cycle in the outer link
+		{"../bin", "tool", 1},
 		{"bin", "../../outside", 1},
 		{"bin", "/outside", 1},
-		{"bin", "../alias/tool", 3},
+		{"bin", "../alias/tool", 2},
 	} {
 		search := dmgSearch{config: &Config{}, dest: t.TempDir(), pattern: regexp.MustCompile(".")}
 		image := &linkedTestImage{outer: tc.outer, nested: tc.nested}

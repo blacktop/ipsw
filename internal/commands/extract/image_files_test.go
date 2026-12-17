@@ -127,12 +127,7 @@ func TestSearchImageReader(t *testing.T) {
 			dir := t.TempDir()
 			paths, err := Search(c, dir)
 			want := filepath.Join(dir, "bin", "tool")
-			expected := []string{want}
-			if !c.Ranged {
-				// The mounted walk also visits the file through its alias.
-				expected = append(expected, want)
-			}
-			if err != nil || !slices.Equal(paths, expected) {
+			if err != nil || !slices.Equal(paths, []string{want}) {
 				t.Fatalf("outputs %v, error %v", paths, err)
 			}
 			if got, err := os.ReadFile(want); err != nil || string(got) != "data" {
@@ -173,7 +168,7 @@ func TestSearchImageNoMatchesAndPartialOutput(t *testing.T) {
 	out, err := Search(c, dir)
 	checkCopyDiagnostics(t, logs, []string{filepath.Join(dir, "bin", "broken")})
 	tool := filepath.Join(dir, "bin", "tool")
-	if err != nil || !slices.Equal(out, []string{tool, tool}) {
+	if err != nil || !slices.Equal(out, []string{tool}) {
 		t.Fatalf("ordinary output %v, error %v", out, err)
 	}
 	if f.opens != 2 || f.closes != 2 {

@@ -598,27 +598,45 @@ func extractFromDMG(ipswPath, dmgPath, destPath string, opts dmgExtractOptions) 
 
 func recordCopy(paths []string, src, dst string, err error) []string {
 	if err != nil {
+		// The message already names the destination. Report the same cause
+		// whether it was opened by absolute path or relative to an os.Root.
+		if e, ok := errors.AsType[*os.PathError](err); ok && (e.Op == "open" || e.Op == "openat") {
+			if e.Path == dst || e.Path == filepath.FromSlash(src) {
+				err = e.Err
+			}
+		}
 		log.WithError(err).Errorf("failed to copy %s to %s", src, dst)
 		return paths
 	}
 	return append(paths, dst)
 }
 
+func matchesImagePath(pattern *regexp.Regexp, name string) bool {
+	return pattern.MatchString(name) || pattern.MatchString("/"+name)
+}
+
 func extractMountedFiles(mountPoint, destPath string, pattern *regexp.Regexp) ([]string, error) {
+	// Walk and resolved links must use the same spelling of the mount root.
+	root, err := filepath.EvalSymlinks(mountPoint)
+	if err != nil {
+		return nil, fmt.Errorf("resolve mount point %s: %w", mountPoint, err)
+	}
 	var artifacts []string
-	err := walkMountedFiles(mountPoint, func(path string) error {
-		rel := strings.TrimPrefix(path, mountPoint)
-		rel = filepath.Clean(strings.TrimPrefix(rel, string(os.PathSeparator)))
-		if !pattern.MatchString(string(os.PathSeparator)+rel) && !pattern.MatchString(rel) {
+	err = walkMountedFiles(root, func(path string) error {
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(rel)
+		if !matchesImagePath(pattern, name) {
 			return nil
 		}
 		fname := filepath.Join(destPath, rel)
 		if err := os.MkdirAll(filepath.Dir(fname), 0755); err != nil {
-			dir := filepath.Join(destPath, filepath.Dir(fname))
-			return fmt.Errorf("failed to create directory %s: %v", dir, err)
+			return fmt.Errorf("failed to create directory %s: %w", filepath.Dir(fname), err)
 		}
 		utils.Indent(log.Debug, 3)(fmt.Sprintf("Extracting to %s", fname))
-		artifacts = recordCopy(artifacts, path, fname, utils.Copy(path, fname))
+		artifacts = recordCopy(artifacts, name, fname, utils.Copy(path, fname))
 		return nil
 	})
 	if err != nil {
@@ -649,7 +667,7 @@ func walkMountedFiles(mountPoint string, match func(string) error) error {
 			return nil
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return followMountedLink(path, visited, match)
+			return followMountedLink(mountPoint, path, visited, match)
 		}
 		if !info.IsDir() && visited.first(path) {
 			return match(path)
@@ -658,9 +676,18 @@ func walkMountedFiles(mountPoint string, match func(string) error) error {
 	})
 }
 
-func followMountedLink(path string, visited visitedPaths, match func(string) error) error {
+func resolveMountedLink(root, path string) (string, bool) {
 	target, err := filepath.EvalSymlinks(path)
 	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(root, target)
+	return target, err == nil && filepath.IsLocal(rel)
+}
+
+func followMountedLink(root, path string, visited visitedPaths, match func(string) error) error {
+	target, ok := resolveMountedLink(root, path)
+	if !ok || !visited.first(target) {
 		return nil
 	}
 	info, err := os.Stat(target)
@@ -669,9 +696,6 @@ func followMountedLink(path string, visited visitedPaths, match func(string) err
 	}
 	if !info.IsDir() {
 		return match(target)
-	}
-	if !visited.first(target) {
-		return nil
 	}
 	return filepath.Walk(target, func(name string, info os.FileInfo, err error) error {
 		if err != nil {
