@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/blacktop/ipsw/internal/commands/extract"
+	"github.com/blacktop/ipsw/internal/atomicfile"
 	"github.com/blacktop/ipsw/internal/download"
 )
 
@@ -391,7 +391,7 @@ func (s *Session) extractFile(root *os.Root, d Dir, e Entry, name string, progre
 	}
 	defer in.Close()
 	reader := copyReader{ctx: s.ctx, Reader: in, progress: progress}
-	return extract.WriteFile(root, name, e.Mode, content.Size, reader)
+	return WriteFile(root, name, e.Mode, content.Size, reader)
 }
 
 type copyReader struct {
@@ -438,4 +438,38 @@ func (s *Session) aeaKey(name string, content *Content) ([]byte, error) {
 		return base64.StdEncoding.DecodeString(strings.NewReplacer("-", "+", "_", "/").Replace(m[1]))
 	}
 	return aeaMetadataKey(content, s.opts)
+}
+
+const rangedCopyBuffer = 4 << 20
+
+// WriteFile publishes the size bytes of in as name below root, with the
+// permission bits of perm, or 0644 when it has none.
+//
+// os.Root confines the temporary file and the rename, including pre-existing
+// symlinks in the destination. A partially decoded file is never published.
+// The output never carries setuid, setgid or sticky bits.
+func WriteFile(root *os.Root, name string, perm fs.FileMode, size int64, in io.Reader) error {
+	name = filepath.FromSlash(name)
+	if err := root.MkdirAll(filepath.Dir(name), 0755); err != nil {
+		return err
+	}
+	perm = perm.Perm()
+	if perm == 0 {
+		perm = 0644
+	}
+	return atomicfile.WriteRoot(root, name, perm, func(output *os.File) error {
+		// WriteRoot applies the umask to a new file and keeps the bits of an
+		// existing one; the image's bits win in both cases.
+		if err := output.Chmod(perm); err != nil {
+			return err
+		}
+		// A large buffer lets contiguous extents reach the range reader as single
+		// requests. The wrapper hides os.File's ReadFrom, which copies in 32 KiB steps.
+		buffer := make([]byte, max(1, min(size, rangedCopyBuffer)))
+		written, err := io.CopyBuffer(struct{ io.Writer }{output}, in, buffer)
+		if err == nil && written != size {
+			err = io.ErrUnexpectedEOF
+		}
+		return err
+	})
 }

@@ -2,12 +2,10 @@ package extract
 
 import (
 	"archive/zip"
-	"bytes"
 	"encoding/base64"
-	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -15,20 +13,64 @@ import (
 	"strings"
 
 	"github.com/apex/log"
-	apfs "github.com/blacktop/go-apfs"
 	"github.com/blacktop/go-apfs/pkg/disk/dmg"
-	"github.com/blacktop/go-apfs/pkg/disk/gpt"
 	"github.com/blacktop/go-apfs/types"
-	"github.com/blacktop/ipsw/internal/atomicfile"
 	"github.com/blacktop/ipsw/internal/download"
+	"github.com/blacktop/ipsw/internal/explore"
 	"github.com/blacktop/ipsw/pkg/aea"
+	"github.com/blacktop/ipsw/pkg/info"
 )
 
-// Ranged mode is explicit: unsupported layouts are errors, never an implicit
-// full-image download. It owns no mount or disk-image temporary file.
-// zr is the already-parsed remote archive; only member data goes through the
-// range reader.
-func extractRemoteDMGRanged(c *Config, zr *zip.Reader, name, destination, pemDB string, pattern *regexp.Regexp) ([]string, error) {
+type dmgSearch struct {
+	config  *Config
+	archive *zip.Reader
+	local   *io.SectionReader
+	dest    string
+	pattern *regexp.Regexp
+}
+
+func (s dmgSearch) all(i *info.Info) ([]string, error) {
+	var artifacts []string
+	for _, image := range []struct {
+		label  string
+		member func() (string, error)
+	}{
+		{"AppOS", i.GetAppOsDmg},
+		{"SystemOS", i.GetSystemOsDmg},
+		{"filesystem", i.GetFileSystemOsDmg},
+		{"ExclaveOS", i.GetExclaveOSDmg},
+	} {
+		name, err := image.member()
+		if err != nil {
+			continue
+		}
+		out, err := s.extract(name)
+		artifacts = append(artifacts, out...)
+		if err != nil {
+			return artifacts, fmt.Errorf("failed to extract files from %s %s: %w", image.label, name, err)
+		}
+	}
+	return artifacts, nil
+}
+
+// Only retry before walking. Explicit ranged requests must never download
+// or mount the whole image.
+func (s dmgSearch) fallback(name string, err error) ([]string, error) {
+	c := s.config
+	if c.Ranged {
+		return nil, err
+	}
+	if err != nil {
+		log.Debugf("Cannot open %s in place, trying a mount", name)
+	}
+	if s.local == nil {
+		return extractRemoteDMG(c, s.archive, name, s.dest, c.PemDB, s.pattern)
+	}
+	opts := dmgExtractOptions{pattern: s.pattern, pemDB: c.PemDB, keys: c.wikiKeys}
+	return extractFromDMG(c.IPSW, name, s.dest, opts)
+}
+
+func storedMember(zr *zip.Reader, name string) (*zip.File, error) {
 	members := matchingZipFileName(zr.File, name)
 	if len(members) != 1 {
 		return nil, fmt.Errorf("expected exactly one ZIP member %s, found %d", name, len(members))
@@ -43,41 +85,107 @@ func extractRemoteDMGRanged(c *Config, zr *zip.Reader, name, destination, pemDB 
 		return nil, fmt.Errorf("ZIP member %s is stored uncompressed but lists %d stored "+
 			"and %d uncompressed bytes", name, member.CompressedSize64, member.UncompressedSize64)
 	}
-	remote, err := download.NewRangeReader(c.URL, &download.RemoteConfig{Client: c.remoteHTTPClient()})
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		requests, bytes := remote.Stats()
-		log.Infof("Ranged %s: %d requests, %d bytes downloaded (IPSW: %d bytes)", name, requests, bytes, remote.Size())
-	}()
+	return member, nil
+}
+
+type sizedReader interface {
+	io.ReaderAt
+	Size() int64
+}
+
+func imageSection(source sizedReader, member *zip.File) (*io.SectionReader, error) {
 	offset, err := member.DataOffset()
 	if err != nil {
 		return nil, err
 	}
-	if offset < 0 || offset > remote.Size() || member.CompressedSize64 > uint64(remote.Size()-offset) {
+	if offset < 0 || offset > source.Size() || member.CompressedSize64 > uint64(source.Size()-offset) {
 		return nil, fmt.Errorf("ZIP member outside archive")
 	}
-	size := int64(member.UncompressedSize64)
-	var source io.ReaderAt = io.NewSectionReader(remote, offset, size)
-	magic := make([]byte, 4)
-	if _, err := source.ReadAt(magic, 0); err != nil {
+	return io.NewSectionReader(source, offset, int64(member.UncompressedSize64)), nil
+}
+
+func (s dmgSearch) extract(name string) ([]string, error) {
+	reader := explore.RegisteredImageReader()
+	if reader == nil && !s.config.Ranged {
+		return s.fallback(name, nil)
+	}
+	member, err := storedMember(s.archive, name)
+	if err != nil {
+		return s.fallback(name, err)
+	}
+	var archive sizedReader = s.local
+	if s.local == nil {
+		c := s.config
+		client := &download.RemoteConfig{Client: c.remoteHTTPClient()}
+		remote, err := download.NewRangeReader(c.URL, client)
+		if err != nil {
+			return s.fallback(name, err)
+		}
+		defer func() {
+			requests, bytes := remote.Stats()
+			log.Infof("Ranged %s: %d requests, %d bytes downloaded (IPSW: %d bytes)",
+				name, requests, bytes, remote.Size())
+		}()
+		archive = remote
+	}
+	source, err := imageSection(archive, member)
+	if err != nil {
+		return s.fallback(name, err)
+	}
+	image, root, err := s.open(name, source, reader)
+	if err != nil {
+		return s.fallback(name, err)
+	}
+	out, err := s.copyFiles(image, root)
+	return out, errors.Join(err, image.Close())
+}
+
+func (s dmgSearch) open(
+	name string, source *io.SectionReader, reader explore.ImageReader,
+) (explore.Image, uint64, error) {
+	key, err := imageKey(s.config, source)
+	if err != nil {
+		return nil, 0, err
+	}
+	if reader != nil {
+		image, root, err := reader.OpenImage(source, source.Size(), key)
+		if err == nil || !s.config.Ranged {
+			return image, root, err
+		}
+	}
+	image, err := openRangedImage(source, key, name)
+	return image, types.ROOT_DIR_INO_NUM, err
+}
+
+func imageKey(c *Config, source *io.SectionReader) ([]byte, error) {
+	var magic [4]byte
+	if _, err := source.ReadAt(magic[:], 0); err != nil {
 		return nil, err
 	}
-	if string(magic) == aea.Magic {
-		var key []byte
-		if c.AEAKey != "" {
-			key, err = base64.StdEncoding.DecodeString(strings.TrimPrefix(c.AEAKey, "base64:"))
-		} else {
-			metadata, e := aea.ReadMetadata(source, size)
-			if e != nil {
-				return nil, e
-			}
-			key, err = metadata.SymmetricKey(nil, pemDB, c.Proxy, c.Insecure)
+	if string(magic[:]) != aea.Magic {
+		return nil, nil
+	}
+	var key []byte
+	var err error
+	if c.AEAKey != "" {
+		key, err = base64.StdEncoding.DecodeString(strings.TrimPrefix(c.AEAKey, "base64:"))
+	} else {
+		metadata, e := aea.ReadMetadata(source, source.Size())
+		if e != nil {
+			return nil, e
 		}
-		if err != nil {
-			return nil, fmt.Errorf("resolve AEA key: %w", err)
-		}
+		key, err = metadata.SymmetricKey(nil, c.PemDB, c.Proxy, c.Insecure)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve AEA key: %w", err)
+	}
+	return key, nil
+}
+
+func openRangedImage(section *io.SectionReader, key []byte, name string) (explore.Image, error) {
+	var source io.ReaderAt = section
+	size := section.Size()
+	if key != nil {
 		reader, err := aea.NewReader(source, size, key)
 		if err != nil {
 			return nil, err
@@ -105,137 +213,113 @@ func extractRemoteDMGRanged(c *Config, zr *zip.Reader, name, destination, pemDB 
 			size = int64(image.GetSize())
 		}
 	}
-	source, size, err = APFSPartition(source, size)
-	if err != nil {
-		return nil, err
-	}
-	filesystem, err := apfs.OpenReader(source, size)
+	image, err := explore.OpenAPFS(source, size)
 	if err != nil {
 		return nil, fmt.Errorf("ranged APFS %s: %w", name, err)
 	}
-	if err := os.MkdirAll(destination, 0755); err != nil {
-		return nil, err
-	}
-	root, err := os.OpenRoot(destination)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	matcher := newPrefixMatcher(pattern.String())
-	var artifacts []string
-	ancestors := map[uint64]bool{}
-	var walk func(uint64, string, int) error
-	walk = func(id uint64, dir string, depth int) error {
-		if depth > maxRangedDepth || ancestors[id] {
-			return fmt.Errorf("APFS directory cycle or depth limit")
-		}
-		ancestors[id] = true
-		defer delete(ancestors, id)
-		entries, err := filesystem.ReadDirID(id)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			relative := path.Join(dir, entry.Name)
-			if entry.Type == uint16(types.DT_DIR) {
-				if !matcher.directory(relative) {
-					continue
-				}
-				if err := walk(entry.ID, relative, depth+1); err != nil {
-					return err
-				}
-				continue
-			}
-			// Physical regular-file paths only; symlink aliases are deliberately not followed.
-			if entry.Type != uint16(types.DT_REG) || (!pattern.MatchString(relative) && !pattern.MatchString("/"+relative)) {
-				continue
-			}
-			file, err := filesystem.OpenFileID(entry.ID)
-			if err != nil {
-				return fmt.Errorf("open %s: %w", relative, err)
-			}
-			if err := WriteFile(root, relative, file.Mode, file.Size, io.NewSectionReader(file, 0, file.Size)); err != nil {
-				return err
-			}
-			artifacts = append(artifacts, filepath.Join(destination, filepath.FromSlash(relative)))
-		}
-		return nil
-	}
-	// On failure the files already published are still reported with the error.
-	err = walk(types.ROOT_DIR_INO_NUM, "", 0)
-	return artifacts, err
+	return image, nil
 }
 
 // maxRangedDepth bounds walk recursion. macOS limits a path to 1024 bytes, so
 // no reachable directory is nested deeper than this.
 const maxRangedDepth = 512
 
-// APFSPartition narrows a GPT image to its APFS partition; a naked APFS
-// container is returned unchanged.
-func APFSPartition(source io.ReaderAt, size int64) (io.ReaderAt, int64, error) {
-	var header gpt.Header
-	if err := binary.Read(io.NewSectionReader(source, gpt.SectorSize, gpt.SectorSize), binary.LittleEndian, &header); err != nil {
-		return nil, 0, err
-	}
-	if string(header.Signature[:]) != gpt.Signature {
-		return source, size, nil
-	}
-	sectors := uint64(size / gpt.SectorSize)
-	if header.EntriesStart > sectors || header.EntriesCount > 4096 || header.EntriesSize < 128 || header.EntriesSize > 4096 ||
-		uint64(header.EntriesCount)*uint64(header.EntriesSize) > uint64(size)-header.EntriesStart*gpt.SectorSize {
-		return nil, 0, fmt.Errorf("unsupported GPT table")
-	}
-	table := make([]byte, header.EntriesCount*header.EntriesSize)
-	if _, err := source.ReadAt(table, int64(header.EntriesStart*gpt.SectorSize)); err != nil {
-		return nil, 0, err
-	}
-	for ; len(table) > 0; table = table[header.EntriesSize:] {
-		var partition gpt.Partition
-		if err := binary.Read(bytes.NewReader(table), binary.LittleEndian, &partition); err != nil {
-			return nil, 0, err
-		}
-		if partition.Type.String() != gpt.Apple_APFS {
-			continue
-		}
-		if partition.StartingLBA > partition.EndingLBA || partition.EndingLBA >= sectors {
-			return nil, 0, fmt.Errorf("invalid APFS GPT partition")
-		}
-		size = int64((partition.EndingLBA - partition.StartingLBA + 1) * gpt.SectorSize)
-		return io.NewSectionReader(source, int64(partition.StartingLBA*gpt.SectorSize), size), size, nil
-	}
-	return nil, 0, fmt.Errorf("no APFS partition in GPT")
+type imageWalk struct {
+	image     explore.Image
+	dest      string
+	pattern   *regexp.Regexp
+	matcher   *prefixMatcher
+	ancestors map[uint64]bool
+	root      *os.Root
+	artifacts []string
 }
 
-const rangedCopyBuffer = 4 << 20
+func (s dmgSearch) copyFiles(image explore.Image, id uint64) ([]string, error) {
+	w := imageWalk{
+		image: image, dest: s.dest, pattern: s.pattern,
+		matcher: newPrefixMatcher(s.pattern.String()), ancestors: make(map[uint64]bool),
+	}
+	// A mounted search only creates the destination on its first match.
+	if s.config.Ranged {
+		if err := w.openRoot(); err != nil {
+			return nil, err
+		}
+	}
+	err := w.walk(id, "")
+	if w.root != nil {
+		err = errors.Join(err, w.root.Close())
+	}
+	return w.artifacts, err
+}
 
-// WriteFile publishes the size bytes of in as name below root, with the
-// permission bits of perm, or 0644 when it has none.
-//
-// os.Root confines the temporary file and the rename, including pre-existing
-// symlinks in the destination. A partially decoded file is never published.
-// The output never carries setuid, setgid or sticky bits.
-func WriteFile(root *os.Root, name string, perm fs.FileMode, size int64, in io.Reader) error {
-	name = filepath.FromSlash(name)
-	if err := root.MkdirAll(filepath.Dir(name), 0755); err != nil {
+func (w *imageWalk) openRoot() error {
+	if err := os.MkdirAll(w.dest, 0755); err != nil {
 		return err
 	}
-	perm = perm.Perm()
-	if perm == 0 {
-		perm = 0644
+	root, err := os.OpenRoot(w.dest)
+	w.root = root
+	return err
+}
+
+func (w *imageWalk) walk(id uint64, dir string) error {
+	if len(w.ancestors) > maxRangedDepth || w.ancestors[id] {
+		return fmt.Errorf("APFS directory cycle or depth limit")
 	}
-	return atomicfile.WriteRoot(root, name, perm, func(output *os.File) error {
-		// WriteRoot applies the umask to a new file and keeps the bits of an
-		// existing one; the image's bits win in both cases.
-		if err := output.Chmod(perm); err != nil {
+	w.ancestors[id] = true
+	defer delete(w.ancestors, id)
+	entries, err := w.image.ReadDir(id)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Name == "." || !filepath.IsLocal(entry.Name) || filepath.Base(entry.Name) != entry.Name {
+			return fmt.Errorf("invalid image entry %q in %q", entry.Name, dir)
+		}
+		if err := w.visit(entry, path.Join(dir, entry.Name)); err != nil {
 			return err
 		}
-		// A large buffer lets contiguous extents reach the range reader as single
-		// requests. The wrapper hides os.File's ReadFrom, which copies in 32 KiB steps.
-		buffer := make([]byte, max(1, min(size, rangedCopyBuffer)))
-		written, err := io.CopyBuffer(struct{ io.Writer }{output}, in, buffer)
-		if err == nil && written != size {
-			err = io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+func (w *imageWalk) visit(entry explore.ImageEntry, name string) error {
+	switch entry.Kind {
+	case explore.Folder:
+		if w.matcher.directory(name) {
+			return w.walk(entry.ID, name)
 		}
-		return err
-	})
+	case explore.File:
+		if w.pattern.MatchString(name) || w.pattern.MatchString("/"+name) {
+			return w.copyFile(entry.ID, name)
+		}
+	case explore.Link:
+		// Mounted searches match the resolved path, which the walk visits
+		// directly. Ranged searches also omit the alias.
+	}
+	return nil
+}
+
+func (w *imageWalk) copyFile(id uint64, name string) error {
+	stat, err := w.image.Stat(id)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", name, err)
+	}
+	if !stat.Mode.IsRegular() {
+		return nil
+	}
+	file, size, err := w.image.Open(id)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", name, err)
+	}
+	if w.root == nil {
+		if err := w.openRoot(); err != nil {
+			return err
+		}
+	}
+	in := io.NewSectionReader(file, 0, size)
+	if err := explore.WriteFile(w.root, name, stat.Mode, size, in); err != nil {
+		return fmt.Errorf("copy %s: %w", name, err)
+	}
+	w.artifacts = append(w.artifacts, filepath.Join(w.dest, filepath.FromSlash(name)))
+	return nil
 }

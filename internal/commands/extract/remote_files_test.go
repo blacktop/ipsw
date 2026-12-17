@@ -19,6 +19,7 @@ import (
 
 	"github.com/blacktop/go-apfs/types"
 	gplist "github.com/blacktop/go-plist"
+	"github.com/blacktop/ipsw/internal/explore"
 	"github.com/blacktop/ipsw/pkg/aea"
 	"github.com/blacktop/ipsw/pkg/plist"
 )
@@ -230,7 +231,11 @@ func TestRangedRemoteFilesystem(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := extractRemoteDMGRanged(config, zr, "system.dmg", filepath.Dir(paths[0]), "", regexp.MustCompile(`fixture`)); err != nil {
+			search := dmgSearch{
+				config: config, archive: zr, dest: filepath.Dir(paths[0]),
+				pattern: regexp.MustCompile(`fixture`),
+			}
+			if _, err := search.extract("system.dmg"); err != nil {
 				t.Fatal(err)
 			}
 			got, _ = os.ReadFile(outside)
@@ -239,7 +244,7 @@ func TestRangedRemoteFilesystem(t *testing.T) {
 			}
 			// A rerun restores the image's permission bits on an existing output.
 			os.Chmod(paths[0], 0600)
-			if _, err := extractRemoteDMGRanged(config, zr, "system.dmg", filepath.Dir(paths[0]), "", regexp.MustCompile(`fixture`)); err != nil {
+			if _, err := search.extract("system.dmg"); err != nil {
 				t.Fatal(err)
 			}
 			if info, err := os.Lstat(paths[0]); err != nil || info.Mode() != 0755 {
@@ -266,7 +271,11 @@ func TestRangedRejectsDeflatedDMG(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := extractRemoteDMGRanged(&Config{URL: server.URL}, zr, "system.dmg", t.TempDir(), "", regexp.MustCompile(".*"))
+	search := dmgSearch{
+		config: &Config{URL: server.URL, Ranged: true}, archive: zr,
+		dest: t.TempDir(), pattern: regexp.MustCompile(".*"),
+	}
+	out, err := search.extract("system.dmg")
 	if len(out) != 0 || err == nil || !strings.Contains(err.Error(), "run without --ranged or --ranged-dmg") {
 		t.Fatalf("unexpected fallback or error: %v %v", out, err)
 	}
@@ -291,7 +300,10 @@ func TestRangedRejectsStoredSizeMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	pattern := regexp.MustCompile(".*")
-	_, err = extractRemoteDMGRanged(&Config{}, zr, "system.dmg", t.TempDir(), "", pattern)
+	search := dmgSearch{
+		config: &Config{Ranged: true}, archive: zr, dest: t.TempDir(), pattern: pattern,
+	}
+	_, err = search.extract("system.dmg")
 	if err == nil || !strings.Contains(err.Error(), "4 stored and 5 uncompressed bytes") {
 		t.Fatalf("size mismatch not reported: %v", err)
 	}
@@ -300,14 +312,16 @@ func TestRangedRejectsStoredSizeMismatch(t *testing.T) {
 func TestAPFSPartition(t *testing.T) {
 	le := binary.LittleEndian
 	image := make([]byte, 64*512)
-	if source, size, err := APFSPartition(bytes.NewReader(image), int64(len(image))); err != nil || size != int64(len(image)) || source == nil {
+	source, size, err := explore.APFSPartition(bytes.NewReader(image), int64(len(image)))
+	if err != nil || size != int64(len(image)) || source == nil {
 		t.Fatalf("naked container: %d %v", size, err)
 	}
 	copy(image[512:], "EFI PART")
 	le.PutUint64(image[512+72:], 2)   // entries start LBA
 	le.PutUint32(image[512+80:], 4)   // entry count
 	le.PutUint32(image[512+84:], 128) // entry size
-	if _, _, err := APFSPartition(bytes.NewReader(image), int64(len(image))); err == nil || !strings.Contains(err.Error(), "no APFS partition") {
+	_, _, err = explore.APFSPartition(bytes.NewReader(image), int64(len(image)))
+	if err == nil || !strings.Contains(err.Error(), "no APFS partition") {
 		t.Fatalf("empty table: %v", err)
 	}
 	entry := image[2*512+128:] // second entry; the first stays unused
@@ -315,7 +329,7 @@ func TestAPFSPartition(t *testing.T) {
 	le.PutUint64(entry[32:], 8)
 	le.PutUint64(entry[40:], 15)
 	copy(image[8*512:], "partition")
-	source, size, err := APFSPartition(bytes.NewReader(image), int64(len(image)))
+	source, size, err = explore.APFSPartition(bytes.NewReader(image), int64(len(image)))
 	if err != nil || size != 8*512 {
 		t.Fatalf("partition: %d %v", size, err)
 	}
@@ -324,7 +338,7 @@ func TestAPFSPartition(t *testing.T) {
 		t.Fatalf("partition data: %q %v", got, err)
 	}
 	le.PutUint64(entry[40:], 64) // ends past the image
-	if _, _, err := APFSPartition(bytes.NewReader(image), int64(len(image))); err == nil {
+	if _, _, err := explore.APFSPartition(bytes.NewReader(image), int64(len(image))); err == nil {
 		t.Fatal("accepted out-of-bounds partition")
 	}
 }

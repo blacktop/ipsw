@@ -1,15 +1,18 @@
 package explore
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"time"
 
 	apfs "github.com/blacktop/go-apfs"
 	"github.com/blacktop/go-apfs/pkg/disk/dmg"
+	"github.com/blacktop/go-apfs/pkg/disk/gpt"
 	"github.com/blacktop/go-apfs/types"
-	"github.com/blacktop/ipsw/internal/commands/extract"
 )
 
 // Image is the file system of a disk image, read in place. Its files and
@@ -110,6 +113,9 @@ var imageReader ImageReader
 // RegisterImageReader makes r the reader for disk images.
 func RegisterImageReader(r ImageReader) { imageReader = r }
 
+// RegisteredImageReader returns the configured disk image reader, or nil.
+func RegisteredImageReader() ImageReader { return imageReader }
+
 // FileMode converts a Unix mode, file type and permission bits, to Go's.
 func FileMode(unix uint32) fs.FileMode {
 	mode := fs.FileMode(unix & 0o777)
@@ -156,7 +162,7 @@ func (s *Session) image(format string, content *Content, key []byte) (Dir, strin
 	case format == formatDMG:
 		image, err = openDMG(content)
 	default:
-		image, err = openAPFS(content, content.Size)
+		image, err = OpenAPFS(content, content.Size)
 	}
 	if err != nil {
 		return nil, "", err
@@ -180,11 +186,12 @@ func openDMG(content *Content) (Image, error) {
 	}
 	// Reads are relative to the image's APFS partition; the whole-image
 	// size is an upper bound that the APFS reader clamps.
-	return openAPFS(image, int64(image.GetSize()))
+	return OpenAPFS(image, int64(image.GetSize()))
 }
 
-func openAPFS(source io.ReaderAt, size int64) (Image, error) {
-	source, size, err := extract.APFSPartition(source, size)
+// OpenAPFS opens an APFS container, optionally inside a partition table.
+func OpenAPFS(source io.ReaderAt, size int64) (Image, error) {
+	source, size, err := APFSPartition(source, size)
 	if err != nil {
 		return nil, err
 	}
@@ -230,3 +237,42 @@ func (a apfsImage) Open(id uint64) (io.ReaderAt, int64, error) {
 }
 
 func (apfsImage) Close() error { return nil }
+
+// APFSPartition narrows a GPT image to its APFS partition; a naked APFS
+// container is returned unchanged.
+func APFSPartition(source io.ReaderAt, size int64) (io.ReaderAt, int64, error) {
+	var header gpt.Header
+	sector := io.NewSectionReader(source, gpt.SectorSize, gpt.SectorSize)
+	if err := binary.Read(sector, binary.LittleEndian, &header); err != nil {
+		return nil, 0, err
+	}
+	if string(header.Signature[:]) != gpt.Signature {
+		return source, size, nil
+	}
+	sectors := uint64(size / gpt.SectorSize)
+	tableSize := uint64(header.EntriesCount) * uint64(header.EntriesSize)
+	if header.EntriesStart > sectors || header.EntriesCount > 4096 ||
+		header.EntriesSize < 128 || header.EntriesSize > 4096 ||
+		tableSize > uint64(size)-header.EntriesStart*gpt.SectorSize {
+		return nil, 0, fmt.Errorf("unsupported GPT table")
+	}
+	table := make([]byte, tableSize)
+	if _, err := source.ReadAt(table, int64(header.EntriesStart*gpt.SectorSize)); err != nil {
+		return nil, 0, err
+	}
+	for ; len(table) > 0; table = table[header.EntriesSize:] {
+		var partition gpt.Partition
+		if err := binary.Read(bytes.NewReader(table), binary.LittleEndian, &partition); err != nil {
+			return nil, 0, err
+		}
+		if partition.Type.String() != gpt.Apple_APFS {
+			continue
+		}
+		if partition.StartingLBA > partition.EndingLBA || partition.EndingLBA >= sectors {
+			return nil, 0, fmt.Errorf("invalid APFS GPT partition")
+		}
+		size = int64((partition.EndingLBA - partition.StartingLBA + 1) * gpt.SectorSize)
+		return io.NewSectionReader(source, int64(partition.StartingLBA*gpt.SectorSize), size), size, nil
+	}
+	return nil, 0, fmt.Errorf("no APFS partition in GPT")
+}

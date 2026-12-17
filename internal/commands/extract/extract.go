@@ -1658,45 +1658,31 @@ func Search(c *Config, tempDirectory ...string) ([]string, error) {
 		if len(tempDirectory) > 0 {
 			destPath = tempDirectory[0]
 		}
-		zr, err := zip.OpenReader(c.IPSW)
+		archive, err := os.Open(c.IPSW)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open IPSW: %v", err)
 		}
-		defer zr.Close()
+		defer archive.Close()
+		stat, err := archive.Stat()
+		if err != nil {
+			return nil, err
+		}
+		local := io.NewSectionReader(archive, 0, stat.Size())
+		zr, err := zip.NewReader(local, local.Size())
+		if err != nil {
+			return nil, fmt.Errorf("failed to open IPSW: %v", err)
+		}
 		out, err := utils.SearchZip(zr.File, re, destPath, c.Flatten, false)
 		if err != nil && !c.DMGs {
 			return nil, fmt.Errorf("failed to extract files matching pattern from ZIP: %v", err)
 		}
 		artifacts = append(artifacts, out...)
-		if c.DMGs { // SEARCH THE DMGs
-			dmgOpts := dmgExtractOptions{pattern: re, pemDB: c.PemDB, keys: c.wikiKeys}
-			if appOS, err := i.GetAppOsDmg(); err == nil {
-				out, err := extractFromDMG(c.IPSW, appOS, destPath, dmgOpts)
-				artifacts = append(artifacts, out...)
-				if err != nil {
-					return artifacts, fmt.Errorf("failed to extract files from AppOS %s: %w", appOS, err)
-				}
-			}
-			if systemOS, err := i.GetSystemOsDmg(); err == nil {
-				out, err := extractFromDMG(c.IPSW, systemOS, destPath, dmgOpts)
-				artifacts = append(artifacts, out...)
-				if err != nil {
-					return artifacts, fmt.Errorf("failed to extract files from SystemOS %s: %w", systemOS, err)
-				}
-			}
-			if fsOS, err := i.GetFileSystemOsDmg(); err == nil {
-				out, err := extractFromDMG(c.IPSW, fsOS, destPath, dmgOpts)
-				artifacts = append(artifacts, out...)
-				if err != nil {
-					return artifacts, fmt.Errorf("failed to extract files from filesystem %s: %w", fsOS, err)
-				}
-			}
-			if excOS, err := i.GetExclaveOSDmg(); err == nil {
-				out, err := extractFromDMG(c.IPSW, excOS, destPath, dmgOpts)
-				artifacts = append(artifacts, out...)
-				if err != nil {
-					return artifacts, fmt.Errorf("failed to extract files from ExclaveOS %s: %w", excOS, err)
-				}
+		if c.DMGs {
+			search := dmgSearch{config: c, archive: zr, local: local, dest: destPath, pattern: re}
+			out, err := search.all(i)
+			artifacts = append(artifacts, out...)
+			if err != nil {
+				return artifacts, err
 			}
 		}
 		// Decrypt extracted IM4P files if wiki keys are available
@@ -1737,8 +1723,8 @@ func Search(c *Config, tempDirectory ...string) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			out, err := extractRemoteDMGRanged(c, zr, name, destPath, c.PemDB, re)
-			return append(artifacts, out...), err
+			search := dmgSearch{config: c, archive: zr, dest: destPath, pattern: re}
+			return search.extract(name)
 		}
 		zr, err = tuneRemoteZipReader(c, zr, matchingZipFiles(zr.File, re))
 		if err != nil {
@@ -1749,34 +1735,12 @@ func Search(c *Config, tempDirectory ...string) ([]string, error) {
 			return nil, fmt.Errorf("failed to extract files matching pattern '%s' in remote IPSW: %v", c.Pattern, err)
 		}
 		artifacts = append(artifacts, out...)
-		if c.DMGs { // SEARCH THE DMGs
-			if appOS, err := i.GetAppOsDmg(); err == nil {
-				out, err := extractRemoteDMG(c, zr, appOS, destPath, c.PemDB, re)
-				artifacts = append(artifacts, out...)
-				if err != nil {
-					return artifacts, fmt.Errorf("failed to extract files from AppOS %s: %w", appOS, err)
-				}
-			}
-			if systemOS, err := i.GetSystemOsDmg(); err == nil {
-				out, err := extractRemoteDMG(c, zr, systemOS, destPath, c.PemDB, re)
-				artifacts = append(artifacts, out...)
-				if err != nil {
-					return artifacts, fmt.Errorf("failed to extract files from SystemOS %s: %w", systemOS, err)
-				}
-			}
-			if fsOS, err := i.GetFileSystemOsDmg(); err == nil {
-				out, err := extractRemoteDMG(c, zr, fsOS, destPath, c.PemDB, re)
-				artifacts = append(artifacts, out...)
-				if err != nil {
-					return artifacts, fmt.Errorf("failed to extract files from filesystem %s: %w", fsOS, err)
-				}
-			}
-			if excOS, err := i.GetExclaveOSDmg(); err == nil {
-				out, err := extractRemoteDMG(c, zr, excOS, destPath, c.PemDB, re)
-				artifacts = append(artifacts, out...)
-				if err != nil {
-					return artifacts, fmt.Errorf("failed to extract files from ExclaveOS %s: %w", excOS, err)
-				}
+		if c.DMGs {
+			search := dmgSearch{config: c, archive: zr, dest: destPath, pattern: re}
+			out, err := search.all(i)
+			artifacts = append(artifacts, out...)
+			if err != nil {
+				return artifacts, err
 			}
 		}
 		// Decrypt extracted IM4P files if wiki keys are available
