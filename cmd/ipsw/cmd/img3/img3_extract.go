@@ -302,6 +302,10 @@ var img3ExtractCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("failed to get data tag from img3 file %s: %v", infile, err)
 		}
+		if _, err := img3File.GetKBagTag(); err == nil {
+			log.Warn("Extracting encrypted IMG3 payload: " +
+				"decrypt it with --iv-key, --iv and --key, or --lookup")
+		}
 
 		if err := os.WriteFile(outputFile, payloadData, 0644); err != nil {
 			return fmt.Errorf("failed to write payload data to %s: %v", outputFile, err)
