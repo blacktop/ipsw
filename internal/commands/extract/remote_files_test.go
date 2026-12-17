@@ -267,7 +267,7 @@ func TestRangedRejectsDeflatedDMG(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, err := extractRemoteDMGRanged(&Config{URL: server.URL}, zr, "system.dmg", t.TempDir(), "", regexp.MustCompile(".*"))
-	if len(out) != 0 || err == nil || !strings.Contains(err.Error(), "stored ZIP member") {
+	if len(out) != 0 || err == nil || !strings.Contains(err.Error(), "run without --ranged or --ranged-dmg") {
 		t.Fatalf("unexpected fallback or error: %v %v", out, err)
 	}
 }
