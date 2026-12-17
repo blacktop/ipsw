@@ -2,8 +2,10 @@
 
 package ridiff
 
-import "fmt"
+import "errors"
 
-func platformPatch(input, patch, output string, verbose uint32) error {
-	return fmt.Errorf("RawImagePatch: only supported on darwin")
+// RawImagePatch rebuilds an APFS image at output from patch and an optional input image.
+func RawImagePatch(input, patch, output string, verbose uint32) error {
+	err := errors.New("RawImagePatch: only supported on darwin")
+	return fallbackPatch(input, patch, output, verbose, err)
 }

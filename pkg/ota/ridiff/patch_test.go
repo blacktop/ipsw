@@ -4,45 +4,62 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/blacktop/ipsw/pkg/ota/lzraven"
 )
 
-func TestRawImagePatch(t *testing.T) {
+func TestFallbackPatch(t *testing.T) {
 	t.Cleanup(func() { RegisterPatcher(nil) })
-	for _, want := range []error{nil, fs.ErrPermission} {
-		calls := 0
-		RegisterPatcher(func(input, patch, output string, verbose uint32) error {
-			calls++
-			if input != "base" || patch != "patch" || output != "image" || verbose != 1 {
-				t.Fatalf("unexpected arguments: %q %q %q %d", input, patch, output, verbose)
+	unavailable := errors.New("platform unavailable")
+	for _, tc := range []struct {
+		name   string
+		result error
+		want   error
+	}{
+		{"success", nil, nil},
+		{"failure", fs.ErrPermission, fs.ErrPermission},
+		{"unsupported", fmt.Errorf("unsupported variant: %w", ErrUnsupported), unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			RegisterPatcher(func(input, patch, output string, verbose uint32) error {
+				calls++
+				if input != "base" || patch != "patch" || output != "image" || verbose != 1 {
+					t.Fatalf("unexpected arguments: %q %q %q %d", input, patch, output, verbose)
+				}
+				return tc.result
+			})
+			err := fallbackPatch("base", "patch", "image", 1, unavailable)
+			if calls != 1 || !errors.Is(err, tc.want) {
+				t.Fatalf("got %d calls, %v; want one call, %v", calls, err, tc.want)
 			}
-			return want
 		})
-		err := RawImagePatch("base", "patch", "image", 1)
-		if calls != 1 || !errors.Is(err, want) {
-			t.Fatalf("got %d calls, %v; want one call, %v", calls, err, want)
-		}
 	}
 }
 
-func TestRawImagePatchFallback(t *testing.T) {
+func TestRawImagePatchWithoutPlatformSupport(t *testing.T) {
 	t.Cleanup(func() { RegisterPatcher(nil) })
-	missing := filepath.Join(t.TempDir(), "missing")
-	RegisterPatcher(nil)
-	want := RawImagePatch("", missing, "image", 0)
-	if !errors.Is(want, fs.ErrNotExist) &&
-		(want == nil || want.Error() != "RawImagePatch: only supported on darwin") {
-		t.Fatalf("unexpected platform error: %v", want)
+	dir := t.TempDir()
+	t.Setenv("PATH", dir) // No host decoder for this format.
+	patch := filepath.Join(dir, "patch")
+	if err := os.WriteFile(patch, []byte("RIDIFF10pbzm"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
-	calls := 0
-	RegisterPatcher(func(input, patch, output string, verbose uint32) error {
-		calls++
-		return fmt.Errorf("unsupported variant: %w", ErrUnsupported)
+	RegisterPatcher(nil)
+	err := RawImagePatch("", patch, "image", 0)
+	if !errors.Is(err, lzraven.ErrUnsupported) &&
+		(err == nil || err.Error() != "RawImagePatch: only supported on darwin") {
+		t.Fatalf("unexpected platform error: %v", err)
+	}
+
+	RegisterPatcher(func(input, path, output string, verbose uint32) error {
+		return fs.ErrPermission
 	})
-	err := RawImagePatch("", missing, "image", 0)
-	if calls != 1 || err == nil || err.Error() != want.Error() {
-		t.Fatalf("got %d calls, %v; want one call followed by %v", calls, err, want)
+	if err := RawImagePatch("", patch, "image", 0); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("expected fallback error, got %v", err)
 	}
 }

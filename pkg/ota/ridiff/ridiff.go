@@ -3,7 +3,7 @@
 package ridiff
 
 /*
-#include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <dlfcn.h>
 
@@ -21,20 +21,20 @@ typedef struct
 
 typedef int32_t RawImagePatch(RawImage *);
 
-int ParseRawImage(char *input, char *output, char *patch, uint32_t verbose);
+enum { PatchOK, PatchUnavailable, CloseFailed };
 
-int ParseRawImage(char *input, char *output, char *patch, uint32_t verbose) {
-	void *handle = dlopen("/usr/lib/libParallelCompression.dylib", RTLD_LAZY);
-	if (!handle) {
-		fprintf(stderr, "%s\n", dlerror());
-		return 1;
-	}
+static int ParseRawImage(char *input, char *output, char *patch,
+                         uint32_t verbose, int32_t *result) {
+    void *handle = dlopen("/usr/lib/libParallelCompression.dylib", RTLD_LAZY);
+    if (!handle) {
+        return PatchUnavailable;
+    }
 
-	RawImagePatch *RawImagePatch = dlsym(handle, "RawImagePatch");
-	if (!RawImagePatch) {
-		fprintf(stderr, "%s\n", dlerror());
-		return 1;
-	}
+    RawImagePatch *apply = dlsym(handle, "RawImagePatch");
+    if (!apply) {
+        dlclose(handle);
+        return PatchUnavailable;
+    }
 
     RawImage ri = {
         .unknown1 = 0,
@@ -47,18 +47,8 @@ int ParseRawImage(char *input, char *output, char *patch, uint32_t verbose) {
         .verbose = verbose,
     };
 
-	int32_t ret = RawImagePatch(&ri);
-	if (ret != 0) {
-		fprintf(stderr, "RawImagePatch returned %d\n", ret);
-		return ret;
-	}
-
-	if (dlclose(handle) != 0) {
-		fprintf(stderr, "dlclose failed: %s\n", dlerror());
-		return 1;
-	}
-
-	return 0;
+    *result = apply(&ri);
+    return dlclose(handle) == 0 ? PatchOK : CloseFailed;
 }
 */
 import "C"
@@ -70,10 +60,15 @@ import (
 	"github.com/blacktop/ipsw/pkg/ota/lzraven"
 )
 
-func platformPatch(input, patch, output string, verbose uint32) error {
+// RawImagePatch rebuilds an APFS image at output from patch and an optional input image.
+// It uses a registered patcher only when the system cannot apply this format.
+func RawImagePatch(input, patch, output string, verbose uint32) error {
 	// Hosts without LZRaven were reported to segfault inside
 	// libParallelCompression on such a patch, so refuse it before calling in.
 	if err := lzraven.CheckRIDIFF(patch); err != nil {
+		if errors.Is(err, lzraven.ErrUnsupported) {
+			return fallbackPatch(input, patch, output, verbose, err)
+		}
 		return err
 	}
 
@@ -86,10 +81,18 @@ func platformPatch(input, patch, output string, verbose uint32) error {
 	o := C.CString(output)
 	defer C.free(unsafe.Pointer(o))
 
-	ret := C.ParseRawImage(i, o, p, C.uint32_t(verbose))
-	if ret != 0 {
-		return fmt.Errorf("error parsing raw image: %v", errors.New(C.GoString(C.dlerror())))
+	// Once patching has started, even a failure may have changed output.
+	var result C.int32_t
+	status := C.ParseRawImage(i, o, p, C.uint32_t(verbose), &result)
+	if status == C.PatchUnavailable {
+		err := errors.New("system raw image patcher unavailable")
+		return fallbackPatch(input, patch, output, verbose, err)
 	}
-
+	if result != 0 {
+		return fmt.Errorf("RawImagePatch failed for %q with status %d", patch, result)
+	}
+	if status == C.CloseFailed {
+		return errors.New("failed to close system raw image patcher")
+	}
 	return nil
 }
