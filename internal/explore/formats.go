@@ -29,6 +29,9 @@ const (
 	formatAEA     = "AEA"
 	formatDMG     = "DMG"
 	formatAPFS    = "APFS"
+	formatGPT     = "GPT"
+	formatHFSPlus = "HFS+"
+	formatHFSX    = "HFSX"
 	formatPKG     = "PKG"
 	formatOTA     = "OTA"
 	formatPayload = "PAYLOAD"
@@ -72,7 +75,11 @@ func probe(r io.ReaderAt, offset, size int64) ([]byte, error) {
 // sniff names a file's format from its content, or returns "" when it is not
 // one this package opens.
 func sniff(content *Content, name string) (string, error) {
-	head, err := probe(content, 0, 512+int64(len("EFI PART")))
+	size := 512 + len("EFI PART")
+	if imageReader != nil {
+		size = 1024 + len("H+")
+	}
+	head, err := probe(content, 0, int64(size))
 	if err != nil {
 		return "", err
 	}
@@ -88,6 +95,15 @@ func sniff(content *Content, name string) (string, error) {
 		}
 		if string(footer) == "koly" {
 			return formatDMG, nil
+		}
+	}
+	// A DMG's compressed data can also contain a two-byte volume signature.
+	if len(head) >= 1026 {
+		switch string(head[1024:1026]) {
+		case "H+":
+			return formatHFSPlus, nil
+		case "HX":
+			return formatHFSX, nil
 		}
 	}
 	return "", nil
@@ -114,13 +130,26 @@ func headerFormat(head []byte, name string) string {
 			return formatPayload
 		}
 		return formatOTA
-	case at(32, "NXSB"), at(512, "EFI PART"):
+	case at(32, "NXSB"):
+		return formatAPFS
+	case at(512, "EFI PART"):
+		if imageReader != nil {
+			return formatGPT
+		}
 		return formatAPFS
 	}
 	if ok, _ := magic.IsMachOData(head); ok {
 		return formatMachO
 	}
 	return ""
+}
+
+func isImage(format string) bool {
+	switch format {
+	case formatDMG, formatAPFS, formatGPT, formatHFSPlus, formatHFSX:
+		return true
+	}
+	return false
 }
 
 // open opens content as what it holds: the root folder of an archive, or a
@@ -150,7 +179,7 @@ func (s *Session) open(name string, content *Content) (Entered, error) {
 			if err != nil {
 				return Entered{}, err
 			}
-			if imageFormat == formatDMG || imageFormat == formatAPFS {
+			if isImage(imageFormat) {
 				dir, innerFormat, err := s.image(imageFormat, content, key)
 				return Entered{Dir: dir, Format: format + " › " + innerFormat}, err
 			}
@@ -174,6 +203,9 @@ func (s *Session) open(name string, content *Content) (Entered, error) {
 // archive opens content as the root folder of an archive of the given
 // format. It returns the format with what a disk image holds added to it.
 func (s *Session) archive(format string, content *Content) (dir Dir, _ string, err error) {
+	if isImage(format) {
+		return s.image(format, content, nil)
+	}
 	switch format {
 	case formatZIP:
 		zr, err := zip.NewReader(content, content.Size)
@@ -181,8 +213,6 @@ func (s *Session) archive(format string, content *Content) (dir Dir, _ string, e
 			return nil, "", err
 		}
 		return newZipDir(s, zr, content), format, nil
-	case formatDMG, formatAPFS:
-		return s.image(format, content, nil)
 	case formatPKG:
 		dir, err = newPkgDir(s, content)
 	case formatOTA:

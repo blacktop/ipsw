@@ -101,9 +101,8 @@ type ImageInfo struct {
 	ModTime time.Time // zero when not known
 }
 
-// ImageReader opens the file system of a disk image: an APFS container, bare
-// or in a partition table, or a DMG that holds one. With a key, source is the
-// AEA archive of such an image.
+// ImageReader opens a file system in a raw image, partition table or DMG.
+// With a key, source is the AEA archive of such an image.
 type ImageReader interface {
 	OpenImage(source io.ReaderAt, size int64, key []byte) (image Image, root uint64, err error)
 }
@@ -148,8 +147,7 @@ func FileMode(unix uint32) fs.FileMode {
 	return mode
 }
 
-// image opens the file system of content, a DMG or an APFS container as
-// format says, or the AEA archive of one when key is set.
+// image opens the file system of content, unwrapping AEA when key is set.
 func (s *Session) image(format string, content *Content, key []byte) (Dir, string, error) {
 	var (
 		image Image
@@ -161,6 +159,7 @@ func (s *Session) image(format string, content *Content, key []byte) (Dir, strin
 		image, root, err = imageReader.OpenImage(content, content.Size, key)
 	case format == formatDMG:
 		image, err = openDMG(content)
+		format += " › " + formatAPFS
 	default:
 		image, err = OpenAPFS(content, content.Size)
 	}
@@ -168,9 +167,6 @@ func (s *Session) image(format string, content *Content, key []byte) (Dir, strin
 		return nil, "", err
 	}
 	s.closers = append(s.closers, image)
-	if format == formatDMG {
-		format += " › " + formatAPFS
-	}
 	return &imageDir{image: image, id: root}, format, nil
 }
 

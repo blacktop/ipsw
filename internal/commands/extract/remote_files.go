@@ -281,7 +281,7 @@ func (d *imageNode) child(entry explore.ImageEntry) (*imageNode, error) {
 		for p := d; p != nil; p = p.parent {
 			depth++
 			if depth > maxRangedDepth || p.entry.ID == entry.ID {
-				return nil, fmt.Errorf("APFS directory cycle or depth limit")
+				return nil, fmt.Errorf("disk image directory cycle or depth limit")
 			}
 		}
 	}

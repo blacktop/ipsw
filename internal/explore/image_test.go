@@ -201,3 +201,39 @@ func TestSessionCacheReader(t *testing.T) {
 		t.Fatal("CacheImages of a file that is not a cache succeeded")
 	}
 }
+
+func TestImageFormats(t *testing.T) {
+	previous := RegisteredImageReader()
+	t.Cleanup(func() { RegisterImageReader(previous) })
+
+	for _, tc := range []struct {
+		name                     string
+		offset                   int
+		magic, plain, registered string
+	}{
+		{"raw APFS", 32, "NXSB", "APFS", "APFS"},
+		{"raw HFS+", 1024, "H+", "", "HFS+"},
+		{"raw HFSX", 1024, "HX", "", "HFSX"},
+		{"partition table", 512, "EFI PART", "APFS", "GPT"},
+		{"disk image", 4096 - 512, "koly", "DMG", "DMG"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := make([]byte, 4096)
+			copy(data[tc.offset:], tc.magic)
+			content := &Content{ReaderAt: bytes.NewReader(data), Size: int64(len(data))}
+			RegisterImageReader(nil)
+			if got, err := sniff(content, "disk"); err != nil || got != tc.plain {
+				t.Fatalf("default format = %q, %v, want %q", got, err, tc.plain)
+			}
+
+			fake := &fakeImage{}
+			RegisterImageReader(fake)
+			s := new(Session)
+			defer s.Close()
+			opened, err := s.open("disk", content)
+			if err != nil || opened.Format != tc.registered || !bytes.Equal(fake.image, data) {
+				t.Fatalf("open = %q, %v, want %q and original image", opened.Format, err, tc.registered)
+			}
+		})
+	}
+}
