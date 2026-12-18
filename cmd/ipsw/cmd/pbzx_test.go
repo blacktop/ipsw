@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -177,5 +178,33 @@ func TestPBZXWriteFailure(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
 		t.Fatalf("failed extraction left unexpected files: %v, %v", entries, err)
+	}
+}
+
+func TestPBZCommandRegistration(t *testing.T) {
+	prev := pbzx.RegisteredDecoder()
+	t.Cleanup(func() { pbzx.RegisterDecoder(prev) })
+	input := filepath.Join(t.TempDir(), "payload")
+	data := pbzxTestSource("stored")
+	copy(data, "pbzz")
+	if err := os.WriteFile(input, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	pbzx.RegisterDecoder(nil)
+	if err := pbzxCmd.RunE(cmd, []string{input}); err == nil {
+		t.Fatal("default command accepted pbzz")
+	}
+	pbzx.RegisterDecoder(func(_ context.Context, r io.Reader, w io.Writer, _ int) error {
+		_, err := io.Copy(w, r)
+		return err
+	})
+	if err := pbzxCmd.RunE(cmd, []string{input}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(input + ".extracted")
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("decoder received %q, err %v", got, err)
 	}
 }

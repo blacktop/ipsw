@@ -53,10 +53,13 @@ var pbzxCmd = &cobra.Command{
 
 		infile := filepath.Clean(args[0])
 
-		if isPBZX, err := magic.IsPBZX(infile); err != nil {
-			return err
-		} else if !isPBZX {
-			return fmt.Errorf("file is not a pbzx file")
+		// A registered decoder checks the stream header and may accept other PBZ formats.
+		if pbzx.RegisteredDecoder() == nil {
+			if isPBZX, err := magic.IsPBZX(infile); err != nil {
+				return err
+			} else if !isPBZX {
+				return fmt.Errorf("file is not a pbzx file")
+			}
 		}
 
 		f, err := os.Open(infile)
