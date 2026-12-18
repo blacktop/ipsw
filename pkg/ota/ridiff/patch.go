@@ -11,10 +11,11 @@ type Patcher func(input, patch, output string, verbose uint32) error
 
 var patcher Patcher
 
-// RegisterPatcher sets the fallback patcher during initialization.
+// RegisterPatcher sets the first patcher tried by RawImagePatch during initialization.
+// A nil patcher or ErrUnsupported leaves the patch to the system where available.
 func RegisterPatcher(p Patcher) { patcher = p }
 
-// If neither patcher can handle the patch, preserve the platform diagnostic.
+// On platforms without a system patcher, preserve the platform diagnostic.
 func fallbackPatch(input, patch, output string, verbose uint32, unavailable error) error {
 	if patcher != nil {
 		err := patcher(input, patch, output, verbose)

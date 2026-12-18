@@ -61,14 +61,23 @@ import (
 )
 
 // RawImagePatch rebuilds an APFS image at output from patch and an optional input image.
-// It uses a registered patcher only when the system cannot apply this format.
 func RawImagePatch(input, patch, output string, verbose uint32) error {
+	if patcher != nil {
+		err := patcher(input, patch, output, verbose)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, ErrUnsupported) {
+			return fmt.Errorf("apply raw image patch %q: %w", patch, err)
+		}
+	}
+	return systemPatch(input, patch, output, verbose)
+}
+
+func systemPatch(input, patch, output string, verbose uint32) error {
 	// Hosts without LZRaven were reported to segfault inside
 	// libParallelCompression on such a patch, so refuse it before calling in.
 	if err := lzraven.CheckRIDIFF(patch); err != nil {
-		if errors.Is(err, lzraven.ErrUnsupported) {
-			return fallbackPatch(input, patch, output, verbose, err)
-		}
 		return err
 	}
 
@@ -85,8 +94,7 @@ func RawImagePatch(input, patch, output string, verbose uint32) error {
 	var result C.int32_t
 	status := C.ParseRawImage(i, o, p, C.uint32_t(verbose), &result)
 	if status == C.PatchUnavailable {
-		err := errors.New("system raw image patcher unavailable")
-		return fallbackPatch(input, patch, output, verbose, err)
+		return errors.New("system raw image patcher unavailable")
 	}
 	if result != 0 {
 		return fmt.Errorf("RawImagePatch failed for %q with status %d", patch, result)

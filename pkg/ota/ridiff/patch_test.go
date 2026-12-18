@@ -11,30 +11,28 @@ import (
 	"github.com/blacktop/ipsw/pkg/ota/lzraven"
 )
 
-func TestFallbackPatch(t *testing.T) {
+func TestRawImagePatchRegistered(t *testing.T) {
 	t.Cleanup(func() { RegisterPatcher(nil) })
-	unavailable := errors.New("platform unavailable")
+	patchPath := filepath.Join(t.TempDir(), "missing")
 	for _, tc := range []struct {
 		name   string
 		result error
-		want   error
 	}{
-		{"success", nil, nil},
-		{"failure", fs.ErrPermission, fs.ErrPermission},
-		{"unsupported", fmt.Errorf("unsupported variant: %w", ErrUnsupported), unavailable},
+		{"success", nil},
+		{"failure", fs.ErrPermission},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
 			RegisterPatcher(func(input, patch, output string, verbose uint32) error {
 				calls++
-				if input != "base" || patch != "patch" || output != "image" || verbose != 1 {
+				if input != "base" || patch != patchPath || output != "image" || verbose != 1 {
 					t.Fatalf("unexpected arguments: %q %q %q %d", input, patch, output, verbose)
 				}
 				return tc.result
 			})
-			err := fallbackPatch("base", "patch", "image", 1, unavailable)
-			if calls != 1 || !errors.Is(err, tc.want) {
-				t.Fatalf("got %d calls, %v; want one call, %v", calls, err, tc.want)
+			err := RawImagePatch("base", patchPath, "image", 1)
+			if calls != 1 || !errors.Is(err, tc.result) {
+				t.Fatalf("got %d calls, %v; want one call, %v", calls, err, tc.result)
 			}
 		})
 	}
@@ -56,10 +54,13 @@ func TestRawImagePatchWithoutPlatformSupport(t *testing.T) {
 		t.Fatalf("unexpected platform error: %v", err)
 	}
 
+	calls := 0
 	RegisterPatcher(func(input, path, output string, verbose uint32) error {
-		return fs.ErrPermission
+		calls++
+		return fmt.Errorf("unsupported variant: %w", ErrUnsupported)
 	})
-	if err := RawImagePatch("", patch, "image", 0); !errors.Is(err, fs.ErrPermission) {
-		t.Fatalf("expected fallback error, got %v", err)
+	got := RawImagePatch("", patch, "image", 0)
+	if calls != 1 || got == nil || got.Error() != err.Error() {
+		t.Fatalf("got %d calls, %v; want one call and platform error %v", calls, got, err)
 	}
 }
