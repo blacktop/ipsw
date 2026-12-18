@@ -42,6 +42,7 @@ Download and Parse IPSWs (and SO much more)
 * [ipsw img3](/docs/cli/ipsw/img3)	 - Parse Img3
 * [ipsw img4](/docs/cli/ipsw/img4)	 - Parse and manipulate IMG4 files
 * [ipsw info](/docs/cli/ipsw/info)	 - Display IPSW/OTA Info
+* [ipsw kdk](/docs/cli/ipsw/kdk)	 - Work with Kernel Debug Kits
 * [ipsw kernel](/docs/cli/ipsw/kernel)	 - Parse kernelcache
 * [ipsw lsbom](/docs/cli/ipsw/lsbom)	 - List contents of a BOM file
 * [ipsw macho](/docs/cli/ipsw/macho)	 - Parse MachO
