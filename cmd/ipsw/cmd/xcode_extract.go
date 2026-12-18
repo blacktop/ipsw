@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"runtime"
 
 	"github.com/apex/log"
 	"github.com/blacktop/ipsw/pkg/aea"
@@ -123,7 +124,13 @@ func listXcodeArchive(reader ota.PayloadReader, in io.Reader, size int64,
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
+	// SIGPIPE can terminate the final copy without running deferred cleanup.
+	if runtime.GOOS == "windows" {
+		// CreateTemp opens Windows files without delete sharing.
+		defer os.Remove(tmp.Name())
+	} else if err := os.Remove(tmp.Name()); err != nil {
+		return errors.Join(fmt.Errorf("unlink temporary Xcode listing: %w", err), tmp.Close())
+	}
 	defer tmp.Close()
 	w := bufio.NewWriter(tmp)
 	err = reader.List(in, size, func(entry ota.PayloadEntry) error {

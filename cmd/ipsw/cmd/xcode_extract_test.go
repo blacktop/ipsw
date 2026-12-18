@@ -1,12 +1,16 @@
 package cmd
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/blacktop/ipsw/pkg/ota"
@@ -15,7 +19,8 @@ import (
 const xcodeTestData = "AEA1\x00\x00\x00\x00\x00\x00\x00\x00test"
 
 type fakeXcodeReader struct {
-	err error
+	err        error
+	extraPaths int
 }
 
 func (r fakeXcodeReader) List(in io.Reader, size int64, visit func(ota.PayloadEntry) error) error {
@@ -32,6 +37,12 @@ func (r fakeXcodeReader) List(in io.Reader, size int64, visit func(ota.PayloadEn
 		{Path: "Xcode.app/other/tool", Type: 'F'},
 	} {
 		if err := visit(e); err != nil {
+			return err
+		}
+	}
+	entry := ota.PayloadEntry{Path: strings.Repeat("x", 128), Type: 'F'}
+	for range r.extraPaths {
+		if err := visit(entry); err != nil {
 			return err
 		}
 	}
@@ -63,6 +74,11 @@ func useXcodeReader(t *testing.T, reader ota.PayloadReader) string {
 	previous := ota.RegisteredPayloadReader()
 	t.Cleanup(func() { ota.RegisterPayloadReader(previous) })
 	ota.RegisterPayloadReader(reader)
+	return writeXcodeTestArchive(t)
+}
+
+func writeXcodeTestArchive(t *testing.T) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "Xcode.aea")
 	if err := os.WriteFile(path, []byte(xcodeTestData), 0o600); err != nil {
 		t.Fatal(err)
@@ -186,6 +202,54 @@ func TestXcodeExtractListWriteError(t *testing.T) {
 	defer w.Close()
 	if err := runXcodeExtract(w, "-l", src); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("list write error = %v", err)
+	}
+}
+
+func TestXcodeExtractListSIGPIPE(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not deliver SIGPIPE")
+	}
+	const helper = "IPSW_TEST_XCODE_LIST_ARCHIVE"
+	if src := os.Getenv(helper); src != "" {
+		// Emit over 4 MiB so the child cannot finish before the pipe closes.
+		ota.RegisterPayloadReader(fakeXcodeReader{extraPaths: 1 << 15})
+		t.Fatalf("listing returned instead of receiving SIGPIPE: %v",
+			runXcodeExtract(os.Stdout, "--list", src))
+	}
+
+	dir := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestXcodeExtractListSIGPIPE$")
+	cmd.Env = append(os.Environ(), "TMPDIR="+dir, helper+"="+writeXcodeTestArchive(t))
+	closeXcodeListAfterFirstPath(t, cmd)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("TMPDIR after SIGPIPE contains %v", entries)
+	}
+}
+
+func closeXcodeListAfterFirstPath(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, readErr := bufio.NewReader(stdout).ReadString('\n')
+	closeErr := stdout.Close()
+	waitErr := cmd.Wait()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		t.Fatal(err)
+	}
+	if line != "Xcode.app\n" {
+		t.Fatalf("first path = %q, want Xcode.app", line)
+	}
+	if cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGPIPE {
+		t.Fatalf("child exit = %v, want SIGPIPE", waitErr)
 	}
 }
 
