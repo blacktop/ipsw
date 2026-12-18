@@ -24,7 +24,7 @@ import (
 	"golang.org/x/sys/execabs"
 )
 
-// PayloadEntry is one entry of a payloadv2 member, as archived.
+// PayloadEntry is one entry of a payloadv2 member or signed Apple archive.
 type PayloadEntry struct {
 	Type    byte // 'F' file, 'D' folder, 'L' link, 'B', 'C', 'P', 'S' or 'M'; 0 when unknown
 	Mode    uint32
@@ -36,8 +36,12 @@ type PayloadEntry struct {
 	Link    string
 }
 
-// PayloadReader lists and extracts payloadv2 members in-process. Builds that
-// include one register it at init; the others run Apple's aa tool.
+// ErrInvalidPayload indicates malformed data or a failed integrity check.
+var ErrInvalidPayload = errors.New("invalid archive data")
+
+// PayloadReader lists and extracts payloadv2 members and signed Apple archives.
+// For signed archives, discard visits on error. Extraction publishes entries
+// only after the entire archive passes verification.
 type PayloadReader interface {
 	// List calls visit for each entry of the member read from r, which holds
 	// size bytes. An error from visit ends the listing and is returned.
@@ -49,8 +53,11 @@ type PayloadReader interface {
 
 var payloadReader PayloadReader
 
-// RegisterPayloadReader makes r the reader for payloadv2 members.
+// RegisterPayloadReader sets the archive reader during initialization.
 func RegisterPayloadReader(r PayloadReader) { payloadReader = r }
+
+// RegisteredPayloadReader returns the configured archive reader, or nil.
+func RegisteredPayloadReader() PayloadReader { return payloadReader }
 
 // extractMember writes the entries of a payloadv2 member whose paths match
 // pattern below dir. Folder entries are left out, as aaExtractPattern does:
