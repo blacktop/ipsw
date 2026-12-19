@@ -2086,8 +2086,8 @@
     },
     "149035": {
       "name": "macOS Golden Gate 27",
-      "etag": "\"731b7-65ec469ecee00\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:44 GMT",
+      "etag": "\"731b7-65ec469ce6980\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:42 GMT",
       "vulnerabilities": {
         "CVE-2019-5598": {
           "component": "Kernel",
@@ -7770,8 +7770,8 @@
     },
     "149038": {
       "name": "visionOS 27",
-      "etag": "\"3516a-65ec469afe500\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:40 GMT",
+      "etag": "\"3516a-65ec469916080\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:38 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -10882,8 +10882,8 @@
     },
     "149042": {
       "name": "macOS Tahoe 26.7",
-      "etag": "\"3fe1a-65ec46935d300\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:32 GMT",
+      "etag": "\"3fe1a-65ec469174e80\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:30 GMT",
       "vulnerabilities": {
         "CVE-2019-5598": {
           "component": "Kernel",
@@ -13004,8 +13004,8 @@
     },
     "149043": {
       "name": "macOS Sequoia 15.8",
-      "etag": "\"40f1d-65ec468f8ca00\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:28 GMT",
+      "etag": "\"40f1d-65ec468e987c0\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:27 GMT",
       "vulnerabilities": {
         "CVE-2019-5598": {
           "component": "Kernel",
@@ -40836,8 +40836,8 @@
     },
     "150144": {
       "name": "macOS Tahoe 26.7.4",
-      "etag": "\"4acd9-6629e77e33e00\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:16 GMT",
+      "etag": "\"4acd9-6629e7801c280\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:18 GMT",
       "vulnerabilities": {
         "CVE-2026-112419": {
           "component": "ImageIO",
@@ -47613,8 +47613,8 @@
     },
     "150148": {
       "name": "visionOS 27.3",
-      "etag": "\"2aab4-6629e78e6a440\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:33 GMT",
+      "etag": "\"2aab4-6629e78d76200\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:32 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
