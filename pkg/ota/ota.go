@@ -219,13 +219,17 @@ func Parse(payload *zip.File, folder, extractPattern string) (bool, string, erro
 				return err
 			}
 			if !f.IsDir() {
-				fname = filepath.Join(folder, filepath.Clean(strings.TrimPrefix(path, dir)))
+				rel, err := filepath.Rel(dir, path)
+				if err != nil {
+					return fmt.Errorf("failed to locate %s under %s: %w", path, dir, err)
+				}
+				fname = filepath.Join(folder, rel)
 				if err := os.MkdirAll(filepath.Dir(fname), 0750); err != nil {
 					return fmt.Errorf("failed to create dir %s: %v", filepath.Dir(fname), err)
 				}
 				utils.Indent(log.Info, 2)(fmt.Sprintf("Extracting %s\t%s\t%s", f.Mode(), humanize.Bytes(uint64(f.Size())), fname))
 				if err := os.Rename(path, fname); err != nil {
-					return fmt.Errorf("failed to mv file %s to %s: %v", strings.TrimPrefix(path, dir), fname, err)
+					return fmt.Errorf("failed to mv file %s to %s: %v", rel, fname, err)
 				}
 			}
 			return nil
