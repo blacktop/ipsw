@@ -213,6 +213,30 @@ func TestZIPMemberStatName(t *testing.T) {
 	}
 }
 
+func TestZIPDeviceTreeStatName(t *testing.T) {
+	const want = "DeviceTree.j180dap.im4p"
+	const name = "AssetData/boot/Firmware/all_flash/" + want
+	for _, format := range []string{"store", "deflate"} {
+		for _, data := range []string{"", "regular member"} {
+			a := metadataArchive(t, format, []archiveMember{{name, []byte(data)}})
+			for _, decompress := range []bool{false, true} {
+				f, err := a.Open(name, decompress)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fi, err := f.Stat()
+				if err := errors.Join(err, f.Close()); err != nil {
+					t.Fatal(err)
+				}
+				if fi.Name() != want {
+					t.Errorf("%s data=%q decompress=%t name=%q, want %q",
+						format, data, decompress, fi.Name(), want)
+				}
+			}
+		}
+	}
+}
+
 // TestCopyMatchesFromMountKeepsCopyPhase pins that a copy failure inside a
 // mounted cryptex is reported as `copy`, not as the walk's `dsc-discovery`
 // default. Callers key retry decisions off the phase and must never have to

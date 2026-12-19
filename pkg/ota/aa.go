@@ -1457,13 +1457,16 @@ func (f *File) Section() (section *io.SectionReader, ok bool) {
 	return f.entry.Section()
 }
 
-// ZIP's Stat reports only the base name. Plist selection needs the archive path.
+// Plist selection needs the archive path. DeviceTrees JSON keys use ZIP's base name.
 func (f *File) openZipMember() (io.ReadCloser, error) {
 	rc, err := f.zfile.Open()
 	if err != nil {
 		return nil, err
 	}
-	return &otaReader{rc: rc, f: f}, nil
+	if strings.HasSuffix(f.name, ".plist") {
+		return &otaReader{rc: rc, f: f}, nil
+	}
+	return rc, nil
 }
 
 func (f *File) Open(decomp bool) (io.ReadCloser, error) {
