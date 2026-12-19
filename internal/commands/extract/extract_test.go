@@ -950,3 +950,53 @@ func TestFcsKeysRejectsShortZipPrefix(t *testing.T) {
 		t.Fatalf("want prefix transfer error before metadata parsing, got %v, %v", out, err)
 	}
 }
+
+func TestSearchZipAccounting(t *testing.T) {
+	const manifest = `<plist version="1.0"><dict>
+		<key>ProductBuildVersion</key><string>99A1</string>
+		<key>SupportedProductTypes</key><array><string>iPhone99,1</string></array>
+	</dict></plist>`
+	data := zipArchive(t, []zipEntry{
+		{"BuildManifest.plist", []byte(manifest)},
+		{"a.txt", []byte("first")},
+		{"folder/b.txt", []byte("second")},
+	})
+	for _, tc := range []struct {
+		name          string
+		remote, files bool
+	}{
+		{"local", false, false},
+		{"local files", false, true},
+		{"remote", true, false},
+		{"remote files", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := exclaveTestSource(t, data, tc.remote)
+			defer c.Close()
+			c.DMGs = tc.files
+			c.Pattern = `[.]txt$`
+			dir := t.TempDir()
+			blocker := filepath.Join(dir, "folder")
+			if err := os.WriteFile(blocker, []byte("blocker"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := Search(c, dir)
+			want := filepath.Join(dir, "a.txt")
+			var cause *os.PathError
+			if !errors.As(err, &cause) || cause.Path != blocker {
+				t.Errorf("want original folder conflict, got %v", err)
+			}
+			if !reflect.DeepEqual(out, []string{want}) {
+				t.Errorf("artifacts = %v, want [%s]", out, want)
+			}
+			if b, err := os.ReadFile(want); err != nil || string(b) != "first" {
+				t.Fatalf("completed output = %q, %v", b, err)
+			}
+			c.Pattern = "^missing$"
+			out, err = Search(c, dir)
+			if len(out) != 0 || (err == nil) != tc.files {
+				t.Fatalf("no ZIP match with files=%v: %v, %v", tc.files, out, err)
+			}
+		})
+	}
+}

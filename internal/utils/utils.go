@@ -213,6 +213,9 @@ func SanitizeArchivePath(dest, name string) (string, error) {
 	return target, nil
 }
 
+// ErrZipNoMatch indicates that no regular output was selected from the archive.
+var ErrZipNoMatch = errors.New("no files found matching")
+
 // SearchZip extracts matching files and returns completed paths even on a later error.
 func SearchZip(
 	files []*zip.File, pattern *regexp.Regexp, folder string, flat, progress bool,
@@ -258,7 +261,7 @@ func (s zipSearch) extract(files []*zip.File, pattern *regexp.Regexp) ([]string,
 		artifacts = append(artifacts, dst)
 	}
 	if len(artifacts) == 0 {
-		return nil, fmt.Errorf("no files found matching %s", pattern)
+		return nil, fmt.Errorf("%w %s", ErrZipNoMatch, pattern)
 	}
 	return artifacts, nil
 }

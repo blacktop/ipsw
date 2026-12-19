@@ -1676,8 +1676,6 @@ func Search(c *Config, tempDirectory ...string) ([]string, error) {
 		}
 	}
 
-	var artifacts []string
-
 	if len(c.Pattern) == 0 {
 		return nil, fmt.Errorf("no pattern provided")
 	}
@@ -1712,33 +1710,8 @@ func Search(c *Config, tempDirectory ...string) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to open IPSW: %v", err)
 		}
-		out, err := utils.SearchZip(zr.File, re, destPath, c.Flatten, false)
-		if err != nil && !c.DMGs {
-			return nil, fmt.Errorf("failed to extract files matching pattern from ZIP: %v", err)
-		}
-		artifacts = append(artifacts, out...)
-		if c.DMGs {
-			search := dmgSearch{config: c, archive: zr, local: local, dest: destPath, pattern: re}
-			out, err := search.all(i)
-			artifacts = append(artifacts, out...)
-			if err != nil {
-				return artifacts, err
-			}
-		}
-		// Decrypt extracted IM4P files if wiki keys are available
-		if c.wikiKeys != nil {
-			for i, artifact := range artifacts {
-				if strings.HasSuffix(strings.ToLower(artifact), ".im4p") || strings.HasSuffix(strings.ToLower(artifact), ".img3") {
-					newPath, err := decryptExtractedIM4P(artifact, c.wikiKeys)
-					if err != nil {
-						log.Warnf("failed to decrypt %s: %v", filepath.Base(artifact), err)
-					} else {
-						artifacts[i] = newPath
-					}
-				}
-			}
-		}
-		return artifacts, nil
+		search := dmgSearch{config: c, archive: zr, local: local, dest: destPath, pattern: re}
+		return search.searchArchive(i)
 	} else if len(c.URL) > 0 {
 		if !isURL(c.URL) {
 			return nil, fmt.Errorf("invalid URL provided: %s", c.URL)
@@ -1770,35 +1743,50 @@ func Search(c *Config, tempDirectory ...string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		out, err := utils.SearchZip(zr.File, re, destPath, c.Flatten, true)
-		if err != nil && !c.DMGs {
-			return nil, fmt.Errorf("failed to extract files matching pattern '%s' in remote IPSW: %v", c.Pattern, err)
-		}
-		artifacts = append(artifacts, out...)
-		if c.DMGs {
-			search := dmgSearch{config: c, archive: zr, dest: destPath, pattern: re}
-			out, err := search.all(i)
-			artifacts = append(artifacts, out...)
-			if err != nil {
-				return artifacts, err
-			}
-		}
-		// Decrypt extracted IM4P files if wiki keys are available
-		if c.wikiKeys != nil {
-			for i, artifact := range artifacts {
-				if strings.HasSuffix(strings.ToLower(artifact), ".im4p") || strings.HasSuffix(strings.ToLower(artifact), ".img3") {
-					newPath, err := decryptExtractedIM4P(artifact, c.wikiKeys)
-					if err != nil {
-						log.Warnf("failed to decrypt %s: %v", filepath.Base(artifact), err)
-					} else {
-						artifacts[i] = newPath
-					}
-				}
-			}
-		}
-		return artifacts, nil
+		search := dmgSearch{config: c, archive: zr, dest: destPath, pattern: re}
+		return search.searchArchive(i)
 	}
 	return nil, fmt.Errorf("no IPSW or URL provided")
+}
+
+func (s dmgSearch) searchArchive(i *info.Info) ([]string, error) {
+	c := s.config
+	remote := s.local == nil
+	artifacts, err := utils.SearchZip(s.archive.File, s.pattern, s.dest, c.Flatten, remote)
+	if err != nil && (!c.DMGs || !errors.Is(err, utils.ErrZipNoMatch)) {
+		if remote {
+			return artifacts, fmt.Errorf(
+				"failed to extract files matching pattern '%s' in remote IPSW: %w", c.Pattern, err,
+			)
+		}
+		return artifacts, fmt.Errorf("failed to extract files matching pattern from ZIP: %w", err)
+	}
+	if c.DMGs {
+		out, err := s.all(i)
+		artifacts = append(artifacts, out...)
+		if err != nil {
+			return artifacts, err
+		}
+	}
+	if c.wikiKeys != nil {
+		decryptSearchArtifacts(artifacts, c.wikiKeys)
+	}
+	return artifacts, nil
+}
+
+func decryptSearchArtifacts(artifacts []string, keys download.WikiFWKeys) {
+	for i, artifact := range artifacts {
+		lower := strings.ToLower(artifact)
+		if !strings.HasSuffix(lower, ".im4p") && !strings.HasSuffix(lower, ".img3") {
+			continue
+		}
+		newPath, err := decryptExtractedIM4P(artifact, keys)
+		if err != nil {
+			log.Warnf("failed to decrypt %s: %v", filepath.Base(artifact), err)
+			continue
+		}
+		artifacts[i] = newPath
+	}
 }
 
 func filesystemDMG(c *Config) (string, error) {
