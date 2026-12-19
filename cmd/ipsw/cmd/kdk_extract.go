@@ -5,11 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"regexp"
 
 	"github.com/apex/log"
-	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/pkg"
 	"github.com/spf13/cobra"
 )
@@ -86,19 +84,17 @@ func (opts kdkExtractOptions) run(path string, out io.Writer) error {
 
 func (opts kdkExtractOptions) extract(reader pkg.Reader, src pkg.Source, path string,
 	pattern *regexp.Regexp) error {
-	var selected []string
+	var selected uint64
 	err := reader.Extract(src, opts.output, func(name string) bool {
 		if !pattern.MatchString(name) {
 			return false
 		}
-		selected = append(selected, name)
+		selected++
 		return true
 	})
 	if err != nil {
 		return fmt.Errorf("extract %q to %q: %w", path, opts.output, err)
 	}
-	for _, name := range selected {
-		utils.Indent(log.Info, 2)("Created " + filepath.Join(opts.output, name))
-	}
+	log.WithField("entries", selected).Infof("Extracted to %s", opts.output)
 	return nil
 }

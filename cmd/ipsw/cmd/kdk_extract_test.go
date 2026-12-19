@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/apex/log"
+	"github.com/apex/log/handlers/memory"
 	"github.com/blacktop/ipsw/pkg/pkg"
 )
 
@@ -111,6 +113,35 @@ func TestKDKExtractOutput(t *testing.T) {
 		if err != nil || string(data) != strings.TrimPrefix(path, "out/") {
 			t.Fatalf("%q = %q, %v", path, data, err)
 		}
+	}
+}
+
+func TestKDKExtractSummary(t *testing.T) {
+	previous := log.Log
+	handler := memory.New()
+	log.Log = &log.Logger{Handler: handler, Level: log.InfoLevel}
+	t.Cleanup(func() { log.Log = previous })
+
+	paths := []string{"System/kernel", "System/other", "Symbols/kernel"}
+	src := useKDKReader(t, fakeKDKReader{paths: paths})
+	// A file as the destination forces a write error after the first match.
+	if err := runKDKExtract(io.Discard, "-o", src, src); err == nil {
+		t.Fatal("expected extraction to a file to fail")
+	}
+	if len(handler.Entries) != 0 {
+		t.Fatalf("failed extraction logged %v", handler.Entries)
+	}
+
+	dir := t.TempDir()
+	if err := runKDKExtract(io.Discard, "-p", "^System/", "-o", dir, src); err != nil {
+		t.Fatal(err)
+	}
+	if len(handler.Entries) != 1 {
+		t.Fatalf("got %d log entries, want one summary", len(handler.Entries))
+	}
+	entry := handler.Entries[0]
+	if entry.Message != "Extracted to "+dir || entry.Fields["entries"] != uint64(2) {
+		t.Fatalf("unexpected summary: %q %v", entry.Message, entry.Fields)
 	}
 }
 
