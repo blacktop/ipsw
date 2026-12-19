@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/blacktop/ipsw/internal/spawn"
@@ -510,4 +511,144 @@ func TestSearchZipSymlinkDestination(t *testing.T) {
 		t.Fatalf("symlink changed: %s, %v", got, err)
 	}
 	checkZipFile(t, target, "original")
+}
+
+func TestWriteZipMemberUnsupportedLink(t *testing.T) {
+	const body = "example contents"
+	for _, tc := range []struct {
+		name string
+		want string
+		err  error
+	}{
+		{"whole", body, errors.ErrUnsupported},
+		{"prefix", body[:4], syscall.EPERM},
+		{"empty", "", syscall.ENOTSUP},
+		{"cross-device", body, syscall.EXDEV},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			zr, _ := storedZip(t, zipTestMember{"file", body})
+			dir := t.TempDir()
+			dst := filepath.Join(dir, "file")
+			link := func(tmp, path string) error {
+				checkZipFile(t, tmp, tc.want)
+				return &os.LinkError{Op: "link", Old: tmp, New: path, Err: tc.err}
+			}
+			if err := writeZipMember(zr.File[0], dst, int64(len(tc.want)), nil, link); err != nil {
+				t.Fatal(err)
+			}
+			checkZipFile(t, dst, tc.want)
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+				t.Errorf("expected only the output file, got %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestWriteZipMemberFallbackCollision(t *testing.T) {
+	const body = "original"
+	zr, _ := storedZip(t, zipTestMember{"file", body})
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "file")
+	link := func(_, path string) error {
+		createZipDestination(t, path, "new owner")
+		return errors.ErrUnsupported
+	}
+	err := writeZipMember(zr.File[0], dst, int64(len(body)), nil, link)
+	if !errors.Is(err, os.ErrExist) || !strings.Contains(err.Error(), "collision") {
+		t.Errorf("expected a destination collision, got %v", err)
+	}
+	checkZipFile(t, dst, "new owner")
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Errorf("expected only the competing file, got %v, %v", entries, err)
+	}
+}
+
+func TestWriteZipMemberLinkFailure(t *testing.T) {
+	const body = "original"
+	zr, _ := storedZip(t, zipTestMember{"file", body})
+	for _, cause := range []error{os.ErrExist, syscall.EIO} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			dir := t.TempDir()
+			dst := filepath.Join(dir, "file")
+			link := func(_, _ string) error { return cause }
+			err := writeZipMember(zr.File[0], dst, int64(len(body)), nil, link)
+			checkZipFailure(t, dir, nil, err, cause)
+		})
+	}
+}
+
+func TestWriteZipMemberShortStage(t *testing.T) {
+	const body = "original"
+	zr, _ := storedZip(t, zipTestMember{"file", body})
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "file")
+	link := func(tmp, _ string) error {
+		if err := os.Truncate(tmp, 2); err != nil {
+			t.Fatal(err)
+		}
+		return errors.ErrUnsupported
+	}
+	err := writeZipMember(zr.File[0], dst, int64(len(body)), nil, link)
+	checkZipFailure(t, dir, nil, err, io.ErrUnexpectedEOF)
+}
+
+func TestFinishZipCopyFailures(t *testing.T) {
+	const body = "original"
+	closeErr := errors.New("stage close failed")
+	var writeErr error = syscall.EBADF
+	if runtime.GOOS == "windows" {
+		writeErr = os.ErrPermission
+	}
+	for _, tc := range []struct {
+		name string
+		mode int
+		want error
+	}{
+		{"write", os.O_RDONLY, writeErr},
+		{"stage close", os.O_WRONLY, closeErr},
+		{"output close", os.O_WRONLY, os.ErrClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dst := filepath.Join(dir, "file")
+			out, err := os.OpenFile(dst, tc.mode|os.O_CREATE|os.O_EXCL, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := io.NopCloser(strings.NewReader(body))
+			switch tc.name {
+			case "stage close":
+				src = failingZipCloser{src, closeErr}
+			case "output close":
+				// Close the output after copying so its own Close reports the failure.
+				src = struct {
+					io.Reader
+					io.Closer
+				}{src, out}
+			}
+			err = finishZipCopy(src, out, int64(len(body)))
+			checkZipFailure(t, dir, nil, err, tc.want)
+		})
+	}
+}
+
+func TestFinishZipCopyKeepsReplacement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("cannot rename an open output without delete sharing")
+	}
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "file")
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dst, filepath.Join(dir, "original")); err != nil {
+		t.Fatal(errors.Join(err, out.Close()))
+	}
+	createZipDestination(t, dst, "new owner")
+	err = finishZipCopy(io.NopCloser(strings.NewReader("short")), out, 10)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected short copy, got %v", err)
+	}
+	checkZipFile(t, dst, "new owner")
 }

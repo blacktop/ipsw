@@ -303,7 +303,7 @@ func (s zipSearch) extractMember(f *zip.File, dst string) (err error) {
 	}
 	info, err := os.Lstat(dst)
 	if errors.Is(err, os.ErrNotExist) {
-		return writeZipMember(f, dst, size, bar)
+		return writeZipMember(f, dst, size, bar, os.Link)
 	}
 	if err != nil {
 		return err
@@ -354,7 +354,9 @@ func zipProgressBar(p *mpb.Progress, size int64) *mpb.Bar {
 	return bar
 }
 
-func writeZipMember(f *zip.File, dst string, size int64, bar *mpb.Bar) error {
+func writeZipMember(
+	f *zip.File, dst string, size int64, bar *mpb.Bar, link func(string, string) error,
+) error {
 	tmp := filepath.Join(filepath.Dir(dst), ".ipsw-"+cryptorand.Text()+".tmp")
 	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
@@ -370,11 +372,55 @@ func writeZipMember(f *zip.File, dst string, size int64, bar *mpb.Bar) error {
 		return err
 	}
 	// Link publishes the closed file without replacing a destination created mid-copy.
-	err = os.Link(tmp, dst)
+	err = link(tmp, dst)
+	// Some volumes forbid hard links even when ordinary file creation is allowed.
+	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.EXDEV) {
+		err = copyZipStage(tmp, dst, size)
+	}
 	if errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("destination collision: %w", err)
 	}
 	return err
+}
+
+func copyZipStage(tmp, dst string, size int64) error {
+	src, err := os.Open(tmp)
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		return errors.Join(err, src.Close())
+	}
+	return finishZipCopy(src, out, size)
+}
+
+func finishZipCopy(src io.ReadCloser, out *os.File, size int64) error {
+	created, err := out.Stat()
+	if err != nil {
+		return errors.Join(err, src.Close(), out.Close())
+	}
+	n, err := io.Copy(out, src)
+	if err == nil && n != size {
+		err = fmt.Errorf("published %d of %d bytes: %w", n, size, io.ErrUnexpectedEOF)
+	}
+	if err = errors.Join(err, src.Close(), out.Close()); err == nil {
+		return nil
+	}
+
+	// The name may have been removed or replaced while the output was open.
+	current, statErr := os.Lstat(out.Name())
+	if errors.Is(statErr, os.ErrNotExist) {
+		return err
+	}
+	if statErr != nil {
+		return errors.Join(err, statErr)
+	}
+	if !os.SameFile(created, current) {
+		return err
+	}
+	return errors.Join(err, os.Remove(out.Name()))
 }
 
 func copyZipMember(f *zip.File, dst io.Writer, size int64, bar *mpb.Bar) (err error) {
