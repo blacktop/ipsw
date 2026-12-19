@@ -1,10 +1,17 @@
 package utils
 
 import (
+	"archive/zip"
+	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/blacktop/ipsw/internal/spawn"
@@ -194,4 +201,176 @@ func TestValidatePathComponent(t *testing.T) {
 			t.Errorf("ValidatePathComponent(%q) = nil, want error", name)
 		}
 	}
+}
+
+type zipReadFault struct {
+	io.ReaderAt
+	at  int64
+	err error
+}
+
+func (r *zipReadFault) ReadAt(p []byte, off int64) (int, error) {
+	if r.at < off || r.at-off >= int64(len(p)) {
+		return r.ReaderAt.ReadAt(p, off)
+	}
+	n, err := r.ReaderAt.ReadAt(p[:r.at-off], off)
+	if err != nil {
+		return n, err
+	}
+	r.at = -1
+	return n, r.err
+}
+
+type zipTestMember struct {
+	name, body string
+}
+
+func storedZip(t *testing.T, members ...zipTestMember) (*zip.Reader, *zipReadFault) {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, m := range members {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: m.name, Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, m.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := &zipReadFault{
+		ReaderAt: bytes.NewReader(buf.Bytes()),
+		at:       -1,
+		err:      errors.New("interrupted ZIP read"),
+	}
+	zr, err := zip.NewReader(r, int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return zr, r
+}
+
+func checkZipFile(t *testing.T, name, want string) {
+	t.Helper()
+	data, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != want {
+		t.Fatalf("%s content mismatch, got %d bytes, want %d", name, len(data), len(want))
+	}
+}
+
+func checkZipFailure(t *testing.T, dir string, out []string, err, want error) {
+	t.Helper()
+	if len(out) != 0 || !errors.Is(err, want) {
+		t.Errorf("got (%v, %v), want no artifacts and %v", out, err, want)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Errorf("expected empty output directory, got %v, %v", entries, err)
+	}
+}
+
+func checkZipSuccess(t *testing.T, path, want string, out []string, err error) {
+	t.Helper()
+	if err != nil || !slices.Equal(out, []string{path}) {
+		t.Fatalf("got (%v, %v), want [%s]", out, err, path)
+	}
+	checkZipFile(t, path, want)
+}
+
+func TestSearchZipTransfer(t *testing.T) {
+	const name = "example.txt"
+	body := strings.Repeat("example contents\n", 5000)
+	pattern := regexp.MustCompile(`^example[.]txt$`)
+	for _, tc := range []struct {
+		label     string
+		prefix    int64
+		failAfter int64
+		progress  bool
+	}{
+		{"whole", 0, -1, false},
+		{"prefix", 4096, -1, false},
+		{"interrupted", 0, 4096, false},
+		{"interrupted prefix", 4096, 1024, false},
+		{"short prefix", int64(len(body)) + 1, -1, false},
+		{"progress interrupted", 0, 4096, true},
+		{"progress interrupted prefix", 4096, 1024, true},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			zr, fault := storedZip(t, zipTestMember{name, body})
+			start, err := zr.File[0].DataOffset()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.failAfter >= 0 {
+				fault.at = start + tc.failAfter
+			}
+			dir := t.TempDir()
+			var out []string
+			if tc.prefix == 0 {
+				out, err = SearchZip(zr.File, pattern, dir, false, tc.progress)
+			} else {
+				out, err = SearchPartialZip(zr.File, pattern, dir, tc.prefix, false, tc.progress)
+			}
+			switch {
+			case tc.failAfter >= 0:
+				checkZipFailure(t, dir, out, err, fault.err)
+			case tc.prefix > int64(len(body)):
+				checkZipFailure(t, dir, out, err, io.ErrUnexpectedEOF)
+			case tc.prefix > 0:
+				checkZipSuccess(t, filepath.Join(dir, name), body[:tc.prefix], out, err)
+			default:
+				checkZipSuccess(t, filepath.Join(dir, name), body, out, err)
+			}
+		})
+	}
+}
+
+func TestSearchZipKeepsEarlierTransfer(t *testing.T) {
+	zr, fault := storedZip(t, zipTestMember{"first", "done"}, zipTestMember{"second", "fail"})
+	start, err := zr.File[1].DataOffset()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fault.at = start + 2
+	dir := t.TempDir()
+	out, err := SearchZip(zr.File, regexp.MustCompile("."), dir, false, false)
+	first := filepath.Join(dir, "first")
+	if !errors.Is(err, fault.err) || !slices.Equal(out, []string{first}) {
+		t.Errorf("got (%v, %v), want [%s] and %v", out, err, first, fault.err)
+	}
+	checkZipFile(t, first, "done")
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("expected only first file, got %v, %v", entries, err)
+	}
+}
+
+type failingZipCloser struct {
+	io.Reader
+	err error
+}
+
+func (r failingZipCloser) Close() error { return r.err }
+
+func TestSearchZipCloseFailure(t *testing.T) {
+	zr, _ := storedZip(t, zipTestMember{"file", "contents"})
+	closeErr := errors.New("ZIP reader close failed")
+	zr.RegisterDecompressor(zip.Store, func(r io.Reader) io.ReadCloser {
+		return failingZipCloser{r, closeErr}
+	})
+	dir := t.TempDir()
+	out, err := SearchZip(zr.File, regexp.MustCompile("."), dir, false, false)
+	checkZipFailure(t, dir, out, err, closeErr)
+}
+
+func TestSearchZipProgressChecksum(t *testing.T) {
+	zr, _ := storedZip(t, zipTestMember{"file", "contents"})
+	zr.File[0].CRC32 ^= 1
+	dir := t.TempDir()
+	out, err := SearchZip(zr.File, regexp.MustCompile("."), dir, false, true)
+	checkZipFailure(t, dir, out, err, zip.ErrChecksum)
 }

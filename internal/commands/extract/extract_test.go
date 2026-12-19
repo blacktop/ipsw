@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -933,5 +934,19 @@ func TestSearchRefusesTraversingMetadataFolder(t *testing.T) {
 				t.Fatalf("output directory created: %v", err)
 			}
 		})
+	}
+}
+
+func TestFcsKeysRejectsShortZipPrefix(t *testing.T) {
+	archive := imageArchiveMembers(t, map[string]zipEntry{
+		"Cryptex1,SystemOS": {"system.dmg.aea", []byte("short")},
+	})
+	c, _ := exclaveTestSource(t, archive, false)
+	defer c.Close()
+	c.Output = t.TempDir()
+	out, err := FcsKeys(c)
+	if len(out) != 0 || !errors.Is(err, io.ErrUnexpectedEOF) ||
+		!strings.Contains(err.Error(), "failed to extract fcs-keys from DMG") {
+		t.Fatalf("want prefix transfer error before metadata parsing, got %v, %v", out, err)
 	}
 }

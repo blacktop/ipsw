@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	cryptorand "crypto/rand"
 	"crypto/sha1"
 	"errors"
 	"fmt"
@@ -212,194 +213,149 @@ func SanitizeArchivePath(dest, name string) (string, error) {
 	return target, nil
 }
 
-// SearchZip searches for files in a zip.Reader
-func SearchZip(files []*zip.File, pattern *regexp.Regexp, folder string, flat, progress bool) ([]string, error) {
-	var fname string
+// SearchZip extracts matching files and returns completed paths even on a later error.
+func SearchZip(
+	files []*zip.File, pattern *regexp.Regexp, folder string, flat, progress bool,
+) ([]string, error) {
+	search := zipSearch{folder: folder, flat: flat, progress: progress}
+	return search.extract(files, pattern)
+}
+
+// SearchPartialZip extracts exactly size bytes from the start of each matching file.
+func SearchPartialZip(
+	files []*zip.File, pattern *regexp.Regexp, folder string, size int64, flat, progress bool,
+) ([]string, error) {
+	if size < 0 {
+		return nil, fmt.Errorf("negative ZIP prefix size %d", size)
+	}
+	search := zipSearch{folder: folder, flat: flat, progress: progress, prefix: &size}
+	return search.extract(files, pattern)
+}
+
+type zipSearch struct {
+	folder         string
+	flat, progress bool
+	prefix         *int64
+}
+
+func (s zipSearch) extract(files []*zip.File, pattern *regexp.Regexp) ([]string, error) {
 	var artifacts []string
-
-	cwd, err := os.Getwd()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get current working directory: %v", err)
-	}
-
-	found := false
 	for _, f := range files {
-		if pattern.MatchString(f.Name) {
-			if f.FileInfo().IsDir() {
-				continue
-			}
-			found = true
-			if flat {
-				fname = filepath.Join(folder, filepath.Base(f.Name))
-			} else {
-				fname, err = SanitizeArchivePath(folder, f.Name)
-				if err != nil {
-					return nil, err
-				}
-			}
-
-			if err := os.MkdirAll(filepath.Dir(fname), 0750); err != nil {
-				return nil, fmt.Errorf("failed to create directory %s: %v", filepath.Dir(fname), err)
-			}
-
-			var r io.Reader
-			if _, err := os.Stat(fname); os.IsNotExist(err) {
-				rc, err := f.Open()
-				if err != nil {
-					return nil, fmt.Errorf("error opening remote zipped file %s: %v", f.Name, err)
-				}
-				defer rc.Close()
-
-				var p *mpb.Progress
-				if progress {
-					// setup progress bar
-					var total = int64(f.UncompressedSize64)
-					p = mpb.New(
-						mpb.WithWidth(60),
-						mpb.WithRefreshRate(180*time.Millisecond),
-					)
-					bar := p.New(total,
-						mpb.BarStyle().Lbound("[").Filler("=").Tip(">").Padding("-").Rbound("|"),
-						mpb.PrependDecorators(
-							decor.CountersKibiByte("\t% .2f / % .2f"),
-						),
-						mpb.AppendDecorators(
-							decor.OnComplete(decor.AverageETA(decor.ET_STYLE_GO), "✅ "),
-							decor.Name(" ] "),
-							decor.AverageSpeed(decor.SizeB1024(0), "% .2f", decor.WCSyncWidth),
-						),
-					)
-					// create proxy reader
-					r, err = bar.ProxyReader(io.LimitReader(rc, total))
-					if err != nil {
-						return nil, fmt.Errorf("failed to create progress reader for %s: %w", f.Name, err)
-					}
-				} else {
-					r = rc
-				}
-
-				Indent(log.Debug, 2)(fmt.Sprintf("Extracting %s", strings.TrimPrefix(fname, cwd)))
-				out, err := os.Create(fname)
-				if err != nil {
-					return nil, fmt.Errorf("error creating remote unzipped file destination %s: %v", fname, err)
-				}
-				defer out.Close()
-
-				io.Copy(out, r)
-
-				if progress {
-					// wait for our bar to complete and flush and close remote zip and temp file
-					p.Wait()
-				}
-
-				artifacts = append(artifacts, fname)
-			} else {
-				Indent(log.Warn, 2)(fmt.Sprintf("%s already exists", fname))
-				artifacts = append(artifacts, fname)
-			}
+		if !pattern.MatchString(f.Name) || f.FileInfo().IsDir() {
+			continue
 		}
+		name := f.Name
+		if s.flat {
+			name = filepath.Base(name)
+		}
+		dst, err := SanitizeArchivePath(s.folder, name)
+		if err != nil {
+			return artifacts, err
+		}
+		if err := s.extractMember(f, dst); err != nil {
+			return artifacts, fmt.Errorf("extract ZIP member %q to %q: %w", f.Name, dst, err)
+		}
+		artifacts = append(artifacts, dst)
 	}
-
-	if !found {
-		return nil, fmt.Errorf("no files found matching %s", pattern.String())
+	if len(artifacts) == 0 {
+		return nil, fmt.Errorf("no files found matching %s", pattern)
 	}
-
 	return artifacts, nil
 }
 
-// SearchPartialZip searches for files in a zip.Reader and returns a byte slice of the file
-func SearchPartialZip(files []*zip.File, pattern *regexp.Regexp, folder string, size int64, flat, progress bool) ([]string, error) {
-	var fname string
-	var artifacts []string
-
-	cwd, err := os.Getwd()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get current working directory: %v", err)
+func (s zipSearch) extractMember(f *zip.File, dst string) (err error) {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return err
 	}
-
-	found := false
-	for _, f := range files {
-		if pattern.MatchString(f.Name) {
-			if f.FileInfo().IsDir() {
-				continue
-			}
-			found = true
-			if flat {
-				fname = filepath.Join(folder, filepath.Base(f.Name))
+	if _, err := os.Lstat(dst); err == nil {
+		Indent(log.Warn, 2)(fmt.Sprintf("%s already exists", dst))
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	size := int64(f.UncompressedSize64)
+	if s.prefix != nil {
+		size = *s.prefix
+	} else if size < 0 {
+		return fmt.Errorf("ZIP size %d exceeds int64", f.UncompressedSize64)
+	}
+	Indent(log.Debug, 2)(fmt.Sprintf("Extracting %d bytes to %s", size, dst))
+	var bar *mpb.Bar
+	if s.progress {
+		p := mpb.New(mpb.WithWidth(60), mpb.WithRefreshRate(180*time.Millisecond))
+		bar = zipProgressBar(p, size)
+		defer func() {
+			if err != nil {
+				bar.Abort(true)
 			} else {
-				fname, err = SanitizeArchivePath(folder, f.Name)
-				if err != nil {
-					return nil, err
-				}
+				bar.SetTotal(size, true)
 			}
+			p.Wait()
+		}()
+	}
+	return writeZipMember(f, dst, size, bar)
+}
 
-			if err := os.MkdirAll(filepath.Dir(fname), 0750); err != nil {
-				return nil, fmt.Errorf("failed to create directory %s: %v", filepath.Dir(fname), err)
-			}
+func zipProgressBar(p *mpb.Progress, size int64) *mpb.Bar {
+	// Reading the last byte can still be followed by a checksum or close error.
+	bar := p.New(0,
+		mpb.BarStyle().Lbound("[").Filler("=").Tip(">").Padding("-").Rbound("|"),
+		mpb.PrependDecorators(decor.CountersKibiByte("\t% .2f / % .2f")),
+		mpb.AppendDecorators(
+			decor.OnComplete(decor.AverageETA(decor.ET_STYLE_GO), "✅ "),
+			decor.Name(" ] "),
+			decor.AverageSpeed(decor.SizeB1024(0), "% .2f", decor.WCSyncWidth),
+		),
+	)
+	bar.SetTotal(size, false)
+	return bar
+}
 
-			var r io.Reader
-			if _, err := os.Stat(fname); os.IsNotExist(err) {
-				rc, err := f.Open()
-				if err != nil {
-					return nil, fmt.Errorf("error opening remote zipped file %s: %v", f.Name, err)
-				}
-				defer rc.Close()
+func writeZipMember(f *zip.File, dst string, size int64, bar *mpb.Bar) error {
+	tmp := filepath.Join(filepath.Dir(dst), ".ipsw-"+cryptorand.Text()+".tmp")
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := os.Remove(tmp); err != nil {
+			log.WithError(err).Warn("failed to remove ZIP staging file")
+		}
+	}()
+	err = copyZipMember(f, out, size, bar)
+	if err := errors.Join(err, out.Close()); err != nil {
+		return err
+	}
+	// Link publishes the closed file without replacing a destination created mid-copy.
+	return os.Link(tmp, dst)
+}
 
-				var p *mpb.Progress
-				if progress {
-					// setup progress bar
-					var total = int64(size)
-					p = mpb.New(
-						mpb.WithWidth(60),
-						mpb.WithRefreshRate(180*time.Millisecond),
-					)
-					bar := p.New(total,
-						mpb.BarStyle().Lbound("[").Filler("=").Tip(">").Padding("-").Rbound("|"),
-						mpb.PrependDecorators(
-							decor.CountersKibiByte("\t% .2f / % .2f"),
-						),
-						mpb.AppendDecorators(
-							decor.OnComplete(decor.AverageETA(decor.ET_STYLE_GO), "✅ "),
-							decor.Name(" ] "),
-							decor.AverageSpeed(decor.SizeB1024(0), "% .2f", decor.WCSyncWidth),
-						),
-					)
-					// create proxy reader
-					r, err = bar.ProxyReader(io.LimitReader(rc, total))
-					if err != nil {
-						return nil, fmt.Errorf("failed to create progress reader for %s: %w", f.Name, err)
-					}
-				} else {
-					r = rc
-				}
+func copyZipMember(f *zip.File, dst io.Writer, size int64, bar *mpb.Bar) (err error) {
+	rc, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, rc.Close()) }()
 
-				Indent(log.Debug, 2)(fmt.Sprintf("Extracting %#x bytes of %s", size, strings.TrimPrefix(fname, cwd)))
-				out, err := os.Create(fname)
-				if err != nil {
-					return nil, fmt.Errorf("error creating remote unzipped file destination %s: %v", fname, err)
-				}
-				defer out.Close()
-
-				io.CopyN(out, r, size)
-
-				if progress {
-					// wait for our bar to complete and flush and close remote zip and temp file
-					p.Wait()
-				}
-
-				artifacts = append(artifacts, fname)
-			} else {
-				Indent(log.Warn, 2)(fmt.Sprintf("%s already exists", fname))
-				artifacts = append(artifacts, fname)
-			}
+	// Read whole members through EOF so archive/zip checks the size and CRC.
+	var src io.Reader = rc
+	if uint64(size) < f.UncompressedSize64 {
+		src = io.LimitReader(src, size)
+	}
+	if bar != nil {
+		src, err = bar.ProxyReader(src)
+		if err != nil {
+			return err
 		}
 	}
-
-	if !found {
-		return nil, fmt.Errorf("no files found matching %s", pattern.String())
+	n, err := io.Copy(dst, src)
+	if err != nil {
+		return err
 	}
-
-	return artifacts, nil
+	if n != size {
+		return fmt.Errorf("copied %d of %d bytes: %w", n, size, io.ErrUnexpectedEOF)
+	}
+	return nil
 }
 
 // Unzip - https://stackoverflow.com/a/24792688
