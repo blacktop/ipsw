@@ -992,11 +992,16 @@ func TestSearchZipAccounting(t *testing.T) {
 			if b, err := os.ReadFile(want); err != nil || string(b) != "first" {
 				t.Fatalf("completed output = %q, %v", b, err)
 			}
-			c.Pattern = "^missing$"
-			out, err = Search(c, dir)
-			if len(out) != 0 || (err == nil) != tc.files {
-				t.Fatalf("no ZIP match with files=%v: %v, %v", tc.files, out, err)
-			}
+			checkZipNoMatch(t, c, dir, tc.files)
 		})
+	}
+}
+
+func checkZipNoMatch(t *testing.T, c *Config, dir string, files bool) {
+	t.Helper()
+	c.Pattern = "^missing$"
+	out, err := Search(c, dir)
+	if len(out) != 0 || (err == nil) != files {
+		t.Fatalf("no ZIP match with files=%v: %v, %v", files, out, err)
 	}
 }
