@@ -374,3 +374,140 @@ func TestSearchZipProgressChecksum(t *testing.T) {
 	out, err := SearchZip(zr.File, regexp.MustCompile("."), dir, false, true)
 	checkZipFailure(t, dir, out, err, zip.ErrChecksum)
 }
+
+func createZipDestination(t *testing.T, dst, content string) os.FileInfo {
+	t.Helper()
+	if content == "" {
+		if err := os.Mkdir(dst, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := os.WriteFile(dst, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
+func checkZipCollision(t *testing.T, out []string, err error) {
+	t.Helper()
+	if len(out) != 0 || err == nil || !strings.Contains(err.Error(), "collision") {
+		t.Errorf("expected collision, got %v, %v", out, err)
+	}
+}
+
+func TestSearchZipDestination(t *testing.T) {
+	zr, _ := storedZip(t, zipTestMember{"file", "original"})
+	pattern := regexp.MustCompile(".")
+	for _, tc := range []struct {
+		name, content string
+		prefix        int64
+		reuse         bool
+	}{
+		{"directory", "", 0, false},
+		{"same size different data", "modified", 0, false},
+		{"short", "orig", 0, false},
+		{"identical", "original", 0, true},
+		{"identical prefix", "orig", 4, true},
+		{"longer than prefix", "original", 4, false},
+		{"different prefix", "fake", 4, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dst := filepath.Join(dir, "file")
+			before := createZipDestination(t, dst, tc.content)
+			var err error
+			var out []string
+			if tc.prefix == 0 {
+				out, err = SearchZip(zr.File, pattern, dir, false, false)
+			} else {
+				out, err = SearchPartialZip(zr.File, pattern, dir, tc.prefix, false, false)
+			}
+			if tc.reuse {
+				checkZipSuccess(t, dst, tc.content, out, err)
+			} else {
+				checkZipCollision(t, out, err)
+			}
+			after, err := os.Stat(dst)
+			if err != nil || !os.SameFile(before, after) {
+				t.Fatalf("destination replaced: %v", err)
+			}
+			if before.Mode().IsRegular() {
+				checkZipFile(t, dst, tc.content)
+			}
+		})
+	}
+}
+
+func TestSearchZipFlatCollision(t *testing.T) {
+	for _, second := range []string{"other", "first"} {
+		t.Run(second, func(t *testing.T) {
+			zr, _ := storedZip(t,
+				zipTestMember{"nested/Restore.plist", "first"},
+				zipTestMember{"Restore.plist", second},
+			)
+			dir := t.TempDir()
+			path := filepath.Join(dir, "Restore.plist")
+			out, err := SearchZip(zr.File, regexp.MustCompile("."), dir, true, false)
+			if err == nil || !strings.Contains(err.Error(), "collision") ||
+				!slices.Equal(out, []string{path}) {
+				t.Errorf("want collision after [%s], got %v, %v", path, out, err)
+			}
+			checkZipFile(t, path, "first")
+		})
+	}
+}
+
+func TestSearchZipReuseRequiresSuccessfulRead(t *testing.T) {
+	zr, fault := storedZip(t, zipTestMember{"file", "original"})
+	start, err := zr.File[0].DataOffset()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "file")
+	if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fault.at = start + 3
+	out, err := SearchZip(zr.File, regexp.MustCompile("."), dir, false, false)
+	if len(out) != 0 || !errors.Is(err, fault.err) {
+		t.Errorf("verified unreadable source: %v, %v", out, err)
+	}
+	checkZipFile(t, path, "original")
+}
+
+func TestSearchZipLateCollision(t *testing.T) {
+	zr, _ := storedZip(t, zipTestMember{"file", "original"})
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "file")
+	// The destination appears after the initial existence check.
+	zr.RegisterDecompressor(zip.Store, func(r io.Reader) io.ReadCloser {
+		if err := os.WriteFile(dst, []byte("new owner"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return io.NopCloser(r)
+	})
+	out, err := SearchZip(zr.File, regexp.MustCompile("."), dir, false, false)
+	checkZipCollision(t, out, err)
+	checkZipFile(t, dst, "new owner")
+}
+
+func TestSearchZipSymlinkDestination(t *testing.T) {
+	zr, _ := storedZip(t, zipTestMember{"file", "original"})
+	dir := t.TempDir()
+	target := filepath.Join(dir, "other")
+	createZipDestination(t, target, "original")
+	dst := filepath.Join(dir, "file")
+	if err := os.Symlink(target, dst); err != nil {
+		t.Fatal(err)
+	}
+	out, err := SearchZip(zr.File, regexp.MustCompile("."), dir, false, false)
+	checkZipCollision(t, out, err)
+	if got, err := os.Readlink(dst); err != nil || got != target {
+		t.Fatalf("symlink changed: %s, %v", got, err)
+	}
+	checkZipFile(t, target, "original")
+}

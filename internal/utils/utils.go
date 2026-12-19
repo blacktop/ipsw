@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	cryptorand "crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -241,23 +242,33 @@ type zipSearch struct {
 	prefix         *int64
 }
 
+func (s zipSearch) destination(name string) (string, error) {
+	if s.flat {
+		name = filepath.Base(name)
+	}
+	return SanitizeArchivePath(s.folder, name)
+}
+
 func (s zipSearch) extract(files []*zip.File, pattern *regexp.Regexp) ([]string, error) {
 	var artifacts []string
+	owners := make(map[string]string)
 	for _, f := range files {
 		if !pattern.MatchString(f.Name) || f.FileInfo().IsDir() {
 			continue
 		}
-		name := f.Name
-		if s.flat {
-			name = filepath.Base(name)
-		}
-		dst, err := SanitizeArchivePath(s.folder, name)
+		dst, err := s.destination(f.Name)
 		if err != nil {
 			return artifacts, err
+		}
+		if first, ok := owners[dst]; ok {
+			return artifacts, fmt.Errorf(
+				"ZIP destination collision at %q between %q and %q", dst, first, f.Name,
+			)
 		}
 		if err := s.extractMember(f, dst); err != nil {
 			return artifacts, fmt.Errorf("extract ZIP member %q to %q: %w", f.Name, dst, err)
 		}
+		owners[dst] = f.Name
 		artifacts = append(artifacts, dst)
 	}
 	if len(artifacts) == 0 {
@@ -267,20 +278,14 @@ func (s zipSearch) extract(files []*zip.File, pattern *regexp.Regexp) ([]string,
 }
 
 func (s zipSearch) extractMember(f *zip.File, dst string) (err error) {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-		return err
-	}
-	if _, err := os.Lstat(dst); err == nil {
-		Indent(log.Warn, 2)(fmt.Sprintf("%s already exists", dst))
-		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
 	size := int64(f.UncompressedSize64)
 	if s.prefix != nil {
 		size = *s.prefix
 	} else if size < 0 {
 		return fmt.Errorf("ZIP size %d exceeds int64", f.UncompressedSize64)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return err
 	}
 	Indent(log.Debug, 2)(fmt.Sprintf("Extracting %d bytes to %s", size, dst))
 	var bar *mpb.Bar
@@ -296,7 +301,42 @@ func (s zipSearch) extractMember(f *zip.File, dst string) (err error) {
 			p.Wait()
 		}()
 	}
-	return writeZipMember(f, dst, size, bar)
+	info, err := os.Lstat(dst)
+	if errors.Is(err, os.ErrNotExist) {
+		return writeZipMember(f, dst, size, bar)
+	}
+	if err != nil {
+		return err
+	}
+	return verifyZipMember(f, dst, info, size, bar)
+}
+
+func verifyZipMember(
+	f *zip.File, dst string, info os.FileInfo, size int64, bar *mpb.Bar,
+) error {
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("destination collision: expected a regular file, found %s", info.Mode())
+	}
+	if info.Size() != size {
+		return fmt.Errorf("destination collision: found %d bytes, expected %d", info.Size(), size)
+	}
+	existing, err := os.Open(dst)
+	if err != nil {
+		return err
+	}
+	got := sha256.New()
+	_, err = io.Copy(got, existing)
+	if err := errors.Join(err, existing.Close()); err != nil {
+		return err
+	}
+	want := sha256.New()
+	if err := copyZipMember(f, want, size, bar); err != nil {
+		return err
+	}
+	if !slices.Equal(got.Sum(nil), want.Sum(nil)) {
+		return errors.New("destination collision: contents differ")
+	}
+	return nil
 }
 
 func zipProgressBar(p *mpb.Progress, size int64) *mpb.Bar {
@@ -330,7 +370,11 @@ func writeZipMember(f *zip.File, dst string, size int64, bar *mpb.Bar) error {
 		return err
 	}
 	// Link publishes the closed file without replacing a destination created mid-copy.
-	return os.Link(tmp, dst)
+	err = os.Link(tmp, dst)
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("destination collision: %w", err)
+	}
+	return err
 }
 
 func copyZipMember(f *zip.File, dst io.Writer, size int64, bar *mpb.Bar) (err error) {
