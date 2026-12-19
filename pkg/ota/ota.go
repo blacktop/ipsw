@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"os"
@@ -114,43 +115,58 @@ func parseBOMFromZip(zr *zip.Reader, bomPathPattern string) ([]os.FileInfo, erro
 	return nil, fmt.Errorf("post.bom not found in zip")
 }
 
-// RemoteExtract extracts and decompresses remote OTA payload files
-func RemoteExtract(zr *zip.Reader, extractPattern, destPath string, shouldStop func(string) bool) ([]string, error) {
+// RemoteExtract calls shouldStop after publishing each matching file and stops
+// when it returns true. Successful paths are returned even if a member failed.
+func RemoteExtract(
+	zr *zip.Reader, extractPattern, destPath string, shouldStop func(string) bool,
+) ([]string, error) {
 	var outfiles []string
-	var validPayload = regexp.MustCompile(`payload.0\d+$`)
-
-	// sortFileBySize(zr.File)
-	// sortFileByNameAscend(zr.File)
-
-	found := false
+	var failures []error
+	var stop bool
+	published := func(path string) bool {
+		outfiles = append(outfiles, path)
+		stop = shouldStop(path)
+		return stop
+	}
+	validPayload := regexp.MustCompile(`payload.0\d+$`)
 	for _, f := range zr.File {
-		if validPayload.MatchString(f.Name) {
-			utils.Indent(log.WithFields(log.Fields{
-				"filename": f.Name,
-				"size":     humanize.Bytes(f.UncompressedSize64),
-			}).Debug, 2)("Processing OTA payload")
-			goteet, path, err := Parse(f, destPath, extractPattern)
-			if err != nil {
-				// Every payload shares one codec, so an unsupported host fails
-				// them all; report that instead of a generic "not found".
-				if errors.Is(err, lzraven.ErrUnsupported) {
-					return outfiles, err
-				}
-				log.Error(err.Error())
-			}
-			if goteet {
-				outfiles = append(outfiles, path)
-				found = true
-				if shouldStop(path) {
-					return outfiles, nil
-				}
+		if !validPayload.MatchString(f.Name) {
+			continue
+		}
+		utils.Indent(log.WithFields(log.Fields{
+			"filename": f.Name,
+			"size":     humanize.Bytes(f.UncompressedSize64),
+		}).Debug, 2)("Processing OTA payload")
+		if err := extractRemoteMember(f, destPath, extractPattern, published); err != nil {
+			failures = append(failures, err)
+			// Every payload shares one codec, so an unsupported host fails them all.
+			if errors.Is(err, lzraven.ErrUnsupported) {
+				break
 			}
 		}
+		if stop {
+			break
+		}
 	}
+	if len(outfiles) == 0 && len(failures) == 0 {
+		return nil, fmt.Errorf("%s not found", extractPattern)
+	}
+	return outfiles, stderrors.Join(failures...)
+}
+
+func extractRemoteMember(
+	payload *zip.File, folder, pattern string, published func(string) bool,
+) error {
+	aaPath, err := execabs.LookPath("aa")
+	if payloadReader != nil || err == nil {
+		return extractStagedMember(payload, folder, pattern, aaPath, published)
+	}
+	// The Go fallback writes at most one file per member.
+	found, path, err := Parse(payload, folder, pattern)
 	if found {
-		return outfiles, nil
+		published(path)
 	}
-	return nil, fmt.Errorf("%s not found", extractPattern)
+	return err
 }
 
 // aaParseExtract runs aa extract on a payload member into dir.
@@ -174,71 +190,80 @@ func aaParseExtract(rc io.Reader, name, aaPath, extractPattern, dir string) erro
 	return nil
 }
 
-// Parse parses a ota payload file inside the zip
-func Parse(payload *zip.File, folder, extractPattern string) (bool, string, error) {
+func extractStagedMember(
+	payload *zip.File, folder, pattern, aaPath string, published func(string) bool,
+) (err error) {
+	// Stage under the destination so publication stays on one filesystem.
+	if err := os.MkdirAll(folder, 0o750); err != nil {
+		return fmt.Errorf("failed to create dir %s: %w", folder, err)
+	}
+	dir, err := os.MkdirTemp(folder, ".ota_"+filepath.Base(payload.Name))
+	if err != nil {
+		return fmt.Errorf("failed to create tmp folder: %w", err)
+	}
+	defer func() { err = joinRemoveTempDir(err, payload.Name, dir) }()
 
-	// This is the FAST path: an in-process payload reader, or the 'aa' binary if found on macOS
+	rc, err := payload.Open()
+	if err != nil {
+		return fmt.Errorf("failed to open file in zip %s: %w", payload.Name, err)
+	}
+	defer func() { err = stderrors.Join(err, rc.Close()) }()
+
+	if payloadReader != nil {
+		if err := extractMember(rc, int64(payload.UncompressedSize64), pattern, dir); err != nil {
+			return fmt.Errorf("failed to extract from %s: %w", payload.Name, err)
+		}
+	} else if err := aaParseExtract(rc, payload.Name, aaPath, pattern, dir); err != nil {
+		return err
+	}
+
+	if err := publishStagedFiles(dir, folder, published); err != nil {
+		return fmt.Errorf("failed to publish files from %s: %w", payload.Name, err)
+	}
+	return nil
+}
+
+func publishStagedFiles(dir, folder string, published func(string) bool) error {
+	return filepath.Walk(dir, func(path string, f os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if f.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return fmt.Errorf("failed to locate %s under %s: %w", path, dir, err)
+		}
+		dest := filepath.Join(folder, rel)
+		if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
+			return fmt.Errorf("failed to create dir %s: %w", filepath.Dir(dest), err)
+		}
+		utils.Indent(log.Info, 2)(fmt.Sprintf("Extracting %s\t%s\t%s",
+			f.Mode(), humanize.Bytes(uint64(f.Size())), dest))
+		if err := os.Rename(path, dest); err != nil {
+			return fmt.Errorf("failed to mv file %s to %s: %w", rel, dest, err)
+		}
+		if published(dest) {
+			return filepath.SkipAll
+		}
+		return nil
+	})
+}
+
+// Parse extracts matching files from a ZIP payload and reports the last path.
+func Parse(payload *zip.File, folder, extractPattern string) (bool, string, error) {
 	aaPath, aaErr := execabs.LookPath("aa")
 	if payloadReader != nil || aaErr == nil {
-		// make tmp folder inside folder, so moving files out of it is a rename on one file system
-		if err := os.MkdirAll(folder, 0750); err != nil {
-			return false, "", fmt.Errorf("failed to create dir %s: %v", folder, err)
-		}
-		dir, err := os.MkdirTemp(folder, ".ota_"+filepath.Base(payload.Name))
-		if err != nil {
-			return false, "", fmt.Errorf("failed to create tmp folder: %v", err)
-		}
-		defer os.RemoveAll(dir)
-
-		rc, err := payload.Open()
-		if err != nil {
-			return false, "", fmt.Errorf("failed to open file in zip %s: %v", payload.Name, err)
-		}
-		defer rc.Close()
-
-		if payloadReader != nil {
-			if err := extractMember(rc, int64(payload.UncompressedSize64), extractPattern, dir); err != nil {
-				return false, "", fmt.Errorf("failed to extract from %s: %w", payload.Name, err)
-			}
-		} else if err := aaParseExtract(rc, payload.Name, aaPath, extractPattern, dir); err != nil {
-			return false, "", err
-		}
-
-		// Is folder empty
-		ff, err := os.ReadDir(dir)
-		if err != nil {
-			return false, "", fmt.Errorf("failed to create tmp folder: %v", err)
-		}
-		if len(ff) == 0 {
-			return false, "", nil
-		}
-
-		var fname string
-		err = filepath.Walk(dir, func(path string, f os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-			if !f.IsDir() {
-				rel, err := filepath.Rel(dir, path)
-				if err != nil {
-					return fmt.Errorf("failed to locate %s under %s: %w", path, dir, err)
-				}
-				fname = filepath.Join(folder, rel)
-				if err := os.MkdirAll(filepath.Dir(fname), 0750); err != nil {
-					return fmt.Errorf("failed to create dir %s: %v", filepath.Dir(fname), err)
-				}
-				utils.Indent(log.Info, 2)(fmt.Sprintf("Extracting %s\t%s\t%s", f.Mode(), humanize.Bytes(uint64(f.Size())), fname))
-				if err := os.Rename(path, fname); err != nil {
-					return fmt.Errorf("failed to mv file %s to %s: %v", rel, fname, err)
-				}
-			}
-			return nil
+		var last string
+		err := extractStagedMember(payload, folder, extractPattern, aaPath, func(path string) bool {
+			last = path
+			return false
 		})
 		if err != nil {
-			return false, "", fmt.Errorf("failed to read files in tmp folder: %v", err)
+			return false, "", err
 		}
-
-		return true, fname, nil
+		return last != "", last, nil
 	}
 
 	pData := make([]byte, payload.UncompressedSize64)
