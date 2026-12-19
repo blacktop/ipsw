@@ -22,9 +22,13 @@ THE SOFTWARE.
 package cmd
 
 import (
+	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -32,7 +36,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -82,28 +86,8 @@ var pkgCmd = &cobra.Command{
 	Args:          cobra.ExactArgs(1),
 	SilenceErrors: true,
 	RunE: func(cmd *cobra.Command, args []string) (err error) {
-
 		if Verbose {
 			log.SetLevel(log.DebugLevel)
-		}
-
-		// flags
-		showPayload := viper.GetBool("pkg.pay")
-		showBom := viper.GetBool("pkg.bom")
-		showDistribution := viper.GetBool("pkg.dist")
-		showScripts := viper.GetBool("pkg.scripts")
-		showAll := viper.GetBool("pkg.all")
-		pattern := viper.GetString("pkg.pattern")
-		flat := viper.GetBool("pkg.flat")
-		output := viper.GetString("pkg.output")
-
-		var cwd string
-		if len(output) == 0 {
-			cwd, err = os.Getwd()
-			if err != nil {
-				return fmt.Errorf("failed to get current working directory: %w", err)
-			}
-			output = cwd
 		}
 
 		infile := filepath.Clean(args[0])
@@ -118,341 +102,358 @@ var pkgCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		defer pkg.Close()
+		defer closePkgReader(pkg, &err)
 		if !pkg.ValidSignature() {
 			log.Warn("PKG/XAR file signature is invalid, this may be a corrupted file")
 		}
-		if pattern != "" {
-			found := false
-			re, err := regexp.Compile(pattern)
-			if err != nil {
-				return fmt.Errorf("invalid regex pattern: '%s'", pattern)
-			}
-			var payload *xar.File
-			for _, file := range pkg.Files {
-				if strings.HasSuffix(file.Name, "Payload") {
-					payload = file
-				}
-				if re.MatchString(file.Name) {
-					found = true
-					fname := filepath.Join(output, file.Name)
-					if flat {
-						fname = filepath.Join(output, filepath.Base(file.Name))
-						utils.Indent(log.Info, 2)("Extracting " + strings.TrimPrefix(fname, cwd+"/"))
-					} else {
-						utils.Indent(log.Info, 2)("Extracting " + fname)
-					}
-					if err := os.MkdirAll(filepath.Dir(fname), 0o750); err != nil {
-						return err
-					}
-					in, err := file.Open()
-					if err != nil {
-						return err
-					}
-					defer in.Close()
-					out, err := os.Create(fname)
-					if err != nil {
-						return err
-					}
-					defer out.Close()
-					if _, err := io.Copy(out, in); err != nil {
-						return err
-					}
-				}
-			}
-			if payload != nil {
-				log.Infof("Checking for files in %s...", payload.Name)
-				f, err := payload.Open()
-				if err != nil {
-					return err
-				}
-				var cr *cpio.Reader
-				if IsPBZX, err := magic.IsPBZXData(f); err != nil {
-					return fmt.Errorf("failed to check if %s file is a pbzx file: %w", payload.Name, err)
-				} else if IsPBZX {
-					f.Close() // dumb hack to reset the file pointer
-					f, err = payload.Open()
-					if err != nil {
-						return err
-					}
-					defer f.Close()
-					var pbuf bytes.Buffer
-					if err := pbzx.Extract(context.Background(), f, &pbuf, runtime.NumCPU()); err != nil {
-						return err
-					}
-					cr, err = cpio.NewReader(bytes.NewReader(pbuf.Bytes()), int64(pbuf.Len()))
-					if err != nil {
-						return err
-					}
-				} else {
-					f.Close() // dumb hack to reset the file pointer
-					f, err = payload.Open()
-					if err != nil {
-						return err
-					}
-					defer f.Close()
-					gzr, err := gzip.NewReader(f)
-					if err != nil {
-						return err
-					}
-					defer gzr.Close()
-					data, err := io.ReadAll(gzr)
-					if err != nil {
-						return err
-					}
-					cr, err = cpio.NewReader(bytes.NewReader(data), int64(len(data)))
-					if err != nil {
-						return fmt.Errorf("failed to create cpio reader from %s: %w", payload.Name, err)
-					}
-				}
-				for _, file := range cr.Files {
-					log.Debug(file.Name)
-					if re.MatchString(file.Name) {
-						found = true
-						fname := filepath.Join(output, file.Name)
-						if flat {
-							fname = filepath.Join(output, filepath.Base(file.Name))
-							utils.Indent(log.Info, 2)("Extracting " + strings.TrimPrefix(fname, cwd+"/"))
-						} else {
-							utils.Indent(log.Info, 2)("Extracting " + fname)
-						}
-						if err := os.MkdirAll(filepath.Dir(fname), 0o750); err != nil {
-							return err
-						}
-						in, err := file.Open()
-						if err != nil {
-							return err
-						}
-						defer in.Close()
-						out, err := os.Create(fname)
-						if err != nil {
-							return err
-						}
-						defer out.Close()
-						if _, err := io.Copy(out, in); err != nil {
-							return err
-						}
-					}
-				}
-				if !found {
-					log.Warnf("No files found that match pattern '%s'", pattern)
-				}
-			}
-		} else {
-			var names []string
-			var payload *xar.File
-			var bomFile *xar.File
-			var scripts *xar.File
-			var distribution *xar.File
 
-			for _, file := range pkg.Files {
-				names = append(names, file.Name)
-				if strings.HasSuffix(file.Name, "Payload") {
-					payload = file
-				}
-				if strings.Contains(file.Name, "Bom") {
-					bomFile = file
-				}
-				if strings.Contains(file.Name, "Distribution") {
-					distribution = file
-				}
-				if strings.Contains(file.Name, "Scripts") {
-					scripts = file
-				}
-			}
+		files := slices.Collect(maps.Values(pkg.Files))
+		slices.SortFunc(files, func(a, b *xar.File) int {
+			return cmp.Or(strings.Compare(a.Name, b.Name), cmp.Compare(a.Id, b.Id))
+		})
+		if pattern := viper.GetString("pkg.pattern"); pattern != "" {
+			return extractPkg(files, pattern, viper.GetString("pkg.output"), viper.GetBool("pkg.flat"))
+		}
+		return listPkg(files)
+	},
+}
 
-			sort.StringSlice(names).Sort()
+func listPkg(files []*xar.File) error {
+	all := viper.GetBool("pkg.all")
+	if all || (!viper.GetBool("pkg.bom") && !viper.GetBool("pkg.dist")) {
+		log.Info("Package contents")
+		for _, file := range files {
+			fmt.Println(file.Name)
+		}
+	}
+	return listPkgSections(files, all)
+}
 
-			if showAll || (!showBom && !showDistribution) {
-				log.Info("Package contents")
-				for _, name := range names {
-					fmt.Println(name)
-				}
-			}
-
-			if payload != nil && (showPayload || showAll) {
-				log.Infof("Parsing %s...", payload.Name)
-				f, err := payload.Open()
-				if err != nil {
-					return err
-				}
-				defer f.Close()
-				var cr *cpio.Reader
-				if IsPBZX, err := magic.IsPBZXData(f); err != nil {
-					return fmt.Errorf("failed to check if %s file is a pbzx file: %w", payload.Name, err)
-				} else if IsPBZX {
-					f.Close() // dumb hack to reset the file pointer
-					f, err = payload.Open()
-					if err != nil {
-						return err
-					}
-					defer f.Close()
-					var pbuf bytes.Buffer
-					if err := pbzx.Extract(context.Background(), f, &pbuf, runtime.NumCPU()); err != nil {
-						return err
-					}
-					cr, err = cpio.NewReader(bytes.NewReader(pbuf.Bytes()), int64(pbuf.Len()))
-					if err != nil {
-						return err
-					}
-				} else {
-					f.Close() // dumb hack to reset the file pointer
-					f, err = payload.Open()
-					if err != nil {
-						return err
-					}
-					defer f.Close()
-					gzr, err := gzip.NewReader(f)
-					if err != nil {
-						return err
-					}
-					defer gzr.Close()
-					data, err := io.ReadAll(gzr)
-					if err != nil {
-						return err
-					}
-					cr, err = cpio.NewReader(bytes.NewReader(data), int64(len(data)))
-					if err != nil {
-						return fmt.Errorf("failed to create cpio reader from %s: %w", payload.Name, err)
-					}
-				}
-				var keys []string
-				for key := range maps.Keys(cr.Files) {
-					keys = append(keys, key)
-				}
-				sort.Strings(keys)
-				w := tabwriter.NewWriter(os.Stdout, 0, 0, 1, ' ', tabwriter.DiscardEmptyColumns)
-				for _, key := range keys {
-					if cr.Files[key].Info.Mode.IsDir() {
-						// fmt.Fprintf(w, "%s\t%s\t%s\n", f.Mode(), f.ModTime().Format(time.RFC3339), f.Name())
-					} else {
-						fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", cr.Files[key].Info.Mode, cr.Files[key].Info.Mtime.Format(time.RFC3339), humanize.Bytes(uint64(cr.Files[key].Size)), cr.Files[key].Name)
-					}
-				}
-				w.Flush()
-			}
-
-			if bomFile != nil && (showBom || showAll) {
-				log.Infof("Parsing %s...", bomFile.Name)
-				f, err := bomFile.Open()
-				if err != nil {
-					return err
-				}
-				defer f.Close()
-
-				data, err := io.ReadAll(f)
-				if err != nil {
-					return err
-				}
-				bm, err := bom.New(bytes.NewReader(data))
-				if err != nil {
-					return err
-				}
-				files, err := bm.GetPaths()
-				if err != nil {
-					return err
-				}
-
-				w := tabwriter.NewWriter(os.Stdout, 0, 0, 1, ' ', tabwriter.DiscardEmptyColumns)
-				for _, f := range files {
-					if f.IsDir() {
-						// fmt.Fprintf(w, "%s\t%s\t%s\n", f.Mode(), f.ModTime().Format(time.RFC3339), f.Name())
-					} else {
-						fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", f.Mode(), f.ModTime().Format(time.RFC3339), humanize.Bytes(uint64(f.Size())), f.Name())
-					}
-				}
-				w.Flush()
-			}
-
-			if distribution != nil && (showDistribution || showAll) {
-				log.Infof("Parsing %s...", distribution.Name)
-				f, err := distribution.Open()
-				if err != nil {
-					return err
-				}
-				defer f.Close()
-				dist, err := distrib.Read(f)
-				if err != nil {
-					return err
-				}
-				utils.Indent(log.Info, 2)("Distribution Scripts")
-				if main, ok := dist.GetScripts()["main"]; ok {
-					for _, script := range main {
-						if utils.ColorAllowed() {
-							quick.Highlight(os.Stdout, script, "js", "terminal256", "nord")
-						} else {
-							fmt.Print(script)
-						}
-					}
-				}
-			}
-
-			if scripts != nil && (showScripts || showAll) {
-				log.Infof("Checking for scripts in %s...", scripts.Name)
-				sf, err := scripts.Open()
-				if err != nil {
-					return err
-				}
-				defer sf.Close()
-				gzr, err := gzip.NewReader(sf)
-				if err != nil {
-					return fmt.Errorf("failed to create gzip reader: %v", err)
-				}
-				defer gzr.Close()
-				var buf bytes.Buffer
-				if _, err := io.Copy(&buf, gzr); err != nil {
-					return fmt.Errorf("failed to read gzip data: %v", err)
-				}
-				cr, err := cpio.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
-				if err != nil {
-					return err
-				}
-				for _, file := range cr.Files {
-					utils.Indent(log.Info, 2)(file.Name)
-					openedFile, err := file.Open()
-					if err != nil {
-						return fmt.Errorf("failed to open file %s: %v", file.Name, err)
-					}
-					defer openedFile.Close()
-					data, err := io.ReadAll(openedFile)
-					if err != nil {
-						return fmt.Errorf("failed to read file %s: %v", file.Name, err)
-					}
-					var lexerName string
-					for line := range strings.Lines(string(data)) {
-						switch {
-						case strings.Contains(line, "perl"):
-							lexerName = "perl"
-						case strings.Contains(line, "python"):
-							lexerName = "python"
-						case strings.Contains(line, "bash"):
-							lexerName = "bash"
-						case strings.Contains(line, "sh"):
-							lexerName = "sh"
-						case strings.Contains(line, "zsh"):
-							lexerName = "zsh"
-						case strings.Contains(line, "fish"):
-							lexerName = "fish"
-						case strings.Contains(line, "ruby"):
-							lexerName = "ruby"
-						case strings.Contains(line, "php"):
-							lexerName = "php"
-						case strings.Contains(line, "lua"):
-							lexerName = "lua"
-						default:
-							lexerName = "sh"
-						}
-						break
-					}
-					if utils.ColorAllowed() {
-						quick.Highlight(os.Stdout, string(data), lexerName, "terminal256", "nord")
-					} else {
-						fmt.Print(string(data))
-					}
-				}
+func listPkgSections(files []*xar.File, all bool) error {
+	sections := pkgSections(files)
+	for _, section := range []struct {
+		flag string
+		list func(*xar.File) error
+	}{
+		{"pay", listPkgPayload}, {"bom", listPkgBom},
+		{"dist", listPkgDistribution}, {"scripts", listPkgScripts},
+	} {
+		if !all && !viper.GetBool("pkg."+section.flag) {
+			continue
+		}
+		for _, file := range sections[section.flag] {
+			if err := section.list(file); err != nil {
+				return fmt.Errorf("list %s: %w", file.Name, err)
 			}
 		}
+	}
+	return nil
+}
 
-		return nil
-	},
+func pkgSections(files []*xar.File) map[string][]*xar.File {
+	sections := make(map[string][]*xar.File)
+	for _, file := range files {
+		switch {
+		case strings.HasSuffix(file.Name, "Payload"):
+			sections["pay"] = append(sections["pay"], file)
+		case strings.Contains(filepath.Base(file.Name), "Bom"):
+			sections["bom"] = append(sections["bom"], file)
+		case strings.Contains(file.Name, "Distribution"):
+			sections["dist"] = []*xar.File{file}
+		case strings.Contains(file.Name, "Scripts"):
+			sections["scripts"] = []*xar.File{file}
+		}
+	}
+	return sections
+}
+
+func closePkgReader(r io.Closer, err *error) {
+	*err = errors.Join(*err, r.Close())
+}
+
+func readPkgPayload(payload *xar.File) (reader *cpio.Reader, err error) {
+	f, err := payload.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer closePkgReader(f, &err)
+	in := bufio.NewReader(f)
+	header, err := in.Peek(4)
+	if err != nil {
+		return nil, err
+	}
+	if binary.BigEndian.Uint32(header) == magic.MagicPBZX {
+		var buf bytes.Buffer
+		if err := pbzx.Extract(context.Background(), in, &buf, runtime.GOMAXPROCS(0)); err != nil {
+			return nil, err
+		}
+		return cpio.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	}
+	return readPkgGzip(in)
+}
+
+func readPkgGzip(in io.Reader) (reader *cpio.Reader, err error) {
+	gzr, err := gzip.NewReader(in)
+	if err != nil {
+		return nil, err
+	}
+	defer closePkgReader(gzr, &err)
+	data, err := io.ReadAll(gzr)
+	if err != nil {
+		return nil, err
+	}
+	return cpio.NewReader(bytes.NewReader(data), int64(len(data)))
+}
+
+func listPkgPayload(payload *xar.File) error {
+	log.Infof("Parsing %s...", payload.Name)
+	cr, err := readPkgPayload(payload)
+	if err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 1, ' ', tabwriter.DiscardEmptyColumns)
+	for _, key := range slices.Sorted(maps.Keys(cr.Files)) {
+		f := cr.Files[key]
+		if !f.Info.Mode.IsDir() {
+			if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", f.Info.Mode, f.Info.Mtime.Format(time.RFC3339),
+				humanize.Bytes(uint64(f.Size)), f.Name); err != nil {
+				return err
+			}
+		}
+	}
+	return w.Flush()
+}
+
+func listPkgBom(file *xar.File) (err error) {
+	log.Infof("Parsing %s...", file.Name)
+	in, err := file.Open()
+	if err != nil {
+		return err
+	}
+	defer closePkgReader(in, &err)
+	data, err := io.ReadAll(in)
+	if err != nil {
+		return err
+	}
+	bm, err := bom.New(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	files, err := bm.GetPaths()
+	if err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 1, ' ', tabwriter.DiscardEmptyColumns)
+	for _, f := range files {
+		if !f.IsDir() {
+			if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", f.Mode(), f.ModTime().Format(time.RFC3339),
+				humanize.Bytes(uint64(f.Size())), f.Name()); err != nil {
+				return err
+			}
+		}
+	}
+	return w.Flush()
+}
+
+func listPkgDistribution(distribution *xar.File) (err error) {
+	log.Infof("Parsing %s...", distribution.Name)
+	f, err := distribution.Open()
+	if err != nil {
+		return err
+	}
+	defer closePkgReader(f, &err)
+	dist, err := distrib.Read(f)
+	if err != nil {
+		return err
+	}
+	utils.Indent(log.Info, 2)("Distribution Scripts")
+	for _, script := range dist.GetScripts()["main"] {
+		if utils.ColorAllowed() {
+			if err := quick.Highlight(os.Stdout, script, "js", "terminal256", "nord"); err != nil {
+				return err
+			}
+		} else {
+			fmt.Print(script)
+		}
+	}
+	return nil
+}
+
+func listPkgScripts(scripts *xar.File) (err error) {
+	log.Infof("Checking for scripts in %s...", scripts.Name)
+	sf, err := scripts.Open()
+	if err != nil {
+		return err
+	}
+	defer closePkgReader(sf, &err)
+	cr, err := readPkgGzip(sf)
+	if err != nil {
+		return err
+	}
+	for _, file := range cr.Files {
+		if err := showPkgScript(file); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func showPkgScript(file *cpio.File) (err error) {
+	utils.Indent(log.Info, 2)(file.Name)
+	openedFile, err := file.Open()
+	if err != nil {
+		return fmt.Errorf("failed to open file %s: %v", file.Name, err)
+	}
+	defer closePkgReader(openedFile, &err)
+	data, err := io.ReadAll(openedFile)
+	if err != nil {
+		return fmt.Errorf("failed to read file %s: %v", file.Name, err)
+	}
+
+	if utils.ColorAllowed() {
+		return quick.Highlight(os.Stdout, string(data), pkgScriptLexer(data), "terminal256", "nord")
+	}
+	_, err = os.Stdout.Write(data)
+	return err
+}
+
+func pkgScriptLexer(data []byte) string {
+	line, _, _ := strings.Cut(string(data), "\n")
+	lexers := []string{"perl", "python", "bash", "sh", "zsh", "fish", "ruby", "php", "lua"}
+	for _, name := range lexers {
+		if strings.Contains(line, name) {
+			return name
+		}
+	}
+	return "sh"
+}
+
+func extractPkg(files []*xar.File, pattern, output string, flat bool) error {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return fmt.Errorf("invalid regex pattern %q: %w", pattern, err)
+	}
+	if output == "" {
+		output, err = os.Getwd()
+		if err != nil {
+			return err
+		}
+	}
+	found := false
+	match := func(name string, open func() (io.ReadCloser, error)) error {
+		if !re.MatchString(name) {
+			return nil
+		}
+		found = true
+		if flat {
+			name = filepath.Base(name)
+		}
+		return writePkgFile(output, strings.TrimLeft(name, "/"), open)
+	}
+	if err := matchPkgFiles(files, match); err != nil {
+		return err
+	}
+	if !found {
+		log.Warnf("No files found that match pattern '%s'", pattern)
+	}
+	return nil
+}
+
+type pkgMatch func(name string, open func() (io.ReadCloser, error)) error
+
+func matchPkgFiles(files []*xar.File, match pkgMatch) error {
+	for _, file := range files {
+		if err := match(file.Name, file.Open); err != nil {
+			return err
+		}
+		if strings.HasSuffix(file.Name, "Payload") {
+			if err := extractPkgPayload(file, match); err != nil {
+				return fmt.Errorf("extract %s: %w", file.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func extractPkgPayload(file *xar.File, match pkgMatch) error {
+	log.Infof("Checking for files in %s...", file.Name)
+	cr, err := readPkgPayload(file)
+	if err != nil {
+		return err
+	}
+	for _, key := range slices.Sorted(maps.Keys(cr.Files)) {
+		f := cr.Files[key]
+		if err := match(f.Name, f.Open); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writePkgFile(output, name string, open func() (io.ReadCloser, error)) (err error) {
+	in, err := open()
+	if err != nil {
+		return err
+	}
+	defer closePkgReader(in, &err)
+	if err := os.MkdirAll(output, 0o750); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(output)
+	if err != nil {
+		return err
+	}
+	defer closePkgReader(root, &err)
+	if err := root.MkdirAll(filepath.Dir(name), 0o750); err != nil {
+		return err
+	}
+	dest := filepath.Join(output, name)
+	out, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
+	if errors.Is(err, os.ErrExist) {
+		return comparePkgFile(root, name, in)
+	}
+	if err != nil {
+		return fmt.Errorf("create %s: %w", dest, err)
+	}
+	utils.Indent(log.Info, 2)("Extracting " + dest)
+	_, err = io.Copy(out, in)
+	return errors.Join(err, out.Close())
+}
+
+func comparePkgFile(root *os.Root, name string, in io.Reader) (err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("conflicting destination %s: %w", filepath.Join(root.Name(), name), err)
+		}
+	}()
+	info, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("existing path is not a regular file")
+	}
+	prev, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer closePkgReader(prev, &err)
+	return comparePkgContents(prev, in)
+}
+
+func comparePkgContents(prev, in io.Reader) error {
+	var a, b [32 * 1024]byte
+	for {
+		n, err := io.ReadFull(prev, a[:])
+		m, nextErr := io.ReadFull(in, b[:])
+		if !bytes.Equal(a[:n], b[:m]) {
+			return errors.New("contents differ")
+		}
+		if err == nextErr && (err == io.EOF || err == io.ErrUnexpectedEOF) {
+			return nil
+		}
+		if readErr := errors.Join(err, nextErr); readErr != nil {
+			return readErr
+		}
+	}
 }
