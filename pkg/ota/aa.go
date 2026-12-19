@@ -1457,6 +1457,15 @@ func (f *File) Section() (section *io.SectionReader, ok bool) {
 	return f.entry.Section()
 }
 
+// ZIP's Stat reports only the base name. Plist selection needs the archive path.
+func (f *File) openZipMember() (io.ReadCloser, error) {
+	rc, err := f.zfile.Open()
+	if err != nil {
+		return nil, err
+	}
+	return &otaReader{rc: rc, f: f}, nil
+}
+
 func (f *File) Open(decomp bool) (io.ReadCloser, error) {
 	var mdata [4]byte
 	var rc io.ReadCloser
@@ -1468,7 +1477,7 @@ func (f *File) Open(decomp bool) (io.ReadCloser, error) {
 		if _, err := zf.Read(mdata[:]); err != nil {
 			zf.Close()
 			if err == io.EOF {
-				return f.zfile.Open()
+				return f.openZipMember()
 			}
 			return nil, err
 		}
@@ -1493,7 +1502,7 @@ func (f *File) Open(decomp bool) (io.ReadCloser, error) {
 			}
 			fallthrough
 		default:
-			return f.zfile.Open()
+			return f.openZipMember()
 		}
 	}
 

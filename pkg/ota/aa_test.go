@@ -13,7 +13,205 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/blacktop/go-plist"
+	"github.com/blacktop/ipsw/pkg/ota/types"
 )
+
+type archiveMember struct {
+	name string
+	data []byte
+}
+
+func zipMembers(t *testing.T, method uint16, members ...archiveMember) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, m := range members {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: m.name, Method: method})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(m.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func plistMember(t *testing.T, name string, values map[string]any) archiveMember {
+	t.Helper()
+	data, err := plist.Marshal(values, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return archiveMember{name, data}
+}
+
+func appleArchive(members []archiveMember) []byte {
+	var data []byte
+	for _, m := range members {
+		fields := binary.LittleEndian.AppendUint16([]byte("TYP1FPATP"), uint16(len(m.name)))
+		fields = append(fields, m.name...)
+		fields = binary.LittleEndian.AppendUint16(append(fields, "DATA"...), uint16(len(m.data)))
+		data = append(data, "AA01"...)
+		data = binary.LittleEndian.AppendUint16(data, uint16(6+len(fields)))
+		data = append(data, fields...)
+		data = append(data, m.data...)
+	}
+	return data
+}
+
+func metadataArchive(t *testing.T, format string, members []archiveMember) *AA {
+	t.Helper()
+	var data []byte
+	switch format {
+	case "store":
+		data = zipMembers(t, zip.Store, members...)
+	case "deflate":
+		data = zipMembers(t, zip.Deflate, members...)
+	case "pbzx":
+		var wrapped []archiveMember
+		for _, m := range members {
+			header := []byte("pbzx")
+			for range 3 {
+				header = binary.BigEndian.AppendUint64(header, uint64(len(m.data)))
+			}
+			wrapped = append(wrapped, archiveMember{m.name, append(header, m.data...)})
+		}
+		data = zipMembers(t, zip.Store, wrapped...)
+	case "aa":
+		data = appleArchive(members)
+	}
+	a, err := NewOTA(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func checkUpdate(t *testing.T, p types.Asset, prerequisite string, splat bool) {
+	t.Helper()
+	if p.Build != "25G241" || p.OSVersion != "26.7.1" ||
+		p.PrerequisiteBuild != prerequisite || p.SplatOnly != splat {
+		t.Errorf("outer build=%q OS=%q prerequisite=%q splat=%t",
+			p.Build, p.OSVersion, p.PrerequisiteBuild, p.SplatOnly)
+	}
+}
+
+func checkOTAInfo(t *testing.T, a *AA, prerequisite string, splat, inner bool) {
+	t.Helper()
+	i, err := a.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i.Plists.Type != "OTA" || i.Plists.OTAInfo == nil {
+		t.Fatal("missing outer OTA record")
+	}
+	checkUpdate(t, i.Plists.MobileAssetProperties, prerequisite, splat)
+	asset := i.Plists.AssetDataInfo
+	if (asset != nil) != inner {
+		t.Errorf("AssetData present = %t, want %t", asset != nil, inner)
+	} else if inner && asset.ProductType != "MacPro7,1" {
+		t.Errorf("AssetData product = %q, want MacPro7,1", asset.ProductType)
+	}
+}
+
+func TestOTAInfoMemberNames(t *testing.T) {
+	inner := plistMember(t, "AssetData/Info.plist", map[string]any{"ProductType": "MacPro7,1"})
+	for _, update := range []struct {
+		name, prerequisite string
+		splat              bool
+	}{
+		{"full", "", false},
+		{"delta", "25G229", false},
+		{"splat", "", true},
+	} {
+		outer := plistMember(t, "Info.plist", map[string]any{
+			"MobileAssetProperties": map[string]any{
+				"Build": "25G241", "OSVersion": "26.7.1",
+				"PrerequisiteBuild": update.prerequisite, "SplatOnly": update.splat,
+			},
+		})
+		for order, members := range map[string][]archiveMember{
+			"outer-only":  {outer},
+			"inner-first": {inner, outer},
+			"inner-last":  {outer, inner},
+		} {
+			for _, format := range []string{"store", "deflate", "pbzx", "aa"} {
+				t.Run(format+"/"+update.name+"/"+order, func(t *testing.T) {
+					a := metadataArchive(t, format, members)
+					checkOTAInfo(t, a, update.prerequisite, update.splat, order != "outer-only")
+				})
+			}
+		}
+	}
+}
+
+func TestOTAInfoBuildManifest(t *testing.T) {
+	root := plistMember(t, "Info.plist", map[string]any{"CFBundleName": "OTA"})
+	manifest := func(prefix, build string) archiveMember {
+		return plistMember(t, prefix+"BuildManifest.plist", map[string]any{
+			"ProductBuildVersion": build,
+		})
+	}
+	restore := manifest("AssetData/Restore/", "RESTORE")
+	primary := manifest("", "PRIMARY")
+	boot := manifest("AssetData/boot/", "PRIMARY")
+	for _, tc := range []struct {
+		name, want string
+		members    []archiveMember
+	}{
+		{"fallback", "RESTORE", []archiveMember{root, restore}},
+		{"root-first", "PRIMARY", []archiveMember{root, primary, restore}},
+		{"root-last", "PRIMARY", []archiveMember{root, restore, primary}},
+		{"boot-first", "PRIMARY", []archiveMember{root, boot, restore}},
+		{"boot-last", "PRIMARY", []archiveMember{root, restore, boot}},
+	} {
+		for _, format := range []string{"store", "deflate", "pbzx", "aa"} {
+			t.Run(format+"/"+tc.name, func(t *testing.T) {
+				a := metadataArchive(t, format, tc.members)
+				i, err := a.Info()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if i.Plists.BuildManifest == nil {
+					t.Fatal("missing BuildManifest")
+				}
+				if got := i.Plists.BuildManifest.ProductBuildVersion; got != tc.want {
+					t.Errorf("manifest build = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestZIPMemberStatName(t *testing.T) {
+	for _, data := range []string{"", "a", "regular member"} {
+		member := archiveMember{"AssetData/Info.plist", []byte(data)}
+		a := metadataArchive(t, "store", []archiveMember{member})
+		for _, decompress := range []bool{false, true} {
+			f, err := a.Open(member.name, decompress)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fi, err := f.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if fi.Name() != member.name {
+				t.Errorf("data=%q decompress=%t name=%q, want %q",
+					data, decompress, fi.Name(), member.name)
+			}
+		}
+	}
+}
 
 // TestCopyMatchesFromMountKeepsCopyPhase pins that a copy failure inside a
 // mounted cryptex is reported as `copy`, not as the walk's `dsc-discovery`
