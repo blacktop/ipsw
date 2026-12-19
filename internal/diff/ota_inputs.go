@@ -1040,8 +1040,6 @@ func forEachOTAFirmware(
 	return nil
 }
 
-// collectFeatureFlagsFromMounts walks mounted volumes for
-// /System/Library/FeatureFlags plists and collects their content.
 // collectFeatureFlagsFromMount walks System/Library/FeatureFlags under a
 // single mount root, populating out with mount-relative plist content.
 // The volume label is only used in error messages for context.
@@ -1057,19 +1055,15 @@ func collectFeatureFlagsFromMount(mountPath, volumeLabel string, out map[string]
 		if !strings.HasSuffix(path, ".plist") {
 			return nil
 		}
+		rel, err := filepath.Rel(ffDir, path)
+		if err != nil || !filepath.IsLocal(rel) {
+			return nil
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return fmt.Errorf("failed to read plist %s: %w", path, err)
 		}
-		rel, err := filepath.Rel(ffDir, path)
-		if err != nil {
-			return nil
-		}
-		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return nil
-		}
-		out[rel] = string(data)
-		return nil
+		return recordFeaturePlist(out, rel, string(data))
 	}); err != nil {
 		return fmt.Errorf("failed to walk FeatureFlags in %s: %w", volumeLabel, err)
 	}

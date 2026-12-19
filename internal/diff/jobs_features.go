@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/blacktop/go-plist"
 	"github.com/blacktop/ipsw/internal/diff/storage"
 	"github.com/blacktop/ipsw/internal/search"
 )
@@ -56,24 +57,38 @@ func (j *featuresJob) ProcessVolume(typ, oldRoot, newRoot string) error {
 	if j.nextByVolume[label] == nil {
 		j.nextByVolume[label] = make(map[string]string)
 	}
-	prev := j.prevByVolume[label]
-	next := j.nextByVolume[label]
-	if oldRoot != "" {
-		if err := search.ForEachPlistInMount(oldRoot, "/System/Library/FeatureFlags", func(path, content string) error {
-			prev[path] = content
-			return nil
-		}); err != nil {
-			return err
-		}
+	if err := scanFeaturePlists(oldRoot, j.prevByVolume[label]); err != nil {
+		return err
 	}
-	if newRoot != "" {
-		if err := search.ForEachPlistInMount(newRoot, "/System/Library/FeatureFlags", func(path, content string) error {
-			next[path] = content
-			return nil
-		}); err != nil {
-			return err
-		}
+	return scanFeaturePlists(newRoot, j.nextByVolume[label])
+}
+
+func scanFeaturePlists(root string, out map[string]string) error {
+	if root == "" {
+		return nil
 	}
+	return search.ForEachPlistInMount(root, "/System/Library/FeatureFlags",
+		func(path, content string) error {
+			return recordFeaturePlist(out, path, content)
+		})
+}
+
+// Preserve source XML verbatim. Other encodings need stable text for Git,
+// JSON and the XML-fenced Markdown renderer, including newly added files.
+func recordFeaturePlist(out map[string]string, path, content string) error {
+	var value any
+	decoder := plist.NewDecoder(strings.NewReader(content))
+	if err := decoder.Decode(&value); err != nil {
+		return fmt.Errorf("decode feature plist %s: %w", path, err)
+	}
+	if decoder.Format != plist.XMLFormat {
+		data, err := plist.MarshalIndent(value, plist.XMLFormat, "\t")
+		if err != nil {
+			return fmt.Errorf("encode feature plist %s as XML: %w", path, err)
+		}
+		content = string(data)
+	}
+	out[path] = content
 	return nil
 }
 
@@ -102,7 +117,7 @@ func (j *featuresJob) Finalize() error {
 // *PlistDiff), the scanned path (/System/Library/FeatureFlags) and plist
 // extraction, or the rendered Feature Flags section semantics change in a way
 // that invalidates rows written by a prior ipsw build.
-const featuresCacheVersion = 1
+const featuresCacheVersion = 2
 
 // Version reports the cache payload / output-semantics version. See
 // featuresCacheVersion.
@@ -110,8 +125,8 @@ func (j *featuresJob) Version() int { return featuresCacheVersion }
 
 // OptionsHash digests every output-affecting option for featuresJob. The job
 // has no output-affecting flags: it always scans the fixed
-// /System/Library/FeatureFlags path on every OS volume, captures plist content
-// verbatim, and renders it through the fixed buildPlistDiffByVolume /
+// /System/Library/FeatureFlags path on every OS volume, normalizes plist content
+// for reporting, and renders it through the fixed buildPlistDiffByVolume /
 // renderPlistVolume path. There are no allow/block lists, no verbosity, and no
 // diff-tool selection. The only thing that can change the rendered bytes is the
 // scan/render logic itself, which is tracked by the stable scan-semantics tag

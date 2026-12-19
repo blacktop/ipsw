@@ -122,7 +122,7 @@ func fullHitVolumeDir(t *testing.T, tmpDir, name, marker string) string {
 	}
 	plistBody := `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>Enabled</key><` + marker + `/></dict></plist>
+<plist version="1.0"><dict><key>Marker</key><string>` + marker + `</string></dict></plist>
 `
 	if err := os.WriteFile(featurePlist, []byte(plistBody), 0o644); err != nil {
 		t.Fatalf("WriteFile(features): %v", err)
