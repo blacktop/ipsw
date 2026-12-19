@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -55,18 +56,12 @@ func (d *Diff) parseLocalizations() error {
 	nextByVolume := make(map[string]map[string]string)
 	names := unionMountNames(oldMounts, newMounts)
 	for _, name := range names {
-		if mnt, ok := oldMounts[name]; ok {
-			prevByVolume[name] = make(map[string]string)
-			if err := collectLocalizedResourcesFromMount(mnt.MountPath, name, prevByVolume[name]); err != nil {
-				return err
-			}
+		prev, next, err := collectLocalizationPair(name, oldMounts[name].MountPath,
+			newMounts[name].MountPath, d.localizationDevice())
+		if err != nil {
+			return err
 		}
-		if mnt, ok := newMounts[name]; ok {
-			nextByVolume[name] = make(map[string]string)
-			if err := collectLocalizedResourcesFromMount(mnt.MountPath, name, nextByVolume[name]); err != nil {
-				return err
-			}
-		}
+		prevByVolume[name], nextByVolume[name] = prev, next
 	}
 
 	out, err := assembleLocalizationDiffByVolume(names, prevByVolume, nextByVolume)
@@ -97,35 +92,59 @@ func assembleLocalizationDiffByVolume(volumes []string, prev, next map[string]ma
 	return out, nil
 }
 
-// collectLocalizedResourcesFromMount walks a single mount root for
-// localization resources, populating out keyed by the resource path.
-func collectLocalizedResourcesFromMount(mountPath, volumeLabel string, out map[string]string) error {
-	return walkFolderFiles(mountPath, func(_ string, absPath string) error {
-		return collectLocalizedResourceFile(out, volumeLabel, mountPath, absPath)
-	})
+func (d *Diff) localizationDevice() string {
+	if d.conf == nil || d.conf.Device == "" {
+		return ""
+	}
+	product := strings.ToLower(d.New.Info.ProductType(d.conf.Device))
+	family, _, _ := strings.Cut(product, ",")
+	family = strings.TrimRight(family, "0123456789")
+	switch family {
+	case "watch":
+		return "applewatch"
+	case "macbook", "macbookair", "macbookpro", "imac", "macmini", "macpro":
+		return "mac"
+	}
+	return family
 }
 
-func collectLocalizedResourceFile(out map[string]string, mountName, mountPoint, absPath string) error {
-	if !isLocalizedResourcePath(absPath) {
-		return nil
+// Pair paths while both roots are mounted. Only one decoded table pair needs
+// to be resident at a time, even when a volume contains many English variants.
+func collectLocalizationPair(label, oldRoot, newRoot, device string) (
+	map[string]string, map[string]string, error,
+) {
+	type pair struct{ old, new string }
+	paths := make(map[string]pair)
+	for side, root := range []string{oldRoot, newRoot} {
+		if root == "" {
+			continue
+		}
+		err := walkFolderFiles(root, func(rel, path string) error {
+			if !isLocalizedResourcePath(path) || !isUSEnglishLocalizedResourcePath(path) {
+				return nil
+			}
+			key := filepath.ToSlash(filepath.Join(label, rel))
+			p := paths[key]
+			if side == 0 {
+				p.old = path
+			} else {
+				p.new = path
+			}
+			paths[key] = p
+			return nil
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("scan %s localizations: %w", label, err)
+		}
 	}
-	if !isUSEnglishLocalizedResourcePath(absPath) {
-		return nil
+	prev, next := make(map[string]string), make(map[string]string)
+	for key, pair := range paths {
+		old := readLocalizedVariants(pair.old)
+		newer := readLocalizedVariants(pair.new)
+		old.selectInto(prev, key, newer, device)
+		newer.selectInto(next, key, old, device)
 	}
-
-	content, err := normalizeLocalizedResource(absPath)
-	if err != nil {
-		log.Debugf("skipping localization resource %s: %v", absPath, err)
-		return nil
-	}
-	if content == "" {
-		return nil
-	}
-
-	relPath := relativeToRoot(mountPoint, absPath)
-	key := filepath.ToSlash(filepath.Join(mountName, relPath))
-	out[key] = content
-	return nil
+	return prev, next, nil
 }
 
 func isLocalizedResourcePath(path string) bool {
@@ -137,27 +156,61 @@ func isLocalizedResourcePath(path string) bool {
 	}
 }
 
-func normalizeLocalizedResource(path string) (string, error) {
-	data, err := os.ReadFile(filepath.Clean(path))
-	if err != nil {
-		return "", fmt.Errorf("failed to read resource: %w", err)
-	}
+// The empty key holds a .strings or .stringsdict resource. Table keys
+// retain their normalized locale and optional device qualifier until paired.
+type localizedVariants map[string]any
 
-	var decoded map[string]any
-	if _, err := plist.Unmarshal(data, &decoded); err != nil {
-		return "", fmt.Errorf("failed to decode plist resource: %w", err)
+func readLocalizedVariants(path string) localizedVariants {
+	if path == "" {
+		return nil
 	}
-	if strings.EqualFold(filepath.Ext(path), ".loctable") {
-		decoded = filterUSEnglishLocalizationTable(decoded)
-		if len(decoded) == 0 {
-			return "", nil
+	var decoded map[string]any
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err == nil {
+		_, err = plist.Unmarshal(data, &decoded)
+	}
+	if err != nil {
+		log.Debugf("skipping localization resource %s: %v", path, err)
+		return nil
+	}
+	if !strings.EqualFold(filepath.Ext(path), ".loctable") {
+		return localizedVariants{"": decoded}
+	}
+	variants := make(localizedVariants)
+	for _, key := range slices.Sorted(maps.Keys(decoded)) {
+		locale := normalizeLocale(key)
+		base, _, _ := strings.Cut(locale, "~")
+		if base == "en" || strings.HasPrefix(base, "en_") {
+			variants[locale] = decoded[key]
 		}
 	}
+	return variants
+}
 
+func (v localizedVariants) selectInto(out map[string]string, path string,
+	peer localizedVariants, device string,
+) {
+	if plain, ok := v[""]; ok {
+		out[path] = localizedText("", plain)
+		return
+	}
+	locale := v.preferredEnglishLocale(peer, device)
+	if locale == "" && peer != nil {
+		// Neither side can substitute a different variant for the missing one.
+		// Identify the variant in New/Removed, keeping whole-file paths intact.
+		locale = v.preferredEnglishLocale(nil, device)
+		path += " [" + locale + "]"
+	}
+	if locale != "" {
+		out[path] = localizedText("en", v[locale])
+	}
+}
+
+func localizedText(prefix string, value any) string {
 	var lines []string
-	flattenLocalizedValue("", decoded, &lines)
+	flattenLocalizedValue(prefix, value, &lines)
 	slices.Sort(lines)
-	return strings.Join(lines, "\n"), nil
+	return strings.Join(lines, "\n")
 }
 
 func isUSEnglishLocalizedResourcePath(path string) bool {
@@ -185,13 +238,6 @@ func isUSEnglishLproj(locale string) bool {
 	return isUSEnglishLocale(locale)
 }
 
-func filterUSEnglishLocalizationTable(values map[string]any) map[string]any {
-	if locale, ok := preferredEnglishLocale(values); ok {
-		return map[string]any{"en": values[locale]}
-	}
-	return map[string]any{}
-}
-
 func isUSEnglishLocale(locale string) bool {
 	switch normalizeLocale(locale) {
 	case "en", "en_us":
@@ -201,44 +247,40 @@ func isUSEnglishLocale(locale string) bool {
 	}
 }
 
-func preferredEnglishLocale(values map[string]any) (string, bool) {
-	var locales []string
-	for locale := range values {
-		if isEnglishLocale(locale) {
-			locales = append(locales, locale)
+func (v localizedVariants) preferredEnglishLocale(peer localizedVariants, device string) string {
+	best, bestRank := "", math.MaxInt
+	for _, locale := range slices.Sorted(maps.Keys(v)) {
+		if _, shared := peer[locale]; peer != nil && !shared {
+			continue
+		}
+		base, qualifier, _ := strings.Cut(locale, "~")
+		if device != "" && qualifier != "" && qualifier != device {
+			continue
+		}
+		if rank := localeRank(base, qualifier == device); rank < bestRank {
+			best, bestRank = locale, rank
 		}
 	}
-	if len(locales) == 0 {
-		return "", false
-	}
-
-	sortLocales(locales)
-	for _, preferred := range [...]string{"en_us", "en"} {
-		for _, locale := range locales {
-			if normalizeLocale(locale) == preferred {
-				return locale, true
-			}
-		}
-	}
-	return locales[0], true
+	return best
 }
 
-func isEnglishLocale(locale string) bool {
-	normalized := normalizeLocale(locale)
-	return normalized == "en" || strings.HasPrefix(normalized, "en_")
+// Within each device tier prefer US, then generic, then sorted regional English.
+func localeRank(base string, exact bool) int {
+	offset := 0
+	if !exact {
+		offset = 3
+	}
+	switch base {
+	case "en_us":
+		return offset
+	case "en":
+		return offset + 1
+	}
+	return offset + 2
 }
 
 func normalizeLocale(locale string) string {
 	return strings.ToLower(strings.ReplaceAll(locale, "-", "_"))
-}
-
-func sortLocales(locales []string) {
-	slices.SortFunc(locales, func(a, b string) int {
-		if cmp := strings.Compare(normalizeLocale(a), normalizeLocale(b)); cmp != 0 {
-			return cmp
-		}
-		return strings.Compare(a, b)
-	})
 }
 
 func flattenLocalizedValue(prefix string, value any, lines *[]string) {

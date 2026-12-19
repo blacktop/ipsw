@@ -2,11 +2,9 @@ package diff
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/blacktop/ipsw/internal/diff/storage"
-	"github.com/blacktop/ipsw/internal/search"
 )
 
 // locsJob diffs localized resources (.strings, .stringsdict, .loctable)
@@ -50,28 +48,11 @@ func (j *locsJob) Needs(typ string) bool {
 func (j *locsJob) ProcessVolume(typ, oldRoot, newRoot string) error {
 	label := volumeListDMGLabel(typ)
 	trackVolumeOnce(&j.volumes, label)
-	if j.prevByVolume[label] == nil {
-		j.prevByVolume[label] = make(map[string]string)
+	prev, next, err := collectLocalizationPair(label, oldRoot, newRoot, j.d.localizationDevice())
+	if err != nil {
+		return err
 	}
-	if j.nextByVolume[label] == nil {
-		j.nextByVolume[label] = make(map[string]string)
-	}
-	prev := j.prevByVolume[label]
-	next := j.nextByVolume[label]
-	if oldRoot != "" {
-		if err := search.ForEachFileInMount(oldRoot, label, "", func(_, rel string) error {
-			return collectLocalizedResourceFile(prev, label, oldRoot, filepath.Join(oldRoot, rel))
-		}); err != nil {
-			return fmt.Errorf("failed to scan %s localizations: %w", label, err)
-		}
-	}
-	if newRoot != "" {
-		if err := search.ForEachFileInMount(newRoot, label, "", func(_, rel string) error {
-			return collectLocalizedResourceFile(next, label, newRoot, filepath.Join(newRoot, rel))
-		}); err != nil {
-			return fmt.Errorf("failed to scan %s localizations: %w", label, err)
-		}
-	}
+	j.prevByVolume[label], j.nextByVolume[label] = prev, next
 	return nil
 }
 
@@ -100,22 +81,16 @@ func (j *locsJob) Finalize() error {
 // localized-resource scan (.strings / .stringsdict / .loctable selection and
 // extraction), or the rendered Localizations section semantics change in a way
 // that invalidates rows written by a prior ipsw build.
-const locsCacheVersion = 1
+const locsCacheVersion = 2
 
 // Version reports the cache payload / output-semantics version. See
 // locsCacheVersion.
 func (j *locsJob) Version() int { return locsCacheVersion }
 
-// OptionsHash digests every output-affecting option for locsJob. The job has no
-// output-affecting flags: it always scans every OS volume for the fixed
-// localized-resource set (.strings / .stringsdict / .loctable), captures their
-// content, and renders it through the fixed assembleLocalizationDiffByVolume /
-// renderPlistVolume path. There are no allow/block lists, no verbosity, and no
-// diff-tool selection. The only thing that can change the rendered bytes is the
-// scan/render logic itself, which is tracked by the stable scan-semantics tag
-// and locsCacheVersion.
+// OptionsHash includes the device family used to choose table variants.
 func (j *locsJob) OptionsHash() string {
-	return constOptionsHash("localizations-options-v-root-symlinks", locsCacheVersion)
+	tag := "localizations-options-v-root-symlinks:" + j.d.localizationDevice()
+	return constOptionsHash(tag, locsCacheVersion)
 }
 
 // InputHash digests the task-scope inputs: the old and new BuildManifest DMG

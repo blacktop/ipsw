@@ -225,10 +225,9 @@ func TestNormalizeLocalizedResourceFlattensLoctable(t *testing.T) {
 		t.Fatalf("failed to write test loctable: %v", err)
 	}
 
-	normalized, err := normalizeLocalizedResource(path)
-	if err != nil {
-		t.Fatalf("normalizeLocalizedResource returned error: %v", err)
-	}
+	out := make(map[string]string)
+	readLocalizedVariants(path).selectInto(out, path, nil, "")
+	normalized := out[path]
 
 	for _, needle := range []string{
 		`en.BLOCKLIST_LIMIT_ALERT_TITLE = "Blocked Contacts Limit Reached"`,
@@ -271,10 +270,9 @@ func TestNormalizeLocalizedResourceFallsBackToAvailableEnglishLoctable(t *testin
 		t.Fatalf("failed to write test loctable: %v", err)
 	}
 
-	normalized, err := normalizeLocalizedResource(path)
-	if err != nil {
-		t.Fatalf("normalizeLocalizedResource returned error: %v", err)
-	}
+	out := make(map[string]string)
+	readLocalizedVariants(path).selectInto(out, path, nil, "")
+	normalized := out[path]
 
 	if !strings.Contains(normalized, `en.CFBundleName = "NFLocationService"`) {
 		t.Fatalf("normalized resource missing fallback English locale:\n%s", normalized)
@@ -309,10 +307,9 @@ func TestNormalizeLocalizedResourcePrefersUSEnglishLoctable(t *testing.T) {
 		t.Fatalf("failed to write test loctable: %v", err)
 	}
 
-	normalized, err := normalizeLocalizedResource(path)
-	if err != nil {
-		t.Fatalf("normalizeLocalizedResource returned error: %v", err)
-	}
+	out := make(map[string]string)
+	readLocalizedVariants(path).selectInto(out, path, nil, "")
+	normalized := out[path]
 
 	if !strings.Contains(normalized, `en.BLOCKLIST_LIMIT_ALERT_TITLE = "Blocked Contacts Limit Reached"`) {
 		t.Fatalf("normalized resource should prefer US English:\n%s", normalized)
@@ -342,5 +339,90 @@ func TestUSEnglishLocalizedResourcePathFilter(t *testing.T) {
 		if got := isUSEnglishLocalizedResourcePath(tt.path); got != tt.want {
 			t.Fatalf("isUSEnglishLocalizedResourcePath(%q) = %t, want %t", tt.path, got, tt.want)
 		}
+	}
+}
+
+func localeFixture(t *testing.T, names map[string]string) string {
+	t.Helper()
+	table := make(map[string]any)
+	for locale, name := range names {
+		table[locale] = map[string]string{"CFBundleName": name}
+	}
+	data, err := plist.Marshal(table, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "Info.loctable"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func localeChanges(t *testing.T, device, oldRoot, newRoot string) *PlistDiff {
+	t.Helper()
+	d := New(&Config{Device: device})
+	job := newLocalizationsJob(d)
+	if err := job.ProcessVolume("fs", oldRoot, newRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := job.Finalize(); err != nil {
+		t.Fatal(err)
+	}
+	return d.Localizations["FileSystem"]
+}
+
+func TestLocalizationDeviceVariants(t *testing.T) {
+	oldRoot := localeFixture(t, map[string]string{
+		"en_AU": "System Settings", "en~iphone": "Settings", "en_AU~applewatch": "Sprocket",
+	})
+	newRoot := localeFixture(t, map[string]string{
+		"en~iphone": "Settings", "en_AU~applewatch": "Clock",
+	})
+	if got := localeChanges(t, "iPhone19,2", oldRoot, newRoot); got != nil {
+		t.Errorf("unrelated device changes: %+v", got)
+	}
+	got := localeChanges(t, "Watch7,1", oldRoot, newRoot)
+	if got == nil || !strings.Contains(got.Updated["FileSystem/Info.loctable"], "Sprocket") {
+		t.Errorf("missing watch change: %+v", got)
+	}
+}
+
+func TestLocalizationCommonVariant(t *testing.T) {
+	oldRoot := localeFixture(t, map[string]string{
+		"en_US": "Generic", "en_US~iphone": "US", "en~iphone": "Phone",
+	})
+	newRoot := localeFixture(t, map[string]string{
+		"en_US": "Generic", "EN~iPhone": "Telephone", "en_AU~iphone": "Regional",
+	})
+	got := localeChanges(t, "iPhone19,2", oldRoot, newRoot)
+	if got == nil {
+		t.Fatal("missing shared iPhone translation change")
+	}
+	patch := got.Updated["FileSystem/Info.loctable"]
+	for _, line := range []string{`-en.CFBundleName = "Phone"`, `+en.CFBundleName = "Telephone"`} {
+		if !strings.Contains(patch, line) {
+			t.Errorf("missing %s in %s", line, patch)
+		}
+	}
+}
+
+func TestLocalizationAbsentQualifier(t *testing.T) {
+	a := localeFixture(t, map[string]string{"en_AU~iphone": "Settings"})
+	b := localeFixture(t, map[string]string{"en_AU~applewatch": "Sprocket"})
+	got := localeChanges(t, "iPhone19,2", a, b)
+	if got == nil || len(got.Updated) != 0 || len(got.New) != 0 || len(got.Removed) != 1 {
+		t.Fatalf("expected only the iPhone variant removal, got %+v", got)
+	}
+	if !strings.Contains(got.Removed[0], "iphone") {
+		t.Errorf("missing variant identity: %v", got.Removed)
+	}
+}
+
+func TestLocalizationDeviceCacheKey(t *testing.T) {
+	phone := newLocalizationsJob(New(&Config{Device: "iPhone19,2"}))
+	watch := newLocalizationsJob(New(&Config{Device: "Watch7,1"}))
+	if phone.OptionsHash() == watch.OptionsHash() {
+		t.Fatal("different device variants share the same cache key")
 	}
 }
