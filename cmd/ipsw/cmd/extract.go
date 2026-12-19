@@ -61,7 +61,8 @@ func init() {
 	extractCmd.Flags().BoolP("files", "f", false, "Extract File System files")
 	extractCmd.Flags().String("ranged-dmg", "fs", "Disk image for --ranged: fs, sys, app, exc")
 	extractCmd.Flags().Bool("ranged", false,
-		"Read remote files with byte ranges without downloading or mounting whole DMGs")
+		"Read remote APFS files by byte range without downloading or mounting the whole DMG. "+
+			"Some builds also support HFS+ and HFSX")
 	extractCmd.Flags().String("pem-db", "", "AEA pem DB JSON file")
 	extractCmd.Flags().StringP("pattern", "p", "", "Extract files that match regex")
 	extractCmd.Flags().StringP("output", "o", "", "Folder to extract files to")
