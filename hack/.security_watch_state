@@ -9660,8 +9660,8 @@
     },
     "149041": {
       "name": "iOS 26.7 and iPadOS 26.7",
-      "etag": "\"2870a-65ec468ac7ec0\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:23 GMT",
+      "etag": "\"2870a-65ec468cb0340\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:25 GMT",
       "vulnerabilities": {
         "CVE-2026-112565": {
           "component": "Model I/O",
@@ -13004,8 +13004,8 @@
     },
     "149043": {
       "name": "macOS Sequoia 15.8",
-      "etag": "\"40f1d-65ec468e987c0\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:27 GMT",
+      "etag": "\"40f1d-65ec468f8ca00\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:28 GMT",
       "vulnerabilities": {
         "CVE-2019-5598": {
           "component": "Kernel",
@@ -34586,8 +34586,8 @@
     },
     "150141": {
       "name": "iOS 27.3 and iPadOS 27.3",
-      "etag": "\"3a3ba-6629e772c2300\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:04 GMT",
+      "etag": "\"3a3ba-6629e774aa780\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:06 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -37562,8 +37562,8 @@
     },
     "150143": {
       "name": "macOS Golden Gate 27.3",
-      "etag": "\"60936-6629e77c4b980\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:14 GMT",
+      "etag": "\"60936-6629e77a63500\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:12 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -40836,8 +40836,8 @@
     },
     "150144": {
       "name": "macOS Tahoe 26.7.4",
-      "etag": "\"4acd9-6629e77e33e00\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:16 GMT",
+      "etag": "\"4acd9-6629e7801c280\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:18 GMT",
       "vulnerabilities": {
         "CVE-2026-112419": {
           "component": "ImageIO",
@@ -45997,8 +45997,8 @@
     },
     "150146": {
       "name": "tvOS 27.3",
-      "etag": "\"1b30d-6629e787bd480\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:26 GMT",
+      "etag": "\"1b30d-6629e785d5000\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:24 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -49025,8 +49025,8 @@
     },
     "150149": {
       "name": "Safari 27.3",
-      "etag": "\"bc31-6629e7923ad40\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:37 GMT",
+      "etag": "\"bc31-6629e790528c0\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:35 GMT",
       "vulnerabilities": {
         "CVE-2026-125350": {
           "component": "libxslt",
@@ -49408,8 +49408,8 @@
     },
     "150150": {
       "name": "Xcode 27.3",
-      "etag": "\"1c09-6629e7960b640\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:41 GMT",
+      "etag": "\"1c09-6629e794231c0\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:39 GMT",
       "vulnerabilities": {
         "CVE-2026-132383": {
           "component": "Xcode",
