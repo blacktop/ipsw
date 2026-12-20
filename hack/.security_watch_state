@@ -2086,8 +2086,8 @@
     },
     "149035": {
       "name": "macOS Golden Gate 27",
-      "etag": "\"731b7-65ec469ce6980\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:42 GMT",
+      "etag": "\"731b7-65ec469ecee00\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:44 GMT",
       "vulnerabilities": {
         "CVE-2019-5598": {
           "component": "Kernel",
@@ -6523,8 +6523,8 @@
     },
     "149037": {
       "name": "watchOS 27",
-      "etag": "\"26442-65ec46972dc00\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:36 GMT",
+      "etag": "\"26442-65ec469545780\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:34 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -7770,8 +7770,8 @@
     },
     "149038": {
       "name": "visionOS 27",
-      "etag": "\"3516a-65ec469afe500\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:40 GMT",
+      "etag": "\"3516a-65ec469916080\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:38 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -13004,8 +13004,8 @@
     },
     "149043": {
       "name": "macOS Sequoia 15.8",
-      "etag": "\"40f1d-65ec468f8ca00\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:28 GMT",
+      "etag": "\"40f1d-65ec468e987c0\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:27 GMT",
       "vulnerabilities": {
         "CVE-2019-5598": {
           "component": "Kernel",
@@ -34586,8 +34586,8 @@
     },
     "150141": {
       "name": "iOS 27.3 and iPadOS 27.3",
-      "etag": "\"3a3ba-6629e774aa780\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:06 GMT",
+      "etag": "\"3a3ba-6629e772c2300\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:04 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -37562,8 +37562,8 @@
     },
     "150143": {
       "name": "macOS Golden Gate 27.3",
-      "etag": "\"60936-6629e77a63500\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:12 GMT",
+      "etag": "\"60936-6629e77c4b980\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:14 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -43382,8 +43382,8 @@
     },
     "150145": {
       "name": "macOS Sequoia 15.8.4",
-      "etag": "\"4d760-6629e78204700\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:20 GMT",
+      "etag": "\"4d760-6629e783ecb80\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:22 GMT",
       "vulnerabilities": {
         "CVE-2026-112412": {
           "component": "APFS",
@@ -45997,8 +45997,8 @@
     },
     "150146": {
       "name": "tvOS 27.3",
-      "etag": "\"1b30d-6629e785d5000\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:24 GMT",
+      "etag": "\"1b30d-6629e787bd480\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:26 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -47613,8 +47613,8 @@
     },
     "150148": {
       "name": "visionOS 27.3",
-      "etag": "\"2aab4-6629e78e6a440\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:33 GMT",
+      "etag": "\"2aab4-6629e78d76200\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:32 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -49025,8 +49025,8 @@
     },
     "150149": {
       "name": "Safari 27.3",
-      "etag": "\"bc31-6629e790528c0\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:35 GMT",
+      "etag": "\"bc31-6629e7923ad40\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:37 GMT",
       "vulnerabilities": {
         "CVE-2026-125350": {
           "component": "libxslt",
