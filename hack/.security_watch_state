@@ -6523,8 +6523,8 @@
     },
     "149037": {
       "name": "watchOS 27",
-      "etag": "\"26442-65ec469545780\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:34 GMT",
+      "etag": "\"26442-65ec46972dc00\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:36 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -7770,8 +7770,8 @@
     },
     "149038": {
       "name": "visionOS 27",
-      "etag": "\"3516a-65ec469916080\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:38 GMT",
+      "etag": "\"3516a-65ec469afe500\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:40 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -9660,8 +9660,8 @@
     },
     "149041": {
       "name": "iOS 26.7 and iPadOS 26.7",
-      "etag": "\"2870a-65ec468cb0340\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:25 GMT",
+      "etag": "\"2870a-65ec468ac7ec0\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:23 GMT",
       "vulnerabilities": {
         "CVE-2026-112565": {
           "component": "Model I/O",
@@ -40836,8 +40836,8 @@
     },
     "150144": {
       "name": "macOS Tahoe 26.7.4",
-      "etag": "\"4acd9-6629e7801c280\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:18 GMT",
+      "etag": "\"4acd9-6629e77e33e00\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:16 GMT",
       "vulnerabilities": {
         "CVE-2026-112419": {
           "component": "ImageIO",
@@ -49408,8 +49408,8 @@
     },
     "150150": {
       "name": "Xcode 27.3",
-      "etag": "\"1c09-6629e7960b640\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:41 GMT",
+      "etag": "\"1c09-6629e794231c0\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:39 GMT",
       "vulnerabilities": {
         "CVE-2026-132383": {
           "component": "Xcode",
