@@ -2086,8 +2086,8 @@
     },
     "149035": {
       "name": "macOS Golden Gate 27",
-      "etag": "\"731b7-65ec469ce6980\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:42 GMT",
+      "etag": "\"731b7-65ec469ecee00\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:44 GMT",
       "vulnerabilities": {
         "CVE-2019-5598": {
           "component": "Kernel",
@@ -9660,8 +9660,8 @@
     },
     "149041": {
       "name": "iOS 26.7 and iPadOS 26.7",
-      "etag": "\"2870a-65ec468ac7ec0\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:23 GMT",
+      "etag": "\"2870a-65ec468cb0340\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:25 GMT",
       "vulnerabilities": {
         "CVE-2026-112565": {
           "component": "Model I/O",
@@ -37562,8 +37562,8 @@
     },
     "150143": {
       "name": "macOS Golden Gate 27.3",
-      "etag": "\"60936-6629e77a63500\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:12 GMT",
+      "etag": "\"60936-6629e77c4b980\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:14 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -43382,8 +43382,8 @@
     },
     "150145": {
       "name": "macOS Sequoia 15.8.4",
-      "etag": "\"4d760-6629e78204700\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:20 GMT",
+      "etag": "\"4d760-6629e783ecb80\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:22 GMT",
       "vulnerabilities": {
         "CVE-2026-112412": {
           "component": "APFS",
@@ -47613,8 +47613,8 @@
     },
     "150148": {
       "name": "visionOS 27.3",
-      "etag": "\"2aab4-6629e78e6a440\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:33 GMT",
+      "etag": "\"2aab4-6629e78d76200\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:32 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -49025,8 +49025,8 @@
     },
     "150149": {
       "name": "Safari 27.3",
-      "etag": "\"bc31-6629e7923ad40\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:37 GMT",
+      "etag": "\"bc31-6629e790528c0\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:35 GMT",
       "vulnerabilities": {
         "CVE-2026-125350": {
           "component": "libxslt",
@@ -49448,8 +49448,8 @@
     },
     "150186": {
       "name": "HomeView Software Version 27.3",
-      "etag": "\"1a3a1-6629e796ff880\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:42 GMT",
+      "etag": "\"1a3a1-6629e798e7d00\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:44 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
