@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/apex/log"
+	"github.com/blacktop/ipsw/internal/atomicfile"
 	"github.com/blacktop/ipsw/internal/magic"
 	"github.com/blacktop/ipsw/internal/spawn"
 	"github.com/blacktop/ipsw/internal/utils"
@@ -622,7 +623,7 @@ func (c *payloadCarrier) link(name string) (dst string, missing bool, err error)
 	if info == nil {
 		return "", err == nil, err
 	}
-	if err := checkPathParent(c.output, dst); err != nil {
+	if err := utils.CheckPathParent(c.output, dst); err != nil {
 		return "", false, err
 	}
 	if _, err := os.Lstat(dst); err == nil {
@@ -660,61 +661,15 @@ func (c *payloadCarrier) check(src string, info fs.FileInfo) error {
 	if c.checked {
 		return nil
 	}
-	if err := checkPathParent(c.output, src); err != nil {
+	if err := utils.CheckPathParent(c.output, src); err != nil {
 		return err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		if err := checkLinkTarget(c.output, src); err != nil {
+		if err := utils.CheckLinkTarget(c.output, src); err != nil {
 			return err
 		}
 	}
 	c.checked = true
-	return nil
-}
-
-// checkPathParent is checkParent for a path that was joined to folder.
-func checkPathParent(folder, path string) error {
-	folder = cmp.Or(folder, ".") // Joining to "" gives a path in the current folder.
-	if filepath.IsAbs(path) && !filepath.IsAbs(folder) {
-		abs, err := filepath.Abs(folder) // Joining to "" also keeps an absolute name.
-		if err != nil {
-			return fmt.Errorf("failed to locate %s: %w", folder, err)
-		}
-		folder = abs
-	}
-	rel, err := filepath.Rel(folder, path)
-	if err != nil {
-		return fmt.Errorf("failed to locate %s under %s: %w", path, folder, err)
-	}
-	return checkParent(folder, rel)
-}
-
-// checkLinkTarget refuses link unless the file it leads to is inside folder.
-func checkLinkTarget(folder, link string) error {
-	target, err := filepath.EvalSymlinks(link)
-	if err != nil {
-		return fmt.Errorf("failed to resolve link %s: %w", link, err)
-	}
-	info, err := os.Stat(target)
-	if err != nil {
-		return err
-	}
-	root, err := os.Stat(cmp.Or(folder, "."))
-	if err != nil {
-		return err
-	}
-	dir := target
-	if !info.IsDir() {
-		dir = filepath.Dir(target)
-	}
-	inside, err := isWithin(root, dir)
-	if err != nil {
-		return fmt.Errorf("failed to compare %s with %s: %w", target, folder, err)
-	}
-	if !inside {
-		return fmt.Errorf("refusing to use %s, a link to %s outside the output folder %s",
-			link, target, folder)
-	}
 	return nil
 }
 
@@ -768,7 +723,7 @@ func (r *Reader) extractStagedApp(file *File, root string) (err error) {
 	// it, the archive readers refuse links themselves. The final "." makes
 	// appDir one of the parents checked.
 	rel := filepath.Join(stagedAppsDir, file.Base())
-	if err := checkParent(root, rel+string(filepath.Separator)+"."); err != nil {
+	if err := utils.CheckParent(root, rel+string(filepath.Separator)+"."); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(appDir, 0o750); err != nil {
@@ -1304,7 +1259,7 @@ func copyMatchesFromMount(file *File, match *regexp.Regexp, mountPoint, output s
 			return nil
 		}
 		fname := filepath.Join(output, strings.TrimPrefix(path, mountPoint))
-		if cerr := utils.MkdirAndCopy(path, fname); cerr != nil {
+		if cerr := copyMounted(path, info, output, fname); cerr != nil {
 			return wrapPhase(PhaseCopy, file.Base(), fmt.Errorf("failed to copy %s to %s: %v", path, fname, cerr))
 		}
 		out = append(out, fname)
@@ -1317,6 +1272,31 @@ func copyMatchesFromMount(file *File, match *regexp.Regexp, mountPoint, output s
 			fmt.Errorf("failed to read files in cryptex folder: %w", err))
 	}
 	return out, errors.Join(walkErrs...)
+}
+
+// copyMounted copies path to dst, below the folder output. A complete copy
+// replaces a link at dst, which may lead outside output; nothing is written
+// through the link.
+func copyMounted(path string, info fs.FileInfo, output, dst string) error {
+	if err := os.MkdirAll(cmp.Or(output, "."), 0o750); err != nil {
+		return err
+	}
+	if err := utils.CheckPathParent(output, dst); err != nil {
+		return err
+	}
+	old, err := os.Lstat(dst)
+	if err != nil || old.Mode()&os.ModeSymlink == 0 || info.Mode()&os.ModeSymlink != 0 {
+		return utils.MkdirAndCopy(path, dst)
+	}
+	src, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+	return atomicfile.Write(dst, info.Mode(), func(f *os.File) error {
+		_, err := io.Copy(f, src)
+		return err
+	})
 }
 
 // stageCryptexDMG RIDIFF-patches the OTA cryptex member into a mountable DMG

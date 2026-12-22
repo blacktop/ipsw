@@ -1,6 +1,7 @@
 package ota
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -587,7 +588,7 @@ func TestCopyOTAFileToPathNeverDestroysExistingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := copyOTAFileToPath(failingOTA{afterBytes: 8}, "some/member", false, dst)
+	err := copyOTAFileToPath(failingOTA{afterBytes: 8}, "some/member", false, dir, dst)
 	if err == nil {
 		t.Fatal("copyOTAFileToPath() = nil, want the read failure")
 	}
@@ -651,7 +652,7 @@ func TestCopyOTAFileToPathMetadataContract(t *testing.T) {
 			}
 			before := beforeFI.Mode().Perm()
 
-			if err := copyOTAFileToPath(okOTA{data: "new"}, "member", false, dst); err != nil {
+			if err := copyOTAFileToPath(okOTA{data: "new"}, "member", false, dir, dst); err != nil {
 				t.Fatalf("copyOTAFileToPath() error = %v", err)
 			}
 
@@ -684,7 +685,7 @@ func TestCopyOTAFileToPathMetadataContract(t *testing.T) {
 		}
 
 		dst := filepath.Join(dir, "dyld_shared_cache_arm64e")
-		if err := copyOTAFileToPath(okOTA{data: "new"}, "member", false, dst); err != nil {
+		if err := copyOTAFileToPath(okOTA{data: "new"}, "member", false, dir, dst); err != nil {
 			t.Fatalf("copyOTAFileToPath() error = %v", err)
 		}
 		fi, err := os.Stat(dst)
@@ -699,7 +700,7 @@ func TestCopyOTAFileToPathMetadataContract(t *testing.T) {
 	t.Run("no staging files survive a successful copy", func(t *testing.T) {
 		dir := t.TempDir()
 		dst := filepath.Join(dir, "dyld_shared_cache_arm64e")
-		if err := copyOTAFileToPath(okOTA{data: "new"}, "member", false, dst); err != nil {
+		if err := copyOTAFileToPath(okOTA{data: "new"}, "member", false, dir, dst); err != nil {
 			t.Fatal(err)
 		}
 		entries, err := os.ReadDir(dir)
@@ -710,6 +711,67 @@ func TestCopyOTAFileToPathMetadataContract(t *testing.T) {
 			t.Errorf("directory = %v, want only the finished file", entries)
 		}
 	})
+}
+
+// TestOTAExtractParentLinks covers every caller of copyOTAFileToPath.
+func TestOTAExtractParentLinks(t *testing.T) {
+	const asset = "System/Library/dyld/dyld_shared_cache_arm64e"
+	var data bytes.Buffer
+	zw := zip.NewWriter(&data)
+	w, err := zw.Create(asset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, "asset"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, flags := range map[string]otaExtractFlags{
+		"all files": {},
+		"one file":  {args: []string{"OTA.zip", asset}},
+		"pattern":   {pattern: "arm64e$", confirm: true},
+		"dyld":      {dyld: true, confirm: true},
+	} {
+		for _, target := range []string{"inside", "../outside"} {
+			t.Run(name+" "+target, func(t *testing.T) {
+				o, err := ota.NewOTA(bytes.NewReader(data.Bytes()), int64(data.Len()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				base := t.TempDir()
+				flags := flags
+				flags.output = base
+				out := filepath.Join(base, "out")
+				for _, dir := range []string{"out/inside", "outside"} {
+					if err := os.MkdirAll(filepath.Join(base, dir), 0o750); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Symlink(target, filepath.Join(out, "System")); err != nil {
+					t.Fatal(err)
+				}
+
+				err = runOTAExtract(io.Discard, flags, o, out)
+				refused := err != nil && strings.Contains(err.Error(), "outside the output folder")
+				if want := target != "inside"; refused != want {
+					t.Errorf("runOTAExtract() error = %v, want refusal %t", err, want)
+				}
+				if entries, err := os.ReadDir(filepath.Join(base, "outside")); err != nil || len(entries) != 0 {
+					t.Errorf("outside holds %v, %v, want nothing", entries, err)
+				}
+				if refused {
+					return
+				}
+				got, err := os.ReadFile(filepath.Join(out, asset))
+				if err != nil || string(got) != "asset" {
+					t.Errorf("%s holds %q, %v, want the asset", asset, got, err)
+				}
+			})
+		}
+	}
 }
 
 type fakePatternPayloadSource struct {

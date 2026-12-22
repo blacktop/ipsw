@@ -95,7 +95,7 @@ type dscSource interface {
 	GetPayloadFilesWithCallback(pattern, payloadRange, output string, onFile func(dst string)) error
 	AssetNames() []string   // non-dir OTA archive member names
 	PostBOMNames() []string // non-dir post.bom entry names
-	CopyAsset(name, outputPath string) error
+	CopyAsset(name, output, outputPath string) error
 }
 
 type dscOptions struct {
@@ -344,7 +344,7 @@ func dscFromAssets(src dscSource, opts dscOptions, rep *dscReport) {
 			rep.addErrors(ota.PhaseCopy, sourceOTAAsset, err)
 			continue
 		}
-		if err := src.CopyAsset(name, fname); err != nil {
+		if err := src.CopyAsset(name, opts.Output, fname); err != nil {
 			// copyOTAFileToPath renames into place, so a failure never disturbs a
 			// file an earlier source already reported at this path.
 			rep.addErrors(ota.PhaseCopy, sourceOTAAsset, err)
@@ -518,6 +518,6 @@ func (s otaDSCSource) PostBOMNames() []string {
 	return out
 }
 
-func (s otaDSCSource) CopyAsset(name, outputPath string) error {
-	return copyOTAFileToPath(s.AA, name, s.decomp, outputPath)
+func (s otaDSCSource) CopyAsset(name, output, outputPath string) error {
+	return copyOTAFileToPath(s.AA, name, s.decomp, output, outputPath)
 }

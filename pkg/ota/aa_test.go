@@ -309,6 +309,93 @@ func TestCopyMatchesFromMountCopiesMatches(t *testing.T) {
 	}
 }
 
+// copyCache copies a cache with the given mode from a mounted image to base/out.
+func copyCache(t *testing.T, base string, mode os.FileMode) ([]string, error) {
+	t.Helper()
+	mount := realTempDir(t)
+	mustDo(t, os.MkdirAll(filepath.Join(mount, "System/dyld"), 0o750))
+	mustDo(t, os.WriteFile(filepath.Join(mount, "System/dyld/cache"), []byte("cache"), mode))
+	return copyMatchesFromMount(&File{name: "cryptex-system-arm64e"},
+		regexp.MustCompile(`cache$`), mount, filepath.Join(base, "out"))
+}
+
+func TestCopyMatchesFromMountParentLinks(t *testing.T) {
+	for _, tc := range []struct{ name, link, target, dir string }{
+		{"inside", "System", "real", "out/real/dyld"},
+		{"inside below", "System/dyld", "../real", "out/real"},
+		{"outside", "System", "../outside", ""},
+		{"outside below", "System/dyld", "../../outside", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := linkFixture(t)
+			link := filepath.Join(base, "out", tc.link)
+			mustDo(t, os.MkdirAll(filepath.Join(base, "out/real"), 0o750))
+			mustDo(t, os.MkdirAll(filepath.Dir(link), 0o750))
+			mustDo(t, os.Symlink(tc.target, link))
+
+			copied, err := copyCache(t, base, 0o644)
+			checkTree(t, filepath.Join(base, "outside"), "kept")
+			if tc.dir != "" {
+				mustDo(t, err)
+				checkBytes(t, filepath.Join(base, tc.dir, "cache"), []byte("cache"))
+				return
+			}
+			var pe *PhaseError
+			if len(copied) != 0 || !errors.As(err, &pe) || pe.Phase != PhaseCopy {
+				t.Fatalf("copyMatchesFromMount() = %v, %v, want a copy failure", copied, err)
+			}
+		})
+	}
+}
+
+func TestCopyMatchesFromMountReplacesLink(t *testing.T) {
+	for name, target := range map[string]string{
+		"outside": "../../../outside/kept",
+		"missing": "../../../outside/new",
+		"inside":  "../../carrier",
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := linkFixture(t)
+			dst := filepath.Join(base, "out/System/dyld/cache")
+			mustDo(t, os.MkdirAll(filepath.Dir(dst), 0o750))
+			mustDo(t, os.Symlink(target, dst))
+
+			copied, err := copyCache(t, base, 0o644)
+			mustDo(t, err)
+			if !slices.Equal(copied, []string{dst}) {
+				t.Errorf("copied %v, want %s", copied, dst)
+			}
+			info, err := os.Lstat(dst)
+			mustDo(t, err)
+			if !info.Mode().IsRegular() {
+				t.Errorf("%s has mode %v, want a regular file", dst, info.Mode())
+			}
+			checkBytes(t, dst, []byte("cache"))
+			checkTree(t, filepath.Join(base, "outside"), "kept")
+			checkBytes(t, filepath.Join(base, "outside/kept"), []byte("outside/kept"))
+			checkBytes(t, filepath.Join(base, "out/carrier"), []byte("out/carrier"))
+		})
+	}
+}
+
+func TestCopyMatchesFromMountKeepsLinkOnFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read the cache")
+	}
+	base := linkFixture(t)
+	dst := filepath.Join(base, "out/System/dyld/cache")
+	mustDo(t, os.MkdirAll(filepath.Dir(dst), 0o750))
+	mustDo(t, os.Symlink("../../carrier", dst))
+
+	copied, err := copyCache(t, base, 0)
+	var pe *PhaseError
+	if len(copied) != 0 || !errors.As(err, &pe) || pe.Phase != PhaseCopy {
+		t.Fatalf("copyMatchesFromMount() = %v, %v, want a copy failure", copied, err)
+	}
+	checkBytes(t, dst, []byte("out/carrier"))
+	checkTree(t, filepath.Dir(dst), "cache")
+}
+
 func TestExtractFromDscCryptexFilesIncludesRosettaAndContinuesAfterFailure(t *testing.T) {
 	files := []*File{
 		{name: "AssetData/payloadv2/image_patches/cryptex-system-arm64e"},

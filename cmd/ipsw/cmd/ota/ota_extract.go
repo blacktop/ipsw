@@ -176,13 +176,18 @@ type otaOpenable interface {
 	Open(name string, decomp bool) (fs.File, error)
 }
 
-func copyOTAFileToPath(o otaOpenable, name string, decomp bool, outputPath string) error {
+// copyOTAFileToPath copies an OTA file to outputPath, below the existing folder
+// output. It refuses a path that links place outside output.
+func copyOTAFileToPath(o otaOpenable, name string, decomp bool, output, outputPath string) error {
 	ff, err := o.Open(name, decomp)
 	if err != nil {
 		return fmt.Errorf("failed to open file '%s' in OTA: %w", name, err)
 	}
 	defer ff.Close()
 
+	if err := utils.CheckPathParent(output, outputPath); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o750); err != nil {
 		return fmt.Errorf("failed to create output directory: %w", err)
 	}
@@ -441,7 +446,7 @@ func extractPatternAssets(o *ota.AA, f otaExtractFlags, re *regexp.Regexp, outpu
 			return matched, err
 		}
 		utils.Indent(log.Info, 2)(fname)
-		if err := copyOTAFileToPath(o, file.Name(), f.decomp, fname); err != nil {
+		if err := copyOTAFileToPath(o, file.Name(), f.decomp, output, fname); err != nil {
 			return matched, err
 		}
 	}
@@ -505,7 +510,7 @@ func extractAllFiles(o *ota.AA, f otaExtractFlags, output string) error {
 			continue
 		}
 		utils.Indent(log.Info, 2)(fname)
-		if err := copyOTAFileToPath(o, file.Name(), f.decomp, fname); err != nil {
+		if err := copyOTAFileToPath(o, file.Name(), f.decomp, output, fname); err != nil {
 			return err
 		}
 	}
@@ -516,7 +521,7 @@ func extractSingleFile(o *ota.AA, f otaExtractFlags, output string) error {
 	name := filepath.Clean(f.args[1])
 	fname := filepath.Join(output, name)
 	log.Infof("Extracting to '%s'", fname)
-	return copyOTAFileToPath(o, name, f.decomp, fname)
+	return copyOTAFileToPath(o, name, f.decomp, output, fname)
 }
 
 func runOTAExtract(w io.Writer, f otaExtractFlags, o *ota.AA, output string) error {

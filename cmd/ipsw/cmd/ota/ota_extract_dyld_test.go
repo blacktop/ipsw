@@ -55,7 +55,7 @@ func (f *fakeDSCSource) GetPayloadFilesWithCallback(pattern, payloadRange, outpu
 func (f *fakeDSCSource) AssetNames() []string   { return f.assets }
 func (f *fakeDSCSource) PostBOMNames() []string { return f.postBOM }
 
-func (f *fakeDSCSource) CopyAsset(name, outputPath string) error {
+func (f *fakeDSCSource) CopyAsset(name, _, outputPath string) error {
 	if f.copyErr != nil {
 		return f.copyErr
 	}
