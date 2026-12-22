@@ -1,11 +1,14 @@
 package cmd
 
 import (
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/spf13/viper"
 )
@@ -110,6 +113,26 @@ func TestPkgConflictingDestinations(t *testing.T) {
 				t.Errorf("first component lost: %q, %v", data, err)
 			}
 		})
+	}
+}
+
+func TestPkgFailedWriteCanBeRetried(t *testing.T) {
+	dir := t.TempDir()
+	interrupted := errors.New("interrupted")
+	for _, tail := range []error{interrupted, nil} {
+		err := writePkgFile(dir, "file.txt", func() (io.ReadCloser, error) {
+			if tail != nil {
+				return io.NopCloser(io.MultiReader(strings.NewReader("par"), iotest.ErrReader(tail))), nil
+			}
+			return io.NopCloser(strings.NewReader("partial no more")), nil
+		})
+		if !errors.Is(err, tail) {
+			t.Fatalf("got %v, want %v", err, tail)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "file.txt"))
+	if err != nil || string(data) != "partial no more" {
+		t.Errorf("got %q, %v", data, err)
 	}
 }
 

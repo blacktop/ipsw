@@ -417,7 +417,11 @@ func writePkgFile(output, name string, open func() (io.ReadCloser, error)) (err 
 	}
 	utils.Indent(log.Info, 2)("Extracting " + dest)
 	_, err = io.Copy(out, in)
-	return errors.Join(err, out.Close())
+	if err = errors.Join(err, out.Close()); err != nil {
+		// A partial file would make the next run fail as a conflict.
+		return errors.Join(err, root.Remove(name))
+	}
+	return nil
 }
 
 func comparePkgFile(root *os.Root, name string, in io.Reader) (err error) {
