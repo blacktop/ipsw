@@ -117,7 +117,7 @@ func (j *featuresJob) Finalize() error {
 // *PlistDiff), the scanned path (/System/Library/FeatureFlags) and plist
 // extraction, or the rendered Feature Flags section semantics change in a way
 // that invalidates rows written by a prior ipsw build.
-const featuresCacheVersion = 2
+const featuresCacheVersion = 3
 
 // Version reports the cache payload / output-semantics version. See
 // featuresCacheVersion.

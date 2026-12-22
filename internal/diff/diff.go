@@ -1549,7 +1549,7 @@ func removeVolume(volumes *[]string, label string) {
 }
 
 // buildPlistDiffByVolume builds the per-volume PlistDiff map. Empty
-// per-volume diffs are omitted. Shared by featuresJob and locsJob.
+// per-volume diffs are omitted. Used for feature flags.
 func buildPlistDiffByVolume(volumes []string, prev, next map[string]map[string]string) (map[string]*PlistDiff, error) {
 	out := make(map[string]*PlistDiff, len(volumes))
 	for _, vol := range volumes {
@@ -1569,7 +1569,7 @@ func plistDiffHasContent(d *PlistDiff) bool {
 }
 
 // buildPlistDiff computes a PlistDiff from path-keyed old/new plist content
-// maps. Shared by feature-flag and localization paths.
+// maps. Used for feature flags; localizations use diffLocalizedResources.
 func buildPlistDiff(oldPlists, newPlists map[string]string) (*PlistDiff, error) {
 	diff := &PlistDiff{
 		New:     make(map[string]string),
@@ -1598,7 +1598,7 @@ func buildPlistDiff(oldPlists, newPlists map[string]string) (*PlistDiff, error) 
 			continue
 		}
 		dat1, ok := oldPlists[f2]
-		if !ok || strings.EqualFold(dat2, dat1) {
+		if !ok || dat2 == dat1 {
 			continue
 		}
 		out, err := utils.GitDiff(dat1+"\n", dat2+"\n", &utils.GitDiffConfig{Color: false, Tool: "git"})

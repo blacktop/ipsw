@@ -1138,3 +1138,27 @@ func TestDiffIBootStringsIsSortedAndStable(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildPlistDiffComparesCase(t *testing.T) {
+	const old = "<key>Mode</key>\n<string>Day</string>"
+	for _, tc := range []struct {
+		name, next string
+		changed    bool
+	}{
+		{"identical", old, false},
+		{"key-case", "<key>MODE</key>\n<string>Day</string>", true},
+		{"value-case", "<key>Mode</key>\n<string>DAY</string>", true},
+		{"value", "<key>Mode</key>\n<string>Night</string>", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := buildPlistDiff(
+				map[string]string{"Demo.plist": old}, map[string]string{"Demo.plist": tc.next})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, changed := got.Updated["Demo.plist"]; changed != tc.changed {
+				t.Fatalf("changed = %t, want %t: %q", changed, tc.changed, got.Updated)
+			}
+		})
+	}
+}
