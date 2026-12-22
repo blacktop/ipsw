@@ -1245,7 +1245,7 @@ func DSC(c *Config) ([]string, error) {
 							return false
 						})
 						if err != nil {
-							return nil, fmt.Errorf("failed to extract OTA: %v", err)
+							return out, fmt.Errorf("failed to extract OTA: %w", err)
 						}
 					} else {
 						return out, fmt.Errorf("failed to extract dyld_shared_cache from remote OTA: %w", err)
