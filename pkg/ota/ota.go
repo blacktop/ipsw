@@ -238,7 +238,7 @@ func checkParent(folder, rel string) error {
 	dest := filepath.Join(folder, rel)
 	root, err := statFolder(folder)
 	if err != nil {
-		return fmt.Errorf("refusing to write %s: %w", dest, err)
+		return fmt.Errorf("refusing to use %s: %w", dest, err)
 	}
 	dir, err := lastLink(root, filepath.Clean(folder), rel)
 	if err != nil {
@@ -254,7 +254,7 @@ func checkParent(folder, rel string) error {
 	if target, err := filepath.EvalSymlinks(dir); err == nil {
 		dir = target // Only the message needs it, and it may be too long to resolve.
 	}
-	return fmt.Errorf("refusing to write %s below %s, outside the output folder %s",
+	return fmt.Errorf("refusing to use %s below %s, outside the output folder %s",
 		dest, dir, folder)
 }
 

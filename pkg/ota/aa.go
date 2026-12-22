@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -567,45 +568,31 @@ func (r *Reader) linkPayloadNames(pattern, output string, onFile func(dst string
 func linkPayloadNames(links io.Reader, match *regexp.Regexp, output string, onFile func(dst string)) (linked, skipped int, err error) {
 	sc := bufio.NewScanner(links)
 	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	var carrier string
+	carrier := payloadCarrier{output: output}
 	for n := 1; sc.Scan(); n++ {
 		line := sc.Text()
 		switch {
 		case line == "":
 			continue
 		case line[0] == '=':
-			carrier = line[1:]
+			carrier = payloadCarrier{output: output, name: line[1:]}
 		case line[0] == '+':
-			if carrier == "" {
+			if carrier.name == "" {
 				return linked, skipped, fmt.Errorf("line %d: %q has no preceding \"=\" carrier", n, line)
 			}
 			name := line[1:]
 			if !match.MatchString(name) {
 				continue
 			}
-			src, err := utils.SanitizeArchivePath(output, carrier)
+			dst, missing, err := carrier.link(name)
 			if err != nil {
 				return linked, skipped, err
 			}
-			dst, err := utils.SanitizeArchivePath(output, name)
-			if err != nil {
-				return linked, skipped, err
-			}
-			if _, err := os.Lstat(src); err != nil {
-				if !errors.Is(err, fs.ErrNotExist) {
-					return linked, skipped, err
-				}
+			if missing {
 				skipped++
+			}
+			if dst == "" {
 				continue
-			}
-			if _, err := os.Lstat(dst); err == nil {
-				continue
-			}
-			if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-				return linked, skipped, fmt.Errorf("failed to create dir for %s: %w", name, err)
-			}
-			if err := os.Link(src, dst); err != nil {
-				return linked, skipped, fmt.Errorf("failed to link %s to %s: %w", name, carrier, err)
 			}
 			linked++
 			if onFile != nil {
@@ -616,6 +603,119 @@ func linkPayloadNames(links io.Reader, match *regexp.Regexp, output string, onFi
 		}
 	}
 	return linked, skipped, sc.Err()
+}
+
+// payloadCarrier is one "=" file of links.txt, below the folder output.
+type payloadCarrier struct {
+	output, name string
+	checked      bool // check accepted the file, which nothing later replaces.
+}
+
+// link gives the carrier the name below output and returns its path, or "" when
+// nothing was linked: the carrier is missing, or the name is already taken.
+func (c *payloadCarrier) link(name string) (dst string, missing bool, err error) {
+	dst, err = utils.SanitizeArchivePath(c.output, name)
+	if err != nil {
+		return "", false, err
+	}
+	src, info, err := c.find()
+	if info == nil {
+		return "", err == nil, err
+	}
+	if err := checkPathParent(c.output, dst); err != nil {
+		return "", false, err
+	}
+	if _, err := os.Lstat(dst); err == nil {
+		return "", false, nil // A taken name needs no usable carrier.
+	}
+	if err := c.check(src, info); err != nil {
+		return "", false, err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return "", false, fmt.Errorf("failed to create dir for %s: %w", name, err)
+	}
+	if err := os.Link(src, dst); err != nil {
+		return "", false, fmt.Errorf("failed to link %s to %s: %w", name, c.name, err)
+	}
+	return dst, false, nil
+}
+
+// find returns the path of the carrier and its info, which is nil when the
+// carrier is missing or err is set.
+func (c *payloadCarrier) find() (src string, info fs.FileInfo, err error) {
+	src, err = utils.SanitizeArchivePath(c.output, c.name)
+	if err != nil {
+		return "", nil, err
+	}
+	info, err = os.Lstat(src)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil, nil
+	}
+	return src, info, err
+}
+
+// check refuses a carrier that is not in output, and a link to such a file:
+// link(2) on macOS follows it.
+func (c *payloadCarrier) check(src string, info fs.FileInfo) error {
+	if c.checked {
+		return nil
+	}
+	if err := checkPathParent(c.output, src); err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		if err := checkLinkTarget(c.output, src); err != nil {
+			return err
+		}
+	}
+	c.checked = true
+	return nil
+}
+
+// checkPathParent is checkParent for a path that was joined to folder.
+func checkPathParent(folder, path string) error {
+	folder = cmp.Or(folder, ".") // Joining to "" gives a path in the current folder.
+	if filepath.IsAbs(path) && !filepath.IsAbs(folder) {
+		abs, err := filepath.Abs(folder) // Joining to "" also keeps an absolute name.
+		if err != nil {
+			return fmt.Errorf("failed to locate %s: %w", folder, err)
+		}
+		folder = abs
+	}
+	rel, err := filepath.Rel(folder, path)
+	if err != nil {
+		return fmt.Errorf("failed to locate %s under %s: %w", path, folder, err)
+	}
+	return checkParent(folder, rel)
+}
+
+// checkLinkTarget refuses link unless the file it leads to is inside folder.
+func checkLinkTarget(folder, link string) error {
+	target, err := filepath.EvalSymlinks(link)
+	if err != nil {
+		return fmt.Errorf("failed to resolve link %s: %w", link, err)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return err
+	}
+	root, err := os.Stat(cmp.Or(folder, "."))
+	if err != nil {
+		return err
+	}
+	dir := target
+	if !info.IsDir() {
+		dir = filepath.Dir(target)
+	}
+	inside, err := isWithin(root, dir)
+	if err != nil {
+		return fmt.Errorf("failed to compare %s with %s: %w", target, folder, err)
+	}
+	if !inside {
+		return fmt.Errorf("refusing to use %s, a link to %s outside the output folder %s",
+			link, target, folder)
+	}
+	return nil
 }
 
 // stagedAppsDir is where an installed system keeps the system apps an OTA
@@ -633,21 +733,21 @@ var reAppPatch = regexp.MustCompile(`(^|/)payloadv2/app_patches/[^/]+$`)
 // (private/var/staged_system_apps/<name>.app). An OTA without such members
 // extracts nothing.
 func (r *Reader) ExtractStagedApps(root string) error {
-	appsDir := filepath.Join(root, stagedAppsDir)
 	var errs []error
 	for _, file := range r.Files() {
 		if file.isDir || !reAppPatch.MatchString(file.Name()) {
 			continue
 		}
-		if err := r.extractStagedApp(file, appsDir); err != nil {
+		if err := r.extractStagedApp(file, root); err != nil {
 			errs = append(errs, wrapPhase(PhasePayloadExtract, file.Base(), err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (r *Reader) extractStagedApp(file *File, appsDir string) (err error) {
-	appDir, err := utils.SanitizeArchivePath(appsDir, file.Base())
+func (r *Reader) extractStagedApp(file *File, root string) (err error) {
+	root = cmp.Or(root, ".") // Stat refuses "", which joins as the current folder.
+	appDir, err := utils.SanitizeArchivePath(filepath.Join(root, stagedAppsDir), file.Base())
 	if err != nil {
 		return err
 	}
@@ -659,6 +759,16 @@ func (r *Reader) extractStagedApp(file *File, appsDir string) (err error) {
 
 	files, size, err := appPatchFiles(f)
 	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(root, 0o750); err != nil {
+		return fmt.Errorf("failed to create dir %s: %w", root, err)
+	}
+	// An earlier member may have published a link at appDir or above it. Below
+	// it, the archive readers refuse links themselves. The final "." makes
+	// appDir one of the parents checked.
+	rel := filepath.Join(stagedAppsDir, file.Base())
+	if err := checkParent(root, rel+string(filepath.Separator)+"."); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(appDir, 0o750); err != nil {

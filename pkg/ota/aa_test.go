@@ -3,11 +3,13 @@ package ota
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -1415,7 +1417,7 @@ func TestExtractStagedApps(t *testing.T) {
 			"AssetData/payloadv2/app_patches/Sample App.app": appPatchMember(appPatchMagic, []byte("directory archive"), files),
 			"AssetData/payloadv2/payload.000":                []byte("not an app"),
 		})
-		root := t.TempDir()
+		root := filepath.Join(t.TempDir(), "not yet made")
 		if err := ota.ExtractStagedApps(root); err != nil {
 			t.Fatalf("ExtractStagedApps: %v", err)
 		}
@@ -1449,5 +1451,254 @@ func TestExtractStagedApps(t *testing.T) {
 				t.Fatalf("error = %v, want one naming Broken.app", err)
 			}
 		})
+	}
+}
+
+// linkFixture makes base/out, holding a carrier, and base/outside, holding a file.
+func linkFixture(t *testing.T) string {
+	t.Helper()
+	base := realTempDir(t)
+	for _, file := range []string{"out/carrier", "outside/kept"} {
+		mustDo(t, os.MkdirAll(filepath.Join(base, filepath.Dir(file)), 0o750))
+		mustDo(t, os.WriteFile(filepath.Join(base, file), []byte(file), 0o600))
+	}
+	return base
+}
+
+func TestLinkPayloadNamesRefusesOutside(t *testing.T) {
+	for _, tc := range []struct{ name, link, target, manifest string }{
+		{"name", "alias", "outside", "=carrier\n+alias/new\n"},
+		{"name in subfolder", "alias", "outside", "=carrier\n+alias/a/b/new\n"},
+		{"existing name", "alias", "outside", "=carrier\n+alias/kept\n"},
+		{"carrier parent", "alias", "outside", "=alias/kept\n+new\n"},
+		{"carrier", "alias", "outside/kept", "=alias\n+new\n"},
+	} {
+		for _, absolute := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/absolute=%t", tc.name, absolute), func(t *testing.T) {
+				base := linkFixture(t)
+				out, target := filepath.Join(base, "out"), "../"+tc.target
+				if absolute {
+					target = filepath.Join(base, tc.target)
+				}
+				mustDo(t, os.Symlink(target, filepath.Join(out, tc.link)))
+				linked, _, err := linkPayloadNames(
+					strings.NewReader(tc.manifest), regexp.MustCompile("."), out, nil)
+				if linked != 0 {
+					t.Errorf("linked %d names, want none", linked)
+				}
+				checkErrorNames(t, err, filepath.Join(base, tc.target), out)
+				if err == nil || !strings.Contains(err.Error(), "refusing to use") {
+					t.Errorf("error = %v, want a refusal", err)
+				}
+				// Every entry is listed, so no file gained a name anywhere.
+				checkTree(t, base,
+					"out/", "out/alias", "out/carrier", "outside/", "outside/kept")
+				checkBytes(t, filepath.Join(base, "outside/kept"), []byte("outside/kept"))
+			})
+		}
+	}
+}
+
+func TestLinkPayloadNamesRefusesDanglingCarrier(t *testing.T) {
+	base := linkFixture(t)
+	out := filepath.Join(base, "out")
+	mustDo(t, os.Symlink("nowhere", filepath.Join(out, "alias")))
+	linked, _, err := linkPayloadNames(
+		strings.NewReader("=alias\n+new\n"), regexp.MustCompile("."), out, nil)
+	if linked != 0 || err == nil || !strings.Contains(err.Error(), "failed to resolve link") {
+		t.Errorf("linked %d names, error = %v, want alias unresolved", linked, err)
+	}
+	checkTree(t, base, "out/", "out/alias", "out/carrier", "outside/", "outside/kept")
+}
+
+// outputSpellings are the ways a test names the folder base/out.
+var outputSpellings = []struct{ name, cwd, output string }{
+	{"plain", ".", "out"},
+	{"dot-slash", ".", "./out"},
+	{"dot", "out", "."},
+	{"empty", "out", ""},
+	{"absolute", ".", "BASE/out"},
+	{"link", ".", "alias-of-out"},
+}
+
+func TestLinkPayloadNamesKeepsInside(t *testing.T) {
+	// Each name is beside its carrier's link, because Linux links the link itself.
+	const manifest = "=carrier\n+plain/name\n+inside/name\n+inside/a/b/name\n+taken\n" +
+		"=inside/held\n+from-held\n=relative\n+from-relative\n=absolute\n+from-absolute\n" +
+		"=gone\n+never\n=dangling/gone\n+never\n=away/gone\n+never\n" +
+		// A taken name wins over any carrier, so later carriers still get theirs.
+		"=dangling\n+taken\n=root\n+taken\n=away\n+taken\n=carrier\n+last\n"
+	for _, tc := range outputSpellings {
+		t.Run(tc.name, func(t *testing.T) {
+			base := linkFixture(t)
+			out := filepath.Join(base, "out")
+			mustDo(t, os.Mkdir(filepath.Join(out, "real"), 0o750))
+			mustDo(t, os.WriteFile(filepath.Join(out, "real/held"), []byte("held"), 0o600))
+			mustDo(t, os.WriteFile(filepath.Join(out, "taken"), []byte("taken"), 0o600))
+			for link, target := range map[string]string{
+				"inside": "real", "relative": "carrier", "dangling": "nowhere", "root": ".",
+				"absolute": filepath.Join(out, "carrier"), "away": "../outside",
+				"../alias-of-out": "out",
+			} {
+				mustDo(t, os.Symlink(target, filepath.Join(out, link)))
+			}
+			t.Chdir(filepath.Join(base, tc.cwd))
+			output := strings.Replace(tc.output, "BASE", base, 1)
+
+			var calls []string
+			linked, skipped, err := linkPayloadNames(strings.NewReader(manifest),
+				regexp.MustCompile("."), output, func(dst string) { calls = append(calls, dst) })
+			mustDo(t, err)
+			names := []string{"plain/name", "inside/name", "inside/a/b/name",
+				"from-held", "from-relative", "from-absolute", "last"}
+			if linked != len(names) || skipped != 3 || len(calls) != len(names) {
+				t.Fatalf("linked %d, skipped %d, calls %q", linked, skipped, calls)
+			}
+			for i, name := range names {
+				if want := filepath.Join(output, name); calls[i] != want {
+					t.Errorf("call %d = %q, want %q", i, calls[i], want)
+				}
+				data := cmp.Or(map[string]string{"from-held": "held"}[name], "out/carrier")
+				checkBytes(t, filepath.Join(out, name), []byte(data))
+			}
+			checkBytes(t, filepath.Join(out, "taken"), []byte("taken"))
+		})
+	}
+}
+
+// An absolute name joined to "" stays absolute, and is inside if its path is.
+func TestLinkPayloadNamesKeepsAbsoluteName(t *testing.T) {
+	out := filepath.Join(linkFixture(t), "out")
+	t.Chdir(out)
+	carrier, first := filepath.Join(out, "carrier"), filepath.Join(out, "first")
+	manifest := "=carrier\n+" + first + "\n=" + carrier + "\n+second\n"
+	var calls []string
+	_, skipped, err := linkPayloadNames(strings.NewReader(manifest),
+		regexp.MustCompile("."), "", func(dst string) { calls = append(calls, dst) })
+	mustDo(t, err)
+	if want := []string{first, "second"}; !slices.Equal(calls, want) || skipped != 0 {
+		t.Errorf("calls %q, skipped %d, want %q, 0", calls, skipped, want)
+	}
+	checkTree(t, out, "carrier", "first", "second")
+}
+
+// payloadExtractors runs test with each way of unpacking a payload or app
+// member. They have no Go decoder.
+func payloadExtractors(t *testing.T, test func(*testing.T, bool)) {
+	for _, extractor := range []string{"aa", "reader"} {
+		t.Run(extractor, func(t *testing.T) {
+			if extractor == "aa" && findAA() == "" {
+				t.Skip("aa is not installed")
+			}
+			prev := RegisteredPayloadReader()
+			t.Cleanup(func() { RegisterPayloadReader(prev) })
+			RegisterPayloadReader(nil)
+			if extractor == "reader" {
+				RegisterPayloadReader(linkPayloadReader{})
+			}
+			test(t, extractor == "aa")
+		})
+	}
+}
+
+func memberOTA(t *testing.T, members ...archiveMember) *AA {
+	t.Helper()
+	data := zipMembers(t, zip.Store, members...)
+	ota, err := NewOTA(bytes.NewReader(data), int64(len(data)))
+	mustDo(t, err)
+	return ota
+}
+
+func TestGetPayloadFilesRefusesNameOutside(t *testing.T) {
+	payloadExtractors(t, func(t *testing.T, archived bool) {
+		base := realTempDir(t)
+		out, outside := filepath.Join(base, "out"), filepath.Join(base, "outside")
+		mustDo(t, os.Mkdir(outside, 0o750))
+		link, file := []byte("alias -> ../outside"), []byte("carrier")
+		if archived {
+			link = linkEntry("alias", "../outside")
+			file = appleArchive([]archiveMember{{"carrier", []byte("carrier")}})
+		}
+		ota := memberOTA(t,
+			archiveMember{"AssetData/payloadv2/payload.000", link},
+			archiveMember{"AssetData/payloadv2/payload.001", file},
+			archiveMember{"AssetData/payloadv2/links.txt", []byte("=carrier\n+alias/new\n")})
+
+		err := ota.GetPayloadFiles(".", "", out)
+		checkErrorNames(t, err, filepath.Join(out, "alias/new"), outside, out)
+		checkTree(t, base, "out/", "out/alias", "out/carrier", "outside/")
+	})
+}
+
+// stagedOTA ships the apps One.app and Two.app, each holding the file "binary".
+func stagedOTA(t *testing.T, archived bool) *AA {
+	t.Helper()
+	files := []byte("binary")
+	if archived {
+		files = appleArchive([]archiveMember{{"binary", []byte("binary")}})
+	}
+	var members []archiveMember
+	for _, app := range []string{"One.app", "Two.app"} {
+		members = append(members, archiveMember{
+			"AssetData/payloadv2/app_patches/" + app, appPatchMember(appPatchMagic, nil, files),
+		})
+	}
+	return memberOTA(t, members...)
+}
+
+var stagedLevels = []string{
+	"private", "private/var", stagedAppsDir, stagedAppsDir + "/One.app",
+}
+
+func TestExtractStagedAppsRefusesLinkOutside(t *testing.T) {
+	for _, level := range stagedLevels {
+		t.Run(path.Base(level), func(t *testing.T) {
+			payloadExtractors(t, func(t *testing.T, archived bool) {
+				base := realTempDir(t)
+				root, outside := filepath.Join(base, "root"), filepath.Join(base, "outside")
+				mustDo(t, os.Mkdir(outside, 0o750))
+				link := filepath.Join(root, level)
+				mustDo(t, os.MkdirAll(filepath.Dir(link), 0o750))
+				mustDo(t, os.Symlink(outside, link))
+
+				err := stagedOTA(t, archived).ExtractStagedApps(root)
+				checkErrorNames(t, err, outside, root, filepath.Join(root, stagedAppsDir, "One.app"))
+				checkTree(t, outside)
+				// Only the link at One.app leaves the other app a way in.
+				if strings.HasSuffix(level, "One.app") {
+					checkBytes(t, filepath.Join(root, stagedAppsDir, "Two.app/binary"),
+						[]byte("binary"))
+				}
+			})
+		})
+	}
+}
+
+func TestExtractStagedAppsKeepsLinkInside(t *testing.T) {
+	for _, tc := range outputSpellings {
+		for _, level := range append([]string{""}, stagedLevels...) {
+			t.Run(tc.name+"/"+path.Base(level), func(t *testing.T) {
+				payloadExtractors(t, func(t *testing.T, archived bool) {
+					base := linkFixture(t)
+					out := filepath.Join(base, "out")
+					mustDo(t, os.Symlink("out", filepath.Join(base, "alias-of-out")))
+					if level != "" {
+						link := filepath.Join(out, level)
+						held := filepath.Join(out, "held")
+						mustDo(t, os.MkdirAll(filepath.Dir(link), 0o750))
+						mustDo(t, os.Mkdir(held, 0o750))
+						mustDo(t, os.Symlink(held, link))
+					}
+					t.Chdir(filepath.Join(base, tc.cwd))
+
+					root := strings.Replace(tc.output, "BASE", base, 1)
+					mustDo(t, stagedOTA(t, archived).ExtractStagedApps(root))
+					for _, app := range []string{"One.app", "Two.app"} {
+						checkBytes(t, filepath.Join(out, stagedAppsDir, app, "binary"),
+							[]byte("binary"))
+					}
+				})
+			})
+		}
 	}
 }
