@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/blacktop/ipsw/internal/spawn"
+	"github.com/blacktop/ipsw/pkg/ota/lzraven"
 	"github.com/blacktop/ipsw/pkg/ota/pbzx"
 	"github.com/blacktop/ipsw/pkg/ota/yaa"
 	"github.com/dustin/go-humanize"
@@ -288,8 +290,28 @@ func listPayloadAA(aaPath string, in io.Reader, visit func(PayloadEntry) error) 
 	return nil
 }
 
-func listPayloadGo(in io.Reader, head string, visit func(PayloadEntry) error) (err error) {
-	tmp, err := os.CreateTemp("", "ota_payload_list")
+func listPayloadGo(in io.Reader, head string, visit func(PayloadEntry) error) error {
+	return readArchive(in, head, "", func(archive *yaa.YAA, _ *os.File) error {
+		for _, e := range archive.Entries {
+			entry := PayloadEntry{
+				Type: byte(e.Type), Mode: uint32(e.Mod.Perm()),
+				UID: uint32(e.Uid), GID: uint32(e.Gid),
+				Size: e.Size, ModTime: e.Mtm, Path: e.Path, Link: e.Link,
+			}
+			if err := visit(entry); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// readArchive decodes a PBZX or uncompressed member into a temp file in tmpDir,
+// parses it and calls use. Entry data is readable until use returns.
+func readArchive(
+	in io.Reader, head, tmpDir string, use func(*yaa.YAA, *os.File) error,
+) (err error) {
+	tmp, err := os.CreateTemp(tmpDir, "ota_payload_decoded")
 	if err != nil {
 		return err
 	}
@@ -299,11 +321,7 @@ func listPayloadGo(in io.Reader, head string, visit func(PayloadEntry) error) (e
 			err = rerr
 		}
 	}()
-	if head == "pbzx" {
-		if err := pbzx.Extract(context.Background(), in, tmp, runtime.NumCPU()); err != nil {
-			return fmt.Errorf("failed to decode payload: %w", err)
-		}
-	} else if _, err := io.Copy(tmp, in); err != nil {
+	if err := decodeMember(tmp, in, head); err != nil {
 		return err
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
@@ -311,16 +329,116 @@ func listPayloadGo(in io.Reader, head string, visit func(PayloadEntry) error) (e
 	}
 	var archive yaa.YAA
 	if err := archive.Parse(tmp); err != nil {
+		if errors.Is(err, yaa.ErrInvalidMagic) {
+			return fmt.Errorf("unsupported archive format: %w", err)
+		}
 		return fmt.Errorf("failed to parse payload: %w", err)
 	}
+	return use(&archive, tmp)
+}
+
+// decodeMember copies the member read from in to out, inflating a PBZX stream.
+func decodeMember(out io.Writer, in io.Reader, head string) error {
+	if head != "pbzx" {
+		_, err := io.Copy(out, in)
+		return err
+	}
+	if err := pbzx.Extract(context.Background(), in, out, runtime.NumCPU()); err != nil {
+		return fmt.Errorf("failed to decode payload: %w", err)
+	}
+	return nil
+}
+
+// goExtract writes below dir the files and links of a member whose paths match
+// pattern, for hosts with neither a payload reader nor aa. The decoded member
+// is held in a temp file beside dir, outside the tree that gets published.
+func goExtract(in io.Reader, pattern, dir string) error {
+	match, err := regexp.Compile(pattern)
+	if err != nil {
+		return fmt.Errorf("failed to compile payload pattern %q: %w", pattern, err)
+	}
+	br := bufio.NewReader(in)
+	head, err := br.Peek(len(lzraven.Magic))
+	if err != nil {
+		return fmt.Errorf("failed to read payload header: %w", err)
+	}
+	if err := lzraven.CheckStream(head); err != nil {
+		return err
+	}
+	switch string(head) {
+	case "pbzx", "YAA1", "AA01":
+	default:
+		return fmt.Errorf("unsupported archive format (%q)", head)
+	}
+	return readArchive(br, string(head), filepath.Dir(dir),
+		func(archive *yaa.YAA, data *os.File) error {
+			if err := checkArchiveEnd(data); err != nil {
+				return err
+			}
+			return writeMatches(archive, match, dir)
+		})
+}
+
+// checkArchiveEnd rejects an archive whose last entry runs past its data:
+// parsing seeks over entry contents, which succeeds beyond the end.
+func checkArchiveEnd(data *os.File) error {
+	end, err := data.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	info, err := data.Stat()
+	if err != nil {
+		return err
+	}
+	if end > info.Size() {
+		return fmt.Errorf("archive of %d bytes has an entry ending at %d: %w",
+			info.Size(), end, io.ErrUnexpectedEOF)
+	}
+	return nil
+}
+
+func writeMatches(archive *yaa.YAA, match *regexp.Regexp, dir string) (err error) {
+	// The root keeps entry paths and archived links from leading out of dir.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
+
 	for _, e := range archive.Entries {
-		entry := PayloadEntry{
-			Type: byte(e.Type), Mode: uint32(e.Mod.Perm()), UID: uint32(e.Uid), GID: uint32(e.Gid),
-			Size: e.Size, ModTime: e.Mtm, Path: e.Path, Link: e.Link,
+		if e.Type != yaa.RegularFile && e.Type != yaa.SymbolicLink {
+			continue
 		}
-		if err := visit(entry); err != nil {
-			return err
+		if !match.MatchString(e.Path) {
+			continue
+		}
+		if err := writeEntry(root, e); err != nil {
+			return fmt.Errorf("failed to write %s: %w", e.Path, err)
 		}
 	}
 	return nil
+}
+
+func writeEntry(root *os.Root, e *yaa.Entry) (err error) {
+	if err := root.MkdirAll(filepath.Dir(e.Path), 0o750); err != nil {
+		return err
+	}
+	if e.Type == yaa.SymbolicLink {
+		return root.Symlink(e.Link, e.Path)
+	}
+	data, ok := e.Section()
+	if !ok {
+		return fmt.Errorf("no data for entry of %d bytes", e.Size)
+	}
+	out, err := root.OpenFile(e.Path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, e.Mod.Perm()|0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, out.Close()) }()
+
+	n, err := io.Copy(out, data)
+	if err == nil && uint64(n) != e.Size {
+		err = fmt.Errorf("read %d of %d bytes: %w", n, e.Size, io.ErrUnexpectedEOF)
+	}
+	return err
 }

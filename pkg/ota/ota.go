@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
-	"encoding/binary"
 	stderrors "errors"
 	"fmt"
 	"io"
@@ -17,7 +16,6 @@ import (
 	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/bom"
 	"github.com/blacktop/ipsw/pkg/ota/lzraven"
-	"github.com/blacktop/ipsw/pkg/ota/yaa"
 	"github.com/dustin/go-humanize"
 	"github.com/pkg/errors"
 	"github.com/ulikunitz/xz"
@@ -26,40 +24,10 @@ import (
 	// "github.com/therootcompany/xz"
 )
 
-const (
-	pbzxMagic       = 0x70627a78 // "pbzx"
-	MagicYaa1Header = 0x31414159 // "YAA1"
-	aa01Header      = 0x31304141 // "AA01"
-	hasMoreChunks   = 0x800000
-)
-
-type pbzxHeader struct {
-	Magic            uint32
-	UncompressedSize uint64
-}
+const MagicYaa1Header = 0x31414159 // "YAA1"
 
 // HeaderLen provides the length of the xz file header.
 const HeaderLen = 12
-
-type xzHeader struct {
-	Flags uint64
-	Size  uint64
-}
-
-type entry struct {
-	Usually_0x210Or_0x110 uint32
-	Usually_0x00_00       uint16 //_00_00;
-	FileSize              uint32
-	ModTime               uint64
-	Whatever              uint16
-	Usually_0x20          uint16
-	NameLen               uint16
-	Uid                   uint16
-	Gid                   uint16
-	Perms                 uint16
-	//  char name[0];
-	// Followed by file contents
-}
 
 // RemoteList lists the files in a remote ota payloads
 func RemoteList(zr *zip.Reader) ([]os.FileInfo, error) {
@@ -129,6 +97,7 @@ func RemoteExtract(
 		return stop
 	}
 	validPayload := regexp.MustCompile(`payload.0\d+$`)
+	aaPath := findAA()
 	for _, f := range zr.File {
 		if !validPayload.MatchString(f.Name) {
 			continue
@@ -137,7 +106,7 @@ func RemoteExtract(
 			"filename": f.Name,
 			"size":     humanize.Bytes(f.UncompressedSize64),
 		}).Debug, 2)("Processing OTA payload")
-		if err := extractRemoteMember(f, destPath, extractPattern, published); err != nil {
+		if err := extractStagedMember(f, destPath, extractPattern, aaPath, published); err != nil {
 			failures = append(failures, err)
 			// Every payload shares one codec, so an unsupported host fails them all.
 			if errors.Is(err, lzraven.ErrUnsupported) {
@@ -154,19 +123,13 @@ func RemoteExtract(
 	return outfiles, stderrors.Join(failures...)
 }
 
-func extractRemoteMember(
-	payload *zip.File, folder, pattern string, published func(string) bool,
-) error {
-	aaPath, err := execabs.LookPath("aa")
-	if payloadReader != nil || err == nil {
-		return extractStagedMember(payload, folder, pattern, aaPath, published)
+// findAA returns the path of Apple's aa tool, or "" when the host has none.
+func findAA() string {
+	path, err := execabs.LookPath("aa")
+	if err != nil {
+		return ""
 	}
-	// The Go fallback writes at most one file per member.
-	found, path, err := Parse(payload, folder, pattern)
-	if found {
-		published(path)
-	}
-	return err
+	return path
 }
 
 // aaParseExtract runs aa extract on a payload member into dir.
@@ -209,16 +172,30 @@ func extractStagedMember(
 	}
 	defer func() { err = stderrors.Join(err, rc.Close()) }()
 
-	if payloadReader != nil {
-		if err := extractMember(rc, int64(payload.UncompressedSize64), pattern, dir); err != nil {
-			return fmt.Errorf("failed to extract from %s: %w", payload.Name, err)
-		}
-	} else if err := aaParseExtract(rc, payload.Name, aaPath, pattern, dir); err != nil {
+	if err := stageMember(rc, payload, pattern, aaPath, dir); err != nil {
 		return err
 	}
 
 	if err := publishStagedFiles(dir, folder, published); err != nil {
 		return fmt.Errorf("failed to publish files from %s: %w", payload.Name, err)
+	}
+	return nil
+}
+
+// stageMember writes a member's matching files below dir with the registered
+// payload reader, else aa, else the Go decoder.
+func stageMember(rc io.Reader, payload *zip.File, pattern, aaPath, dir string) error {
+	var err error
+	switch {
+	case payloadReader != nil:
+		err = extractMember(rc, int64(payload.UncompressedSize64), pattern, dir)
+	case aaPath != "":
+		return aaParseExtract(rc, payload.Name, aaPath, pattern, dir)
+	default:
+		err = goExtract(rc, pattern, dir)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to extract from %s: %w", payload.Name, err)
 	}
 	return nil
 }
@@ -253,148 +230,13 @@ func publishStagedFiles(dir, folder string, published func(string) bool) error {
 
 // Parse extracts matching files from a ZIP payload and reports the last path.
 func Parse(payload *zip.File, folder, extractPattern string) (bool, string, error) {
-	aaPath, aaErr := execabs.LookPath("aa")
-	if payloadReader != nil || aaErr == nil {
-		var last string
-		err := extractStagedMember(payload, folder, extractPattern, aaPath, func(path string) bool {
-			last = path
-			return false
-		})
-		if err != nil {
-			return false, "", err
-		}
-		return last != "", last, nil
-	}
-
-	pData := make([]byte, payload.UncompressedSize64)
-
-	rc, err := payload.Open()
+	var last string
+	err := extractStagedMember(payload, folder, extractPattern, findAA(), func(path string) bool {
+		last = path
+		return false
+	})
 	if err != nil {
-		return false, "", errors.Wrapf(err, "failed to open file in zip: %s", payload.Name)
-	}
-
-	io.ReadFull(rc, pData)
-	rc.Close()
-
-	pr := bytes.NewReader(pData)
-
-	var pbzx pbzxHeader
-	if err := binary.Read(pr, binary.BigEndian, &pbzx); err != nil {
 		return false, "", err
 	}
-
-	if pbzx.Magic != pbzxMagic {
-		return false, "", errors.New("src not a pbzx stream")
-	}
-
-	xzBuf := new(bytes.Buffer)
-
-	for {
-		var xzTag xzHeader
-		if err := binary.Read(pr, binary.BigEndian, &xzTag); err != nil {
-			return false, "", err
-		}
-
-		xzChunkBuf := make([]byte, xzTag.Size)
-		if err := binary.Read(pr, binary.BigEndian, &xzChunkBuf); err != nil {
-			return false, "", err
-		}
-
-		// xr, err := xz.NewReader(bytes.NewReader(xzChunkBuf))
-		// xr, err := xz.NewReader(bytes.NewReader(xzChunkBuf), 0)
-		xr, err := NewXZReader(bytes.NewReader(xzChunkBuf))
-		if err != nil {
-			return false, "", err
-		}
-		defer xr.Close()
-
-		io.Copy(xzBuf, xr)
-
-		if (xzTag.Flags & hasMoreChunks) == 0 {
-			break
-		}
-	}
-
-	rr := bytes.NewReader(xzBuf.Bytes())
-
-	aa := &yaa.YAA{}
-	if err = aa.Parse(rr); err != nil {
-		if !errors.Is(err, yaa.ErrInvalidMagic) {
-			return false, "", err
-		}
-		for {
-			// pre iOS14.x OTA file
-			var e entry
-			if err := binary.Read(rr, binary.BigEndian, &e); err != nil {
-				if err == io.EOF {
-					break
-				}
-				return false, "", err
-			}
-
-			// 0x10030000 seem to be framworks and other important platform binaries (or symlinks?)
-			if e.Usually_0x210Or_0x110 != 0x10010000 && e.Usually_0x210Or_0x110 != 0x10020000 && e.Usually_0x210Or_0x110 != 0x10030000 {
-				// if e.Usually_0x210Or_0x110 != 0 {
-				// 	log.Warnf("found unknown entry flag: 0x%x", e.Usually_0x210Or_0x110)
-				// }
-				break
-			}
-
-			fileName := make([]byte, e.NameLen)
-			if err := binary.Read(rr, binary.BigEndian, &fileName); err != nil {
-				if err == io.EOF {
-					break
-				}
-				return false, "", err
-			}
-
-			// if e.Usually_0x20 != 0x20 {
-			// 	fmt.Printf("%s: %#v\n", fileName, e)
-			// }
-
-			// if e.Usually_0x00_00 != 0 {
-			// 	fmt.Printf("%s: %#v\n", fileName, e)
-			// }
-
-			if e.Usually_0x210Or_0x110 == 0x10030000 {
-				fmt.Printf("%s (%s): %#v\n", fileName, os.FileMode(e.Perms), e)
-			}
-
-			// FIXME: need to figure out how to support OLD OTAs as well
-			// ent.Mod = os.FileMode(e.Perms)
-			// ent.Path = string(fileName)
-			// ent.Size = uint32(e.FileSize)
-		}
-	}
-
-	if len(extractPattern) > 0 {
-		for _, ent := range aa.Entries {
-			match, _ := regexp.MatchString(extractPattern, ent.Path)
-			if match || strings.Contains(strings.ToLower(string(ent.Path)), strings.ToLower(extractPattern)) {
-				fileBytes := make([]byte, ent.Size)
-				if err := binary.Read(rr, binary.LittleEndian, &fileBytes); err != nil {
-					if err == io.EOF {
-						break
-					}
-					return false, "", err
-				}
-
-				fname, err := utils.SanitizeArchivePath(folder, ent.Path)
-				if err != nil {
-					return false, "", err
-				}
-				if err := os.MkdirAll(filepath.Dir(fname), 0750); err != nil {
-					return false, "", fmt.Errorf("failed to create folder: %s", filepath.Dir(fname))
-				}
-				utils.Indent(log.Info, 2)(fmt.Sprintf("Extracting %s uid=%d, gid=%d, %s, %s", ent.Mod, ent.Uid, ent.Gid, humanize.Bytes(uint64(ent.Size)), fname))
-				if err := os.WriteFile(fname, fileBytes, 0660); err != nil {
-					return false, "", err
-				}
-
-				return true, fname, nil
-			}
-		}
-	}
-
-	return false, "", nil
+	return last != "", last, nil
 }

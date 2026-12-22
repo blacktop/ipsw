@@ -3,6 +3,7 @@ package ota
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/blacktop/ipsw/pkg/ota/lzraven"
+	"github.com/ulikunitz/xz"
 )
 
 // Each line of a fixture payload names a file and supplies its contents.
@@ -271,5 +273,184 @@ func TestRemoteExtractReportsUnsupportedLZRaven(t *testing.T) {
 	}
 	if n := bytes.Count(probes, []byte("x")); n != 1 {
 		t.Fatalf("aa ran %d times, want 1 (stop at the first payload)", n)
+	}
+}
+
+// pbzxStream wraps data in a single PBZX chunk, xz compressed or stored.
+func pbzxStream(t *testing.T, data []byte, compressed bool) []byte {
+	t.Helper()
+	chunk := data
+	if compressed {
+		var buf bytes.Buffer
+		w, err := xz.NewWriter(&buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if chunk = buf.Bytes(); len(chunk) >= len(data) {
+			t.Fatalf("fixture did not shrink: %d >= %d", len(chunk), len(data))
+		}
+	}
+	out := binary.BigEndian.AppendUint64([]byte("pbzx"), uint64(len(data)))
+	out = binary.BigEndian.AppendUint64(out, uint64(len(data)))
+	out = binary.BigEndian.AppendUint64(out, uint64(len(chunk)))
+	return append(out, chunk...)
+}
+
+// softwarePayload is one payload member on a host with no archive tools.
+func softwarePayload(t *testing.T, payload []byte) *zip.Reader {
+	t.Helper()
+	prev := RegisteredPayloadReader()
+	t.Cleanup(func() { RegisterPayloadReader(prev) })
+	RegisterPayloadReader(nil)
+	t.Setenv("PATH", t.TempDir())
+	data := zipMembers(t, zip.Store, archiveMember{"AssetData/payloadv2/payload.000", payload})
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return zr
+}
+
+func softwareMembers() []archiveMember {
+	return []archiveMember{
+		{"System/first.tcl", []byte(strings.Repeat("first file\n", 100))},
+		{"System/other", []byte(strings.Repeat("unwanted\n", 100))},
+		{"System/second.tcl", []byte(strings.Repeat("second file\n", 100))},
+	}
+}
+
+func TestSoftwareExtractReturnsBytes(t *testing.T) {
+	members := softwareMembers()
+	for _, compressed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("compressed=%t", compressed), func(t *testing.T) {
+			zr := softwarePayload(t, pbzxStream(t, appleArchive(members), compressed))
+			dest := t.TempDir()
+			paths, err := RemoteExtract(zr, "[.]tcl$", dest, func(string) bool { return false })
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{
+				filepath.Join(dest, members[0].name), filepath.Join(dest, members[2].name),
+			}
+			if !slices.Equal(paths, want) {
+				t.Fatalf("paths = %q, want %q", paths, want)
+			}
+			checkBytes(t, want[0], members[0].data)
+			checkBytes(t, want[1], members[2].data)
+
+			found, path, err := Parse(zr.File[0], t.TempDir(), "^System/first[.]tcl$")
+			if err != nil || !found {
+				t.Fatalf("Parse() = %t, %q, %v", found, path, err)
+			}
+			checkBytes(t, path, members[0].data)
+
+			// A substring in another case is not a regular expression match.
+			for _, pattern := range []string{"^absent$", "SYSTEM/FIRST"} {
+				_, err := RemoteExtract(zr, pattern, t.TempDir(), func(string) bool { return false })
+				if fmt.Sprint(err) != pattern+" not found" {
+					t.Errorf("error = %v, want %q not found", err, pattern)
+				}
+			}
+		})
+	}
+}
+
+func checkBytes(t *testing.T, path string, want []byte) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("%s holds %d bytes, want %d", path, len(got), len(want))
+	}
+}
+
+func TestSoftwareExtractReportsBadPayload(t *testing.T) {
+	archive := appleArchive(softwareMembers())
+	good := pbzxStream(t, archive, true)
+	corrupt := slices.Clone(good)
+	corrupt[len(corrupt)/2] ^= 0xff
+	legacy := pbzxStream(t, []byte("\x10\x01\x00\x00 pre iOS 14 entry"), false)
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		want    string
+	}{
+		{"empty", nil, "payload header"},
+		{"unknown", []byte("junk payload"), "unsupported archive format"},
+		{"lzraven", []byte(lzraven.Magic + "synthetic"), "LZRaven"},
+		{"legacy", legacy, "unsupported archive format"},
+		{"truncated-stream", good[:len(good)-8], "failed to decode"},
+		{"corrupt-chunk", corrupt, "failed to decode"},
+		{"short-entry", pbzxStream(t, archive[:len(archive)-8], false), "unexpected EOF"},
+		{"short-header", pbzxStream(t, archive[:8], false), "failed to parse payload"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			zr := softwarePayload(t, tc.payload)
+			dest := t.TempDir()
+			paths, err := RemoteExtract(zr, "[.]tcl$", dest, func(string) bool { return false })
+			if err == nil || !strings.Contains(err.Error(), tc.want) || len(paths) != 0 {
+				t.Fatalf("paths = %q, error = %v, want %q", paths, err, tc.want)
+			}
+			left, err := os.ReadDir(dest)
+			if err != nil || len(left) != 0 {
+				t.Errorf("destination holds %v (%v), want nothing", left, err)
+			}
+		})
+	}
+}
+
+// linkEntry is one symbolic link record of an Apple archive.
+func linkEntry(path, target string) []byte {
+	fields := binary.LittleEndian.AppendUint16([]byte("TYP1LPATP"), uint16(len(path)))
+	fields = append(fields, path...)
+	fields = binary.LittleEndian.AppendUint16(append(fields, "LNKP"...), uint16(len(target)))
+	fields = append(fields, target...)
+	out := binary.LittleEndian.AppendUint16([]byte("AA01"), uint16(6+len(fields)))
+	return append(out, fields...)
+}
+
+func TestSoftwareExtractLinks(t *testing.T) {
+	// An uncompressed member, holding a link next to its target.
+	target := archiveMember{"System/real", []byte("target")}
+	payload := append(appleArchive([]archiveMember{target}), linkEntry("System/alias", "real")...)
+	zr := softwarePayload(t, payload)
+	dest := t.TempDir()
+	if _, err := RemoteExtract(zr, "^System/", dest, func(string) bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	link, err := os.Readlink(filepath.Join(dest, "System/alias"))
+	if err != nil || link != "real" {
+		t.Fatalf("link = %q, %v, want real", link, err)
+	}
+}
+
+func TestSoftwareExtractStaysInDestination(t *testing.T) {
+	outside := t.TempDir()
+	file := func(name string) []byte {
+		return appleArchive([]archiveMember{{name, []byte("escaped")}})
+	}
+	for name, payload := range map[string][]byte{
+		"dotdot": file("../../escaped"),
+		"link":   append(linkEntry("out", outside), file("out/escaped")...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			zr := softwarePayload(t, payload)
+			dest := filepath.Join(t.TempDir(), "a", "b")
+			paths, err := RemoteExtract(zr, ".", dest, func(string) bool { return false })
+			if err == nil || !strings.Contains(err.Error(), "failed to write") || len(paths) != 0 {
+				t.Fatalf("paths = %q, error = %v, want refused write", paths, err)
+			}
+		})
+	}
+	if left, err := os.ReadDir(outside); err != nil || len(left) != 0 {
+		t.Errorf("outside holds %v (%v), want nothing", left, err)
 	}
 }
