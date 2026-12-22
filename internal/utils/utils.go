@@ -6,9 +6,9 @@ import (
 	"compress/gzip"
 	cryptorand "crypto/rand"
 	"crypto/sha1"
-	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"maps"
 	"math/rand"
@@ -324,16 +324,21 @@ func verifyZipMember(
 	if err != nil {
 		return err
 	}
-	got := sha256.New()
+	got := crc32.NewIEEE()
 	_, err = io.Copy(got, existing)
 	if err := errors.Join(err, existing.Close()); err != nil {
 		return err
 	}
-	want := sha256.New()
-	if err := copyZipMember(f, want, size, bar); err != nil {
-		return err
+	// The recorded checksum covers a whole member, so a repeat run need not download it again.
+	want := f.CRC32
+	if want == 0 || uint64(size) != f.UncompressedSize64 {
+		h := crc32.NewIEEE()
+		if err := copyZipMember(f, h, size, bar); err != nil {
+			return err
+		}
+		want = h.Sum32()
 	}
-	if !slices.Equal(got.Sum(nil), want.Sum(nil)) {
+	if got.Sum32() != want {
 		return errors.New("destination collision: contents differ")
 	}
 	return nil

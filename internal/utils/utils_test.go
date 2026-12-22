@@ -461,7 +461,7 @@ func TestSearchZipFlatCollision(t *testing.T) {
 	}
 }
 
-func TestSearchZipReuseRequiresSuccessfulRead(t *testing.T) {
+func TestSearchZipReuseReadsOnlyPrefixes(t *testing.T) {
 	zr, fault := storedZip(t, zipTestMember{"file", "original"})
 	start, err := zr.File[0].DataOffset()
 	if err != nil {
@@ -469,15 +469,22 @@ func TestSearchZipReuseRequiresSuccessfulRead(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "file")
+	pattern := regexp.MustCompile(".")
+	fault.at = start
 	if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fault.at = start + 3
-	out, err := SearchZip(zr.File, regexp.MustCompile("."), dir, false, false)
-	if len(out) != 0 || !errors.Is(err, fault.err) {
-		t.Errorf("verified unreadable source: %v, %v", out, err)
+	out, err := SearchZip(zr.File, pattern, dir, false, false)
+	checkZipSuccess(t, path, "original", out, err)
+
+	if err := os.WriteFile(path, []byte("orig"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	checkZipFile(t, path, "original")
+	out, err = SearchPartialZip(zr.File, pattern, dir, 4, false, false)
+	if len(out) != 0 || !errors.Is(err, fault.err) {
+		t.Errorf("verified unreadable prefix: %v, %v", out, err)
+	}
+	checkZipFile(t, path, "orig")
 }
 
 func TestSearchZipLateCollision(t *testing.T) {
