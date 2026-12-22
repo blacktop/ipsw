@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/blacktop/go-plist"
+	"github.com/blacktop/ipsw/pkg/ota/ridiff"
 	"github.com/blacktop/ipsw/pkg/ota/types"
 )
 
@@ -1203,6 +1204,36 @@ func TestAnySystemCryptexSelectorCoversArm64_32(t *testing.T) {
 		if !reOTADscCryptex.MatchString(name) {
 			t.Errorf("reOTADscCryptex does not match %q; the two selectors have drifted", name)
 		}
+	}
+}
+
+func TestExtractCryptexReplacesLink(t *testing.T) {
+	ridiff.RegisterPatcher(func(_, _, output string, _ uint32) error {
+		return os.WriteFile(output, []byte("image"), 0o600)
+	})
+	t.Cleanup(func() { ridiff.RegisterPatcher(nil) })
+	ota := memberOTA(t, archiveMember{"AssetData/payloadv2/image_patches/cryptex-app", []byte("patch")})
+	for name, target := range map[string]string{
+		"outside": "../outside/kept",
+		"missing": "../outside/new",
+		"inside":  "carrier",
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := linkFixture(t)
+			mustDo(t, os.Symlink(target, filepath.Join(base, "out/cryptex-app.dmg")))
+
+			dmg, err := ota.ExtractCryptex("app", filepath.Join(base, "out"))
+			mustDo(t, err)
+			info, err := os.Lstat(dmg)
+			mustDo(t, err)
+			if !info.Mode().IsRegular() {
+				t.Errorf("%s has mode %v, want a regular file", dmg, info.Mode())
+			}
+			checkBytes(t, dmg, []byte("image"))
+			checkTree(t, filepath.Join(base, "outside"), "kept")
+			checkBytes(t, filepath.Join(base, "outside/kept"), []byte("outside/kept"))
+			checkBytes(t, filepath.Join(base, "out/carrier"), []byte("out/carrier"))
+		})
 	}
 }
 

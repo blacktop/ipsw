@@ -1330,6 +1330,12 @@ func (r *Reader) patchCryptex(file *File, tmpdir, dst string) (err error) {
 	if err != nil {
 		return err
 	}
+	// Create and the patcher write through a link at dst, which may lead anywhere.
+	if fi, err := os.Lstat(dst); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(dst); err != nil {
+			return wrapPhase(PhaseCopy, file.Base(), fmt.Errorf("failed to replace link: %w", err))
+		}
+	}
 	dcf, err := os.Create(dst)
 	if err != nil {
 		return wrapPhase(PhaseCopy, file.Base(), fmt.Errorf("failed to create file: %v", err))

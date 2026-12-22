@@ -34,6 +34,7 @@ import (
 
 	"github.com/MakeNowJust/heredoc/v2"
 	"github.com/apex/log"
+	"github.com/blacktop/ipsw/internal/atomicfile"
 	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/dyld"
 	"github.com/blacktop/ipsw/pkg/kernelcache"
@@ -401,11 +402,17 @@ func extractKernelcache(o *ota.AA, name, output string, flat bool, cwd string) e
 	if err != nil {
 		return err
 	}
+	if err := utils.CheckPathParent(output, fname); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(fname), 0o750); err != nil {
 		return fmt.Errorf("failed to create output directory: %v", err)
 	}
 	logRelative(cwd, fname)
-	if err := os.WriteFile(fname, kdata, 0o644); err != nil {
+	if err := atomicfile.Write(fname, 0o644, func(f *os.File) error {
+		_, err := f.Write(kdata)
+		return err
+	}); err != nil {
 		return fmt.Errorf("failed to write kernelcache: %v", err)
 	}
 	return nil

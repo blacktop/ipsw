@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blacktop/ipsw/pkg/img4"
 	"github.com/blacktop/ipsw/pkg/ota"
 )
 
@@ -771,6 +772,90 @@ func TestOTAExtractParentLinks(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestExtractKernelcacheLinks(t *testing.T) {
+	kernel := []byte("\xcf\xfa\xed\xfe a kernel")
+	im4p, err := img4.CreatePayload(&img4.CreatePayloadConfig{
+		Type: img4.IM4P_KERNELCACHE, Data: kernel, Compression: "none",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := im4p.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data bytes.Buffer
+	zw := zip.NewWriter(&data)
+	w, err := zw.Create("boot/kernelcache.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(member); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, link, target string
+		flat, refused      bool
+	}{
+		{name: "parent inside", link: "boot", target: "inside"},
+		{name: "parent outside", link: "boot", target: "../outside", refused: true},
+		{name: "name inside", link: "boot/kernelcache.test", target: "../inside/kept"},
+		{name: "name outside", link: "boot/kernelcache.test", target: "../../outside/kept"},
+		{name: "flat name outside", link: "kernelcache.test", target: "../outside/kept", flat: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, err := ota.NewOTA(bytes.NewReader(data.Bytes()), int64(data.Len()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := t.TempDir()
+			out := filepath.Join(base, "out")
+			link := filepath.Join(out, tc.link)
+			kept := []string{filepath.Join(out, "inside/kept"), filepath.Join(base, "outside/kept")}
+			for _, file := range append(kept, link) {
+				if err := os.MkdirAll(filepath.Dir(file), 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, file := range kept {
+				if err := os.WriteFile(file, []byte("kept"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(tc.target, link); err != nil {
+				t.Fatal(err)
+			}
+
+			err = runOTAExtract(io.Discard, otaExtractFlags{kernel: true, flat: tc.flat}, o, out)
+			if (err != nil) != tc.refused {
+				t.Fatalf("runOTAExtract() error = %v, want refusal %t", err, tc.refused)
+			}
+			for _, file := range kept {
+				if got, err := os.ReadFile(file); err != nil || string(got) != "kept" {
+					t.Errorf("%s holds %q, %v, want it unchanged", file, got, err)
+				}
+			}
+			if entries, err := os.ReadDir(filepath.Join(base, "outside")); err != nil || len(entries) != 1 {
+				t.Errorf("outside holds %v, %v, want only kept", entries, err)
+			}
+			if tc.refused {
+				return
+			}
+			name := "boot/kernelcache.test"
+			if tc.flat {
+				name = "kernelcache.test"
+			}
+			if got, err := os.ReadFile(filepath.Join(out, name)); err != nil || !bytes.Equal(got, kernel) {
+				t.Errorf("kernelcache holds %q, %v, want %q", got, err, kernel)
+			}
+		})
 	}
 }
 
