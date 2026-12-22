@@ -282,6 +282,7 @@ completed artifacts, sets complete to false, includes an error, and exits nonzer
 			JSON:         viper.GetBool("extract.json"),
 			Lookup:       viper.GetBool("extract.lookup"),
 			Ident:        viper.GetString("extract.ident"),
+			Context:      cmd.Context(),
 		}
 
 		if viper.GetBool("extract.remote") {

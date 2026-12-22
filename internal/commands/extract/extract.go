@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/aes"
 	"encoding/hex"
 	"encoding/json"
@@ -118,11 +119,20 @@ type Config struct {
 	FirmwareKeys download.WikiFWKeys `json:"-"`
 	// BuildManifest identity selector (used for rdisk)
 	Ident string `json:"ident,omitempty"`
+	// Context stops the extraction of local dyld_shared_caches; nil never does
+	Context context.Context `json:"-"`
 
 	info     *info.Info
 	wikiKeys download.WikiFWKeys
 
 	remote remoteReaderCache
+}
+
+func (c *Config) context() context.Context {
+	if c.Context == nil {
+		return context.Background()
+	}
+	return c.Context
 }
 
 func isURL(str string) bool {
@@ -1188,12 +1198,19 @@ func Exclave(c *Config) (outfiles []string, retErr error) {
 // DSC extracts the DSC file from an IPSW
 func DSC(c *Config) ([]string, error) {
 	if len(c.IPSW) > 0 {
-		_, folder, err := getFolder(c)
+		i, folder, err := getFolder(c)
 		if err != nil {
 			return nil, err
 		}
-		destPath := filepath.Join(filepath.Clean(c.Output), folder)
-		return dyld.ExtractForDevice(c.IPSW, destPath, c.PemDB, c.Arches, c.DriverKit, c.AllDSCs, c.KernelDevice)
+		return dyld.ExtractLocal(c.context(), i, filepath.Clean(c.IPSW), dyld.LocalDscOptions{
+			Output:    filepath.Clean(c.Output),
+			Folder:    folder,
+			PemDB:     c.PemDB,
+			Arches:    c.Arches,
+			DriverKit: c.DriverKit,
+			All:       c.AllDSCs,
+			Device:    c.KernelDevice,
+		})
 	} else if len(c.URL) > 0 {
 		if !isURL(c.URL) {
 			return nil, fmt.Errorf("invalid URL provided: %s", c.URL)

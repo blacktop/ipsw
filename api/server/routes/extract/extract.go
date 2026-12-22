@@ -34,6 +34,7 @@ func extractDSC(pemDB string) gin.HandlerFunc {
 		if query.PemDB == "" && pemDB != "" {
 			query.PemDB = filepath.Clean(pemDB)
 		}
+		query.Context = c.Request.Context()
 		artifacts, err := extract.DSC(&query)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

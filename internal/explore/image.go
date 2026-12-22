@@ -107,6 +107,27 @@ type ImageReader interface {
 	OpenImage(source io.ReaderAt, size int64, key []byte) (image Image, root uint64, err error)
 }
 
+// ImageOpenOptions bounds what one open image may use. A zero field leaves
+// that choice to the reader.
+type ImageOpenOptions struct {
+	CacheBytes int64 // memory kept between reads
+	Threads    int   // most reads and decoders at once
+}
+
+// ImageReaderWithOptions is an ImageReader that can open many handles on one
+// image without each of them taking the resources of a lone one. A handle is
+// used by one goroutine at a time; different handles may run at once.
+type ImageReaderWithOptions interface {
+	ImageReader
+	OpenImageWithOptions(
+		source io.ReaderAt, size int64, key []byte, opts ImageOpenOptions,
+	) (image Image, root uint64, err error)
+}
+
+// ErrUnsupportedImage means an image is in a format its reader recognizes but
+// does not read. A damaged image or a wrong key is never reported this way.
+var ErrUnsupportedImage = errors.New("unsupported disk image format")
+
 var imageReader ImageReader
 
 // RegisterImageReader makes r the reader for disk images.
@@ -234,6 +255,8 @@ func (a apfsImage) Open(id uint64) (io.ReaderAt, int64, error) {
 
 func (apfsImage) Close() error { return nil }
 
+var errNoAPFSPartition = errors.New("no APFS partition in GPT")
+
 // APFSPartition narrows a GPT image to its APFS partition; a naked APFS
 // container is returned unchanged.
 func APFSPartition(source io.ReaderAt, size int64) (io.ReaderAt, int64, error) {
@@ -270,5 +293,5 @@ func APFSPartition(source io.ReaderAt, size int64) (io.ReaderAt, int64, error) {
 		size = int64((partition.EndingLBA - partition.StartingLBA + 1) * gpt.SectorSize)
 		return io.NewSectionReader(source, int64(partition.StartingLBA*gpt.SectorSize), size), size, nil
 	}
-	return nil, 0, fmt.Errorf("no APFS partition in GPT")
+	return nil, 0, errNoAPFSPartition
 }

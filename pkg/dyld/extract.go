@@ -2,6 +2,8 @@ package dyld
 
 import (
 	"archive/zip"
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -75,9 +77,23 @@ type mountedDscDMG struct {
 	removePath  string
 }
 
+// dscCandidate is one cache file to extract, from a mounted image or, when
+// image is set, from one read in place.
 type dscCandidate struct {
 	path        string
 	mountedRoot string
+	image       *dscImage
+	id          uint64
+	mode        fs.FileMode
+	link        string
+}
+
+// label tells equal paths of different images apart in the picker.
+func (c dscCandidate) label() string {
+	if c.image == nil {
+		return c.path
+	}
+	return fmt.Sprintf("%s: %s", c.image.Kind, c.path)
 }
 
 type dscCandidateSelector func([]dscCandidate) ([]dscCandidate, error)
@@ -273,18 +289,10 @@ func strictDscReferences(name string) (refs []SubcacheEntry, retErr error) {
 
 func getDscPathsInMount(mountPoint string, driverKit, all bool) ([]string, error) {
 	var matches []string
-	var re *regexp.Regexp
 
 	mountPoint = utils.MountedFilesystemRoot(mountPoint)
-	rootPattern := mountPoint
-
-	if driverKit {
-		re = regexp.MustCompile(filepath.Join(rootPattern, DriverKitCacheRegex))
-	} else if all {
-		re = regexp.MustCompile(filepath.Join(rootPattern, CacheUberRegex))
-	} else {
-		re = regexp.MustCompile(filepath.Join(rootPattern, CacheRegex))
-	}
+	root := strings.TrimSuffix(filepath.ToSlash(mountPoint), "/")
+	re := regexp.MustCompile(root + "/" + dscPathRegex(driverKit, all))
 
 	if err := filepath.Walk(mountPoint, func(path string, info fs.FileInfo, err error) error {
 		if err != nil {
@@ -294,7 +302,7 @@ func getDscPathsInMount(mountPoint string, driverKit, all bool) ([]string, error
 		if info.IsDir() {
 			return nil
 		}
-		if re.MatchString(path) {
+		if re.MatchString(filepath.ToSlash(path)) {
 			matches = append(matches, path)
 		}
 		return nil
@@ -510,50 +518,71 @@ func (dmg mountedDscDMG) close() error {
 }
 
 func collectDscCandidates(i *info.Info, dmgs []mountedDscDMG, driverkit, all bool) ([]dscCandidate, error) {
-	macOS := isMacOS(i)
+	planned := make([]DscExtractionDMG, 0, len(dmgs))
+	for _, dmg := range dmgs {
+		planned = append(planned, dmg.DscExtractionDMG)
+	}
+	return gatherDscCandidates(i, planned, driverkit, all, func(n int) ([]dscCandidate, error) {
+		matches, err := GetDscPathsInMount(dmgs[n].mount.MountPoint, driverkit, all)
+		candidates := make([]dscCandidate, 0, len(matches))
+		for _, match := range matches {
+			candidates = append(candidates, dscCandidate{
+				path: match, mountedRoot: dmgs[n].mountedRoot,
+			})
+		}
+		return candidates, err
+	})
+}
+
+// gatherDscCandidates asks find for the caches in each planned DMG and keeps
+// those the plan wants. Only a DMG that must have caches fails for lack of them.
+func gatherDscCandidates(
+	i *info.Info, dmgs []DscExtractionDMG, driverkit, all bool,
+	find func(int) ([]dscCandidate, error),
+) ([]dscCandidate, error) {
 	var candidates []dscCandidate
 	var emptyErr error
-
-	for _, dmg := range dmgs {
-		matches, err := GetDscPathsInMount(dmg.mount.MountPoint, driverkit, all)
+	for n, dmg := range dmgs {
+		matches, err := find(n)
 		if err != nil {
 			return nil, err
 		}
 		if len(matches) == 0 {
 			err = fmt.Errorf("%w in DMG: %s", ErrNoDscFound, dmg.Path)
-		} else if macOS && len(dmg.Arches) > 0 {
-			r := dscArchRegex(dmg.Arches, driverkit, all)
-			matches = slices.DeleteFunc(matches, func(match string) bool {
-				return !r.MatchString(match)
-			})
-			if len(matches) == 0 {
-				err = fmt.Errorf("%w: %v", ErrNoDscForArch, dmg.Arches)
-			}
+		} else if isMacOS(i) {
+			matches, err = filterDscArches(matches, dmg.Arches, driverkit, all)
 		}
-
 		if err != nil {
-			if dmg.AllowEmpty && IsDscNotFound(err) {
-				if emptyErr == nil {
-					emptyErr = err
-				}
-				utils.Indent(log.Debug, 2)(fmt.Sprintf("No matching dyld_shared_cache(s) in optional %s DMG; continuing", dmg.Kind))
-				continue
+			if !dmg.AllowEmpty {
+				return nil, err
 			}
-			return nil, err
+			emptyErr = cmp.Or(emptyErr, err)
+			utils.Indent(log.Debug, 2)(fmt.Sprintf(
+				"No matching dyld_shared_cache(s) in optional %s DMG; continuing", dmg.Kind))
+			continue
 		}
-
-		for _, match := range matches {
-			candidates = append(candidates, dscCandidate{path: match, mountedRoot: dmg.mountedRoot})
-		}
+		candidates = append(candidates, matches...)
 	}
-
 	if len(candidates) == 0 {
-		if emptyErr != nil {
-			return nil, emptyErr
-		}
-		return nil, ErrNoDscFound
+		return nil, cmp.Or(emptyErr, ErrNoDscFound)
 	}
 	return candidates, nil
+}
+
+func filterDscArches(
+	matches []dscCandidate, arches []string, driverkit, all bool,
+) ([]dscCandidate, error) {
+	if len(arches) == 0 {
+		return matches, nil
+	}
+	r := dscArchRegex(arches, driverkit, all)
+	matches = slices.DeleteFunc(matches, func(match dscCandidate) bool {
+		return !r.MatchString(filepath.ToSlash(match.path))
+	})
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("%w: %v", ErrNoDscForArch, arches)
+	}
+	return matches, nil
 }
 
 // dscCandidatesWithoutTerminal resolves the cache selection when nobody can
@@ -583,10 +612,10 @@ func promptForDscCandidates(candidates []dscCandidate) ([]dscCandidate, error) {
 
 	options := make([]string, 0, len(candidates))
 	for _, candidate := range candidates {
-		options = append(options, candidate.path)
+		options = append(options, candidate.label())
 	}
 
-	var selected []string
+	var selected []int
 	prompt := &survey.MultiSelect{
 		Message:  "Which files would you like to extract:",
 		Options:  options,
@@ -600,14 +629,12 @@ func promptForDscCandidates(candidates []dscCandidate) ([]dscCandidate, error) {
 		return nil, err
 	}
 
-	selectedSet := make(map[string]struct{}, len(selected))
-	for _, path := range selected {
-		selectedSet[path] = struct{}{}
+	slices.Sort(selected)
+	picked := make([]dscCandidate, 0, len(selected))
+	for _, n := range selected {
+		picked = append(picked, candidates[n])
 	}
-	return slices.DeleteFunc(candidates, func(candidate dscCandidate) bool {
-		_, ok := selectedSet[candidate.path]
-		return !ok
-	}), nil
+	return picked, nil
 }
 
 func extractFromMountedDscDMGs(i *info.Info, dmgs []mountedDscDMG, destPath string, requestedArches []string, driverkit, all bool, selectCandidates dscCandidateSelector) ([]string, error) {
@@ -690,65 +717,13 @@ func Extract(ipsw, destPath, pemDB string, arches []string, driverkit, all bool)
 // SystemOS image by product type or board; empty means the IPSW must contain
 // exactly one.
 func ExtractForDevice(ipsw, destPath, pemDB string, arches []string, driverkit, all bool, device string) ([]string, error) {
-	if runtime.GOOS == "windows" {
-		return nil, fmt.Errorf("dyld extraction is not supported on Windows (see github.com/blacktop/go-apfs)")
-	}
-
 	i, err := info.Parse(ipsw)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse IPSW: %v", err)
 	}
-
-	i, err = i.ForDevice(device)
-	if err != nil {
-		return nil, err
-	}
-
-	steps, err := DscExtractionPlan(i, arches, driverkit)
-	if err != nil {
-		return nil, err
-	}
-
-	kinds := make([]string, 0, len(steps))
-	for _, step := range steps {
-		kinds = append(kinds, string(step.Kind))
-	}
-	preparing := "Preparing caches"
-	if device != "" {
-		preparing += " for " + device
-	}
-	utils.Indent(log.Info, 2)(preparing + ": " + strings.Join(kinds, " + "))
-
-	dmgs := make([]DscExtractionDMG, 0, len(steps))
-	var cleanups []func()
-	defer func() {
-		for _, cleanup := range slices.Backward(cleanups) {
-			cleanup()
-		}
-	}()
-
-	for _, step := range steps {
-		dmgPath, err := DscDMGPath(i, step.Kind)
-		if err != nil {
-			return nil, err
-		}
-
-		localDMGPath, cleanup, err := extractDmgFromIPSWIfNeeded(ipsw, dmgPath)
-		if err != nil {
-			return nil, err
-		}
-		cleanups = append(cleanups, cleanup)
-		dmgs = append(dmgs, DscExtractionDMG{
-			Path:       localDMGPath,
-			Kind:       step.Kind,
-			Arches:     step.Arches,
-			AllowEmpty: step.AllowEmpty,
-			Cleanup:    cleanup,
-		})
-	}
-
-	cleanups = nil // ExtractFromDMGs now owns the per-image cleanup callbacks.
-	return ExtractFromDMGs(i, dmgs, destPath, pemDB, arches, driverkit, all)
+	return ExtractLocal(context.Background(), i, ipsw, LocalDscOptions{
+		Output: destPath, PemDB: pemDB, Arches: arches, DriverKit: driverkit, All: all, Device: device,
+	})
 }
 
 // DscDMGPath returns the path in the IPSW of the DMG that holds the
@@ -774,33 +749,6 @@ func DscDMGPath(i *info.Info, kind DscDMGKind) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported dyld_shared_cache DMG kind: %s", kind)
 	}
-}
-
-func extractDmgFromIPSWIfNeeded(ipsw, dmgPath string) (string, func(), error) {
-	// Check if filesystem DMG already exists (due to previous mount command).
-	if _, err := os.Stat(dmgPath); err == nil {
-		return dmgPath, func() {}, nil
-	}
-
-	tmpDIR, err := os.MkdirTemp("", "ipsw_extract_dyld")
-	if err != nil {
-		return "", nil, fmt.Errorf("failed to create temporary directory: %v", err)
-	}
-	cleanup := func() { os.RemoveAll(tmpDIR) }
-
-	dmgs, err := utils.Unzip(ipsw, tmpDIR, func(f *zip.File) bool {
-		return strings.EqualFold(f.Name, dmgPath) || strings.EqualFold(filepath.Base(f.Name), dmgPath)
-	})
-	if err != nil {
-		cleanup()
-		return "", nil, fmt.Errorf("failed to extract %s from IPSW: %v", dmgPath, err)
-	}
-	if len(dmgs) == 0 {
-		cleanup()
-		return "", nil, fmt.Errorf("DMG %s NOT found in IPSW", dmgPath)
-	}
-
-	return dmgs[0], cleanup, nil
 }
 
 // RemoteCryptexPattern returns the ZIP member matcher used for remote OTA
