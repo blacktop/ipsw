@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -452,5 +453,415 @@ func TestSoftwareExtractStaysInDestination(t *testing.T) {
 	}
 	if left, err := os.ReadDir(outside); err != nil || len(left) != 0 {
 		t.Errorf("outside holds %v (%v), want nothing", left, err)
+	}
+}
+
+// linkPayloadReader is the fixture reader for payloads holding links as well.
+type linkPayloadReader struct{ fixturePayloadReader }
+
+func (linkPayloadReader) Extract(
+	in io.Reader, _ int64, dir string, take func(PayloadEntry) bool,
+) error {
+	data, err := io.ReadAll(in)
+	if err != nil {
+		return err
+	}
+	name, target, isLink := strings.Cut(string(data), " -> ")
+	if !take(PayloadEntry{Type: 'F', Path: name}) {
+		return nil
+	}
+	path := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return err
+	}
+	if isLink {
+		return os.Symlink(target, path)
+	}
+	return os.WriteFile(path, []byte(name), 0o600)
+}
+
+// eachExtractor runs test with every way of unpacking a member. The function it
+// passes makes a payload per entry, "name" for a file or "name -> target" for a link.
+func eachExtractor(t *testing.T, test func(*testing.T, func(...string) *zip.Reader)) {
+	for _, extractor := range []string{"go", "aa", "reader"} {
+		t.Run(extractor, func(t *testing.T) {
+			if extractor == "aa" && findAA() == "" {
+				t.Skip("aa is not installed")
+			}
+			prev := RegisteredPayloadReader()
+			t.Cleanup(func() { RegisterPayloadReader(prev) })
+			RegisterPayloadReader(nil)
+			if extractor == "go" {
+				t.Setenv("PATH", t.TempDir())
+			}
+			if extractor == "reader" {
+				RegisterPayloadReader(linkPayloadReader{})
+			}
+			test(t, func(entries ...string) *zip.Reader {
+				return entryZip(t, extractor != "reader", entries)
+			})
+		})
+	}
+}
+
+func entryZip(t *testing.T, archived bool, entries []string) *zip.Reader {
+	t.Helper()
+	var members []archiveMember
+	for n, entry := range entries {
+		payload := []byte(entry)
+		if name, target, isLink := strings.Cut(entry, " -> "); archived && isLink {
+			payload = linkEntry(name, target)
+		} else if archived {
+			payload = appleArchive([]archiveMember{{name, []byte(name)}})
+		}
+		name := fmt.Sprintf("AssetData/payloadv2/payload.%03d", n)
+		members = append(members, archiveMember{name, payload})
+	}
+	data := zipMembers(t, zip.Store, members...)
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return zr
+}
+
+// realTempDir returns a temporary directory whose path holds no links.
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func mustDo(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// checkTree compares the files below dir, directories ending in a slash.
+func checkTree(t *testing.T, dir string, want ...string) {
+	t.Helper()
+	var got []string
+	mustDo(t, filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || path == dir {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		if d.IsDir() {
+			rel += "/"
+		}
+		got = append(got, filepath.ToSlash(rel))
+		return err
+	}))
+	if !slices.Equal(got, want) {
+		t.Errorf("%s holds %q, want %q", dir, got, want)
+	}
+}
+
+// checkErrorNames requires each path in full, not as the start of a longer one.
+func checkErrorNames(t *testing.T, err error, paths ...string) {
+	t.Helper()
+	for _, path := range paths {
+		named := regexp.MustCompile(regexp.QuoteMeta(path) + `([ :,]|$)`)
+		if err == nil || !named.MatchString(err.Error()) {
+			t.Errorf("error = %v, want it to name %s", err, path)
+		}
+	}
+}
+
+func TestPublishRefusesParentOutside(t *testing.T) {
+	// ipsw selects caches with "^" + dyld.CacheRegex. That package imports this one.
+	const cachePattern = `^(System/Library/(dyld|Caches/com\.apple\.dyld)/dyld_shared_cache_|` +
+		`System/Library/dyld/aot_shared_cache\.[0-9]+$)`
+	const cache = "System/Library/dyld/dyld_shared_cache_"
+	for _, tc := range []struct{ name, pattern, link, file, last string }{
+		{"existing", ".", "alias", "alias/kept", "last"},
+		{"subfolder", ".", "alias", "alias/a/b/new", "last"},
+		{"nested", ".", "System/alias", "System/alias/a/new", "last"},
+		{"cache", cachePattern, cache + "a", cache + "a/new", cache + "b"},
+	} {
+		for _, absolute := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/absolute=%t", tc.name, absolute), func(t *testing.T) {
+				eachExtractor(t, func(t *testing.T, payloads func(...string) *zip.Reader) {
+					base := realTempDir(t)
+					// The name begins with the output folder's, which is not enough.
+					dest, outside := filepath.Join(base, "out"), filepath.Join(base, "outside")
+					mustDo(t, os.Mkdir(outside, 0o750))
+					mustDo(t, os.WriteFile(filepath.Join(outside, "kept"), []byte("old"), 0o600))
+					target := outside
+					if !absolute {
+						up := strings.Repeat("../", strings.Count(tc.link, "/")+1)
+						target = up + "outside"
+					}
+					zr := payloads(tc.link+" -> "+target, tc.file, tc.last)
+					var calls []string
+					paths, err := RemoteExtract(zr, tc.pattern, dest, func(p string) bool {
+						calls = append(calls, p)
+						return false
+					})
+					want := []string{filepath.Join(dest, tc.link), filepath.Join(dest, tc.last)}
+					if !slices.Equal(paths, want) || !slices.Equal(calls, want) {
+						t.Errorf("paths = %q, callbacks = %q, want %q", paths, calls, want)
+					}
+					checkErrorNames(t, err, filepath.Join(dest, tc.file), outside, dest)
+					checkTree(t, outside, "kept")
+					checkBytes(t, filepath.Join(outside, "kept"), []byte("old"))
+				})
+			})
+		}
+	}
+}
+
+func TestPublishRefusesParentOutsideRelativeFolder(t *testing.T) {
+	for _, tc := range []struct{ name, cwd, dest string }{
+		{"plain", ".", "out"},
+		{"dot", "out", "."},
+		{"above", "out/wd", ".."},
+		{"parent", "wd", "../out"},
+		{"parent-of-linked-cwd", "elsewhere/wd", "../out"},
+	} {
+		for _, target := range []string{"..", "../outside", "BASE/outside"} {
+			t.Run(tc.name+"/"+strings.ReplaceAll(target, "/", "_"), func(t *testing.T) {
+				eachExtractor(t, func(t *testing.T, payloads func(...string) *zip.Reader) {
+					base := realTempDir(t)
+					for _, dir := range []string{"out/wd", "outside", "wd", "elsewhere"} {
+						mustDo(t, os.MkdirAll(filepath.Join(base, dir), 0o750))
+					}
+					mustDo(t, os.Symlink("../wd", filepath.Join(base, "elsewhere/wd")))
+					t.Chdir(filepath.Join(base, tc.cwd))
+					zr := payloads("alias -> "+strings.Replace(target, "BASE", base, 1), "alias/new")
+					_, err := RemoteExtract(zr, ".", tc.dest, func(string) bool { return false })
+					real, evalErr := filepath.EvalSymlinks(filepath.Join(tc.dest, "alias"))
+					mustDo(t, evalErr)
+					checkErrorNames(t, err, filepath.Join(tc.dest, "alias/new"), real, tc.dest)
+					checkTree(t, base, "elsewhere/", "elsewhere/wd", "out/", "out/alias",
+						"out/wd/", "outside/", "wd/")
+				})
+			})
+		}
+	}
+}
+
+// Every name here is the same output folder, seen from the working directory.
+func TestPublishKeepsParentInside(t *testing.T) {
+	for _, tc := range []struct{ name, cwd, dest string }{
+		{"plain", ".", "out"},
+		{"dot-slash", ".", "./out"},
+		{"dot", "out", "."},
+		{"absolute", ".", "BASE/out"},
+		{"relative-link", ".", "rel"},
+		{"absolute-link", ".", "abs"},
+		{"parent", "wd", "../out"},
+		{"parent-of-linked-cwd", "elsewhere/wd", "../out"},
+	} {
+		for _, link := range []string{"", "real", "BASE/out/real", "BASE/abs/real", "../back"} {
+			t.Run(tc.name+"/link="+strings.ReplaceAll(link, "/", "_"), func(t *testing.T) {
+				eachExtractor(t, func(t *testing.T, payloads func(...string) *zip.Reader) {
+					base := realTempDir(t)
+					out := filepath.Join(base, "out")
+					for _, dir := range []string{"out/real", "wd", "elsewhere"} {
+						mustDo(t, os.MkdirAll(filepath.Join(base, dir), 0o750))
+					}
+					mustDo(t, os.Symlink("out", filepath.Join(base, "rel")))
+					mustDo(t, os.Symlink(out, filepath.Join(base, "abs")))
+					mustDo(t, os.Symlink("out/real", filepath.Join(base, "back")))
+					mustDo(t, os.Symlink("../wd", filepath.Join(base, "elsewhere/wd")))
+					t.Chdir(filepath.Join(base, tc.cwd))
+					dest := strings.Replace(tc.dest, "BASE", base, 1)
+
+					parent, entries := "real", []string{"real/top", "real/a/b/deep"}
+					if link != "" {
+						parent = "alias"
+						target := strings.Replace(link, "BASE", base, 1)
+						entries = []string{"alias -> " + target, "alias/top", "alias/a/b/deep"}
+					}
+					paths, err := RemoteExtract(payloads(entries...), ".", dest,
+						func(string) bool { return false })
+					mustDo(t, err)
+					want := []string{
+						filepath.Join(dest, parent, "top"), filepath.Join(dest, parent, "a/b/deep"),
+					}
+					if got := paths[len(entries)-2:]; !slices.Equal(got, want) {
+						t.Errorf("paths = %q, want %q", got, want)
+					}
+					checkBytes(t, filepath.Join(out, "real/top"), []byte(parent+"/top"))
+					checkBytes(t, filepath.Join(out, "real/a/b/deep"), []byte(parent+"/a/b/deep"))
+				})
+			})
+		}
+	}
+}
+
+// A relative output folder works where the working directory has no usable full path.
+func TestPublishBelowClosedDirectory(t *testing.T) {
+	for _, dest := range []string{"out", "."} {
+		t.Run(dest, func(t *testing.T) {
+			eachExtractor(t, func(t *testing.T, payloads func(...string) *zip.Reader) {
+				if strings.HasSuffix(t.Name(), "/aa") {
+					t.Skip("aa needs the full path itself")
+				}
+				closed := filepath.Join(realTempDir(t), "closed")
+				mustDo(t, os.MkdirAll(filepath.Join(closed, "wd"), 0o750))
+				t.Chdir(filepath.Join(closed, "wd"))
+				zr := payloads("real/first", "real/second", "alias -> real", "alias/third")
+				t.Cleanup(func() { mustDo(t, os.Chmod(closed, 0o750)) })
+				mustDo(t, os.Chmod(closed, 0))
+				_, err := RemoteExtract(zr, ".", dest, func(string) bool { return false })
+				mustDo(t, err)
+				checkBytes(t, filepath.Join(dest, "real/second"), []byte("real/second"))
+				checkBytes(t, filepath.Join(dest, "real/third"), []byte("alias/third"))
+			})
+		})
+	}
+}
+
+// A file system that ignores letter case lets a link spell the folder differently.
+func TestPublishKeepsParentInsideOtherCase(t *testing.T) {
+	eachExtractor(t, func(t *testing.T, payloads func(...string) *zip.Reader) {
+		base := realTempDir(t)
+		dest := filepath.Join(base, "out")
+		mustDo(t, os.MkdirAll(filepath.Join(dest, "real"), 0o750))
+		other := filepath.Join(base, "OUT", "real")
+		if _, err := os.Stat(other); err != nil {
+			t.Skip("the file system distinguishes letter case")
+		}
+		zr := payloads("alias -> "+other, "alias/file")
+		_, err := RemoteExtract(zr, ".", dest, func(string) bool { return false })
+		mustDo(t, err)
+		checkBytes(t, filepath.Join(dest, "real/file"), []byte("alias/file"))
+	})
+}
+
+// A short path through a link works even if the path it stands for is too long to
+// open. macOS allows 1,024 bytes.
+func TestPublishKeepsLongParentInside(t *testing.T) {
+	for _, size := range []int{80, 200} {
+		deep := strings.Repeat(strings.Repeat("d", 210)+"/", 4)
+		child := strings.Repeat("c", size)
+		t.Run(fmt.Sprint(len(deep+child)), func(t *testing.T) {
+			eachExtractor(t, func(t *testing.T, payloads func(...string) *zip.Reader) {
+				base := realTempDir(t)
+				t.Chdir(base)
+				mustDo(t, os.MkdirAll(deep, 0o750))
+				mustDo(t, os.Symlink(deep, "out"))
+				t.Chdir("out") // From here every name is short enough.
+				mustDo(t, os.Mkdir(child, 0o750))
+				mustDo(t, os.Symlink(child, "alias"))
+				t.Chdir(base)
+				paths, err := RemoteExtract(payloads("alias/a/file"), ".", "out",
+					func(string) bool { return false })
+				mustDo(t, err)
+				want := []string{filepath.Join("out", "alias/a/file")}
+				if !slices.Equal(paths, want) {
+					t.Errorf("paths = %q, want %q", paths, want)
+				}
+				t.Chdir("out")
+				checkBytes(t, filepath.Join(child, "a/file"), []byte("alias/a/file"))
+			})
+		})
+	}
+}
+
+// A link can lead above the output folder, and the names after it back inside.
+func TestPublishKeepsParentBackInside(t *testing.T) {
+	for _, dest := range []string{"out", "rel"} {
+		t.Run(dest, func(t *testing.T) {
+			eachExtractor(t, func(t *testing.T, payloads func(...string) *zip.Reader) {
+				base := realTempDir(t)
+				t.Chdir(base)
+				mustDo(t, os.MkdirAll("out/real", 0o750))
+				mustDo(t, os.Mkdir("outside", 0o750))
+				mustDo(t, os.Symlink("out", "rel"))
+				zr := payloads("alias -> ..", "alias/out/top", "alias/rel/real/a/deep",
+					"alias/out/alias/outside/new")
+				paths, err := RemoteExtract(zr, ".", dest, func(string) bool { return false })
+				if len(paths) != 3 {
+					t.Errorf("paths = %q, want all but the last", paths)
+				}
+				checkErrorNames(t, err, filepath.Join(dest, "alias/out/alias/outside/new"), dest)
+				checkBytes(t, "out/top", []byte("alias/out/top"))
+				checkBytes(t, "out/real/a/deep", []byte("alias/rel/real/a/deep"))
+				checkTree(t, "outside")
+			})
+		})
+	}
+}
+
+// Cleaning the name of such a folder makes it another directory. No extractor gets
+// this far with one, because the staging folder's own name changes as well.
+func TestPublishRefusesFolderRenamedByCleaning(t *testing.T) {
+	for _, tc := range []struct{ name, folder, cleaned string }{
+		{"beside", "route/../out", "out"},
+		{"below", "wd/route/..", "wd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := realTempDir(t)
+			t.Chdir(base)
+			for _, dir := range []string{"actual/deep", "actual/out", "out", "stage", "wd"} {
+				mustDo(t, os.MkdirAll(dir, 0o750))
+			}
+			mustDo(t, os.Symlink("actual/deep", "route"))
+			mustDo(t, os.Symlink("../actual", "wd/route"))
+			mustDo(t, os.WriteFile("stage/file", []byte("new"), 0o600))
+			err := publishStagedFiles("stage", tc.folder, func(string) bool { return false })
+			checkErrorNames(t, err, filepath.Join(tc.cleaned, "file"), tc.cleaned, tc.folder)
+			checkTree(t, base, "actual/", "actual/deep/", "actual/out/", "out/", "route",
+				"stage/", "stage/file", "wd/", "wd/route")
+		})
+	}
+}
+
+func TestPublishReplacesLink(t *testing.T) {
+	eachExtractor(t, func(t *testing.T, payloads func(...string) *zip.Reader) {
+		base := realTempDir(t)
+		dest, outside := filepath.Join(base, "out"), filepath.Join(base, "outside")
+		mustDo(t, os.Mkdir(dest, 0o750))
+		mustDo(t, os.WriteFile(outside, []byte("old"), 0o600))
+		mustDo(t, os.WriteFile(filepath.Join(dest, "was-file"), []byte("old"), 0o600))
+		for _, name := range []string{"was-link", "now-file"} {
+			mustDo(t, os.Symlink(outside, filepath.Join(dest, name)))
+		}
+		zr := payloads("created -> ../outside", "was-file -> ../outside",
+			"was-link -> absent", "now-file")
+		_, err := RemoteExtract(zr, ".", dest, func(string) bool { return false })
+		mustDo(t, err)
+		for name, want := range map[string]string{
+			"created": "../outside", "was-file": "../outside", "was-link": "absent",
+		} {
+			got, err := os.Readlink(filepath.Join(dest, name))
+			if err != nil || filepath.ToSlash(got) != want {
+				t.Errorf("link %s = %q, %v, want %q", name, got, err, want)
+			}
+		}
+		if info, err := os.Lstat(filepath.Join(dest, "now-file")); err != nil {
+			t.Error(err)
+		} else if !info.Mode().IsRegular() {
+			t.Errorf("now-file has mode %s, want a regular file", info.Mode())
+		}
+		checkBytes(t, filepath.Join(dest, "now-file"), []byte("now-file"))
+		checkBytes(t, outside, []byte("old"))
+	})
+}
+
+func TestPublishDanglingParent(t *testing.T) {
+	for _, target := range []string{"../absent", "absent"} {
+		for _, file := range []string{"alias/file", "alias/a/file"} {
+			t.Run(target+"/"+file, func(t *testing.T) {
+				eachExtractor(t, func(t *testing.T, payloads func(...string) *zip.Reader) {
+					base := realTempDir(t)
+					zr := payloads("alias -> "+target, file)
+					paths, err := RemoteExtract(zr, ".", filepath.Join(base, "out"),
+						func(string) bool { return false })
+					if err == nil || len(paths) != 1 {
+						t.Errorf("paths = %q, error = %v, want only the link", paths, err)
+					}
+					checkTree(t, base, "out/", "out/alias")
+				})
+			})
+		}
 	}
 }
