@@ -62,7 +62,7 @@ func extract(ctx context.Context, src io.Reader, dst io.Writer, numWorker int) e
 	})
 
 	wg1.Add(numWorker)
-	for i := 0; i < numWorker; i += 1 {
+	for range numWorker {
 		go func() {
 			defer wg1.Done()
 			cancelIfError(inflate(ctx, inflateCh, writeCh))

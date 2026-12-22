@@ -7,13 +7,11 @@ import (
 	"os"
 	"slices"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/image"
-	"github.com/docker/docker/api/types/mount"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/google/uuid"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/client"
 	specs "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -44,25 +42,25 @@ func NewClient(id, image string, entry []string, cmd []string, env []string, mou
 }
 
 func (c *Client) Run(ctx context.Context) error {
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return fmt.Errorf("failed to create docker client: %w", err)
 	}
 
-	images, err := cli.ImageList(ctx, image.ListOptions{})
+	images, err := cli.ImageList(ctx, client.ImageListOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to list images: %w", err)
 	}
 	found := false
-	for _, image := range images {
+	for _, image := range images.Items {
 		if slices.Contains(image.RepoTags, c.Image) {
 			found = true
 			break
 		}
 	}
 	if !found {
-		reader, err := cli.ImagePull(ctx, c.Image, image.PullOptions{
-			// Platform: "linux/amd64",
+		reader, err := cli.ImagePull(ctx, c.Image, client.ImagePullOptions{
+			// Platforms: []specs.Platform{{OS: "linux", Architecture: "amd64"}},
 		})
 		if err != nil {
 			return err
@@ -85,8 +83,8 @@ func (c *Client) Run(ctx context.Context) error {
 		})
 	}
 
-	resp, err := cli.ContainerCreate(ctx,
-		&container.Config{
+	resp, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config: &container.Config{
 			Image:           c.Image,
 			Entrypoint:      c.Entrypoint,
 			Cmd:             c.Cmd,
@@ -95,24 +93,28 @@ func (c *Client) Run(ctx context.Context) error {
 			AttachStdout:    true,
 			AttachStderr:    true,
 			NetworkDisabled: true,
-		}, &container.HostConfig{
+		},
+		HostConfig: &container.HostConfig{
 			AutoRemove: true,
 			// Resources: container.Resources{Memory: 1 << 30, MemorySwap: 1 << 30},
 			Mounts: mounts,
-		}, &network.NetworkingConfig{}, &specs.Platform{
+		},
+		Platform: &specs.Platform{
 			OS:           "linux",
 			Architecture: "amd64",
-		}, "ipsw-idapro-"+uuid.New().String())
+		},
+		Name: "ipsw-idapro-" + uuid.New().String(),
+	})
 	if err != nil {
 		return fmt.Errorf("failed to create container: %w", err)
 	}
 
-	if err := cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+	if _, err := cli.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); err != nil {
 		return fmt.Errorf("failed to start container: %w", err)
 	}
 
 	go func() {
-		out, err := cli.ContainerLogs(ctx, resp.ID, container.LogsOptions{
+		out, err := cli.ContainerLogs(ctx, resp.ID, client.ContainerLogsOptions{
 			ShowStdout: true,
 			ShowStderr: true,
 			Follow:     true,
@@ -125,13 +127,15 @@ func (c *Client) Run(ctx context.Context) error {
 		stdcopy.StdCopy(os.Stdout, os.Stderr, out)
 	}()
 
-	statusCh, errCh := cli.ContainerWait(ctx, resp.ID, container.WaitConditionNotRunning)
+	wait := cli.ContainerWait(ctx, resp.ID, client.ContainerWaitOptions{
+		Condition: container.WaitConditionNotRunning,
+	})
 	select {
-	case err := <-errCh:
+	case err := <-wait.Error:
 		if err != nil {
 			return fmt.Errorf("error waiting for container: %w", err)
 		}
-	case <-statusCh:
+	case <-wait.Result:
 	}
 
 	return nil

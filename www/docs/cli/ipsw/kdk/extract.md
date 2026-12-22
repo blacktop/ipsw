@@ -35,3 +35,4 @@ ipsw kdk extract <KDK.dmg|KDK.pkg> [flags]
 ### SEE ALSO
 
 * [ipsw kdk](/docs/cli/ipsw/kdk)	 - Work with Kernel Debug Kits
+

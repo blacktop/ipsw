@@ -35,3 +35,4 @@ ipsw xcode extract <Xcode.aea> [flags]
 ### SEE ALSO
 
 * [ipsw xcode](/docs/cli/ipsw/xcode)	 - Work with Xcode archives
+

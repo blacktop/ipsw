@@ -29,3 +29,4 @@ Work with Xcode archives
 
 * [ipsw](/docs/cli/ipsw)	 - Download and Parse IPSWs (and SO much more)
 * [ipsw xcode extract](/docs/cli/ipsw/xcode/extract)	 - Verify and extract a signed Xcode archive
+
