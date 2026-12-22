@@ -5341,8 +5341,8 @@
     },
     "149036": {
       "name": "tvOS 27",
-      "etag": "\"246dc-65ec46a0b7280\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:46 GMT",
+      "etag": "\"246dc-65ec46a29f700\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:48 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -6523,8 +6523,8 @@
     },
     "149037": {
       "name": "watchOS 27",
-      "etag": "\"26442-65ec46972dc00\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:36 GMT",
+      "etag": "\"26442-65ec469545780\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:34 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -7770,8 +7770,8 @@
     },
     "149038": {
       "name": "visionOS 27",
-      "etag": "\"3516a-65ec469afe500\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:40 GMT",
+      "etag": "\"3516a-65ec469916080\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:38 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -10882,8 +10882,8 @@
     },
     "149042": {
       "name": "macOS Tahoe 26.7",
-      "etag": "\"3fe1a-65ec46935d300\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:32 GMT",
+      "etag": "\"3fe1a-65ec469174e80\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:30 GMT",
       "vulnerabilities": {
         "CVE-2019-5598": {
           "component": "Kernel",
@@ -13004,8 +13004,8 @@
     },
     "149043": {
       "name": "macOS Sequoia 15.8",
-      "etag": "\"40f1d-65ec468f8ca00\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:28 GMT",
+      "etag": "\"40f1d-65ec468e987c0\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:27 GMT",
       "vulnerabilities": {
         "CVE-2019-5598": {
           "component": "Kernel",
@@ -34586,8 +34586,8 @@
     },
     "150141": {
       "name": "iOS 27.3 and iPadOS 27.3",
-      "etag": "\"3a3ba-6629e774aa780\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:06 GMT",
+      "etag": "\"3a3ba-6629e772c2300\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:04 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -37562,8 +37562,8 @@
     },
     "150143": {
       "name": "macOS Golden Gate 27.3",
-      "etag": "\"60936-6629e77c4b980\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:14 GMT",
+      "etag": "\"60936-6629e77a63500\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:12 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -43382,8 +43382,8 @@
     },
     "150145": {
       "name": "macOS Sequoia 15.8.4",
-      "etag": "\"4d760-6629e783ecb80\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:22 GMT",
+      "etag": "\"4d760-6629e78204700\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:20 GMT",
       "vulnerabilities": {
         "CVE-2026-112412": {
           "component": "APFS",
@@ -46882,8 +46882,8 @@
     },
     "150147": {
       "name": "watchOS 27.3",
-      "etag": "\"16803-6629e789a5900\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:28 GMT",
+      "etag": "\"16803-6629e78a99b40\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:29 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -47613,8 +47613,8 @@
     },
     "150148": {
       "name": "visionOS 27.3",
-      "etag": "\"2aab4-6629e78d76200\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:32 GMT",
+      "etag": "\"2aab4-6629e78e6a440\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:33 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -50279,6 +50279,397 @@
           ],
           "fixed": [
             "APPLE-homeview_software-27_3"
+          ]
+        }
+      }
+    },
+    "150281": {
+      "name": "iOS 27.3.1 and iPadOS 27.3.1",
+      "etag": "\"23d4-6632ad618f500\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:12 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-ios-27_3_1",
+            "APPLE-ipados-27_3_1"
+          ]
+        },
+        "CVE-2026-145443": {
+          "component": "WebKit",
+          "impact": "A website may be able to determine a user's IP address with Private Relay turned on",
+          "description": "An information disclosure issue was addressed with improved state management.",
+          "credits": [
+            "Talal Haj Bakry",
+            "Tommy Mysk of Mysk Inc. @mysk_co"
+          ],
+          "fixed": [
+            "APPLE-ios-27_3_1",
+            "APPLE-ipados-27_3_1"
+          ]
+        },
+        "CVE-2026-145459": {
+          "component": "MobileBackup",
+          "impact": "Processing a maliciously crafted SQLite database may lead to arbitrary code execution. Apple is aware of a report that this issue may have been exploited in an extremely sophisticated attack against specific targeted individuals on versions of iOS before iOS 27.3.",
+          "description": "The issue was addressed by restricting folders where SQLite databases are processed during backup.",
+          "credits": [
+            "Bill Marczak of The Citizen Lab at The University of Toronto’s Munk School",
+            "Maddie Stone of OpenAI"
+          ],
+          "fixed": [
+            "APPLE-ios-27_3_1",
+            "APPLE-ipados-27_3_1"
+          ]
+        }
+      }
+    },
+    "150282": {
+      "name": "iPadOS 26.7.5",
+      "etag": "\"121b-6632ad5fa7080\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:10 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-ipados-26_7_5"
+          ]
+        }
+      }
+    },
+    "150283": {
+      "name": "iOS 18.7.13 and iPadOS 18.7.13",
+      "etag": "\"13ff-6632ad618f500\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:12 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-ios-18_7_13",
+            "APPLE-ipados-18_7_13"
+          ]
+        }
+      }
+    },
+    "150284": {
+      "name": "iPadOS 17.7.12",
+      "etag": "\"11e3-6632ad618f500\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:12 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-ipados-17_7_12"
+          ]
+        }
+      }
+    },
+    "150285": {
+      "name": "macOS Golden Gate 27.3.1",
+      "etag": "\"1812-6632ad5fa7080\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:10 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-macos_golden_gate-27_3_1"
+          ]
+        },
+        "CVE-2026-145443": {
+          "component": "WebKit",
+          "impact": "A website may be able to determine a user's IP address with Private Relay turned on",
+          "description": "An information disclosure issue was addressed with improved state management.",
+          "credits": [
+            "Talal Haj Bakry",
+            "Tommy Mysk of Mysk Inc. @mysk_co"
+          ],
+          "fixed": [
+            "APPLE-macos_golden_gate-27_3_1"
+          ]
+        }
+      }
+    },
+    "150286": {
+      "name": "macOS Tahoe 26.7.5",
+      "etag": "\"11c5-6632ad5fa7080\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:10 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-macos_tahoe-26_7_5"
+          ]
+        }
+      }
+    },
+    "150287": {
+      "name": "macOS Sequoia 15.8.5",
+      "etag": "\"11d9-6632ad618f500\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:12 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-macos_sequoia-15_8_5"
+          ]
+        }
+      }
+    },
+    "150288": {
+      "name": "macOS Sonoma 14.8.10",
+      "etag": "\"11d7-6632ad618f500\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:12 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-macos_sonoma-14_8_10"
+          ]
+        }
+      }
+    },
+    "150289": {
+      "name": "tvOS 27.3.1",
+      "etag": "\"119f-6632ad5fa7080\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:10 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-tvos-27_3_1"
+          ]
+        }
+      }
+    },
+    "150290": {
+      "name": "watchOS 27.3.1",
+      "etag": "\"11b4-6632ad5fa7080\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:10 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-watchos-27_3_1"
+          ]
+        }
+      }
+    },
+    "150291": {
+      "name": "watchOS 26.6.2",
+      "etag": "\"120e-6632ad618f500\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:12 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-watchos-26_6_2"
+          ]
+        }
+      }
+    },
+    "150292": {
+      "name": "visionOS 27.3.1",
+      "etag": "\"17be-6632ad5fa7080\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:10 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-visionos-27_3_1"
+          ]
+        },
+        "CVE-2026-145443": {
+          "component": "WebKit",
+          "impact": "A website may be able to determine a user's IP address with Private Relay turned on",
+          "description": "An information disclosure issue was addressed with improved state management.",
+          "credits": [
+            "Talal Haj Bakry",
+            "Tommy Mysk of Mysk Inc. @mysk_co"
+          ],
+          "fixed": [
+            "APPLE-visionos-27_3_1"
+          ]
+        }
+      }
+    },
+    "150293": {
+      "name": "Safari 27.3.1",
+      "etag": "\"17a6-6632ad5fa7080\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:10 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-safari-27_3_1"
+          ]
+        },
+        "CVE-2026-145443": {
+          "component": "WebKit",
+          "impact": "A website may be able to determine a user's IP address with Private Relay turned on",
+          "description": "An information disclosure issue was addressed with improved state management.",
+          "credits": [
+            "Talal Haj Bakry",
+            "Tommy Mysk of Mysk Inc. @mysk_co"
+          ],
+          "fixed": [
+            "APPLE-safari-27_3_1"
+          ]
+        }
+      }
+    },
+    "150294": {
+      "name": "HomeView Software Version 27.3.1",
+      "etag": "\"182c-6632ad618f500\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:12 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-homeview_software-27_3_1"
+          ]
+        },
+        "CVE-2026-145443": {
+          "component": "WebKit",
+          "impact": "A website may be able to determine a user's IP address with Private Relay turned on",
+          "description": "An information disclosure issue was addressed with improved state management.",
+          "credits": [
+            "Talal Haj Bakry",
+            "Tommy Mysk of Mysk Inc. @mysk_co"
+          ],
+          "fixed": [
+            "APPLE-homeview_software-27_3_1"
+          ]
+        }
+      }
+    },
+    "150298": {
+      "name": "HomePod Software Version 27.3.1",
+      "etag": "\"1207-6632ad5fa7080\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:10 GMT",
+      "vulnerabilities": {
+        "CVE-2026-114015": {
+          "component": "boringssl",
+          "impact": "An attacker in a privileged network position may be able to intercept network traffic",
+          "description": "A certificate validation issue was addressed with improved certificate validation.",
+          "credits": [
+            "Katherine Joan Leaver",
+            "Substrate",
+            "Tyler Nighswander with Anthropic Research",
+            "with subsequent reports from OpenAI Codex Security - Jeffrey Crowell"
+          ],
+          "fixed": [
+            "APPLE-homepod-27_3_1"
           ]
         }
       }
