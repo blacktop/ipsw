@@ -44,24 +44,29 @@ func ListDMGsForDevice(ipswPath, device string) ([]DmgInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse IPSW: %v", err)
 	}
-	var dmgs []DmgInfo
 	i, err = i.SelectDevice(device)
 	if err != nil {
 		return nil, err
 	}
-	if fsOS, err := i.GetFileSystemOsDmg(); err == nil {
-		dmgs = append(dmgs, DmgInfo{"FileSystem", fsOS})
+	return listDMGs(i), nil
+}
+
+func listDMGs(i *info.Info) []DmgInfo {
+	var dmgs []DmgInfo
+	for _, volume := range []struct {
+		name string
+		path func() (string, error)
+	}{
+		{"FileSystem", i.GetFileSystemOsDmg},
+		{"SystemOS", i.GetSystemOsDmg},
+		{"AppOS", i.GetAppOsDmg},
+		{"ExclaveOS", i.GetExclaveOSDmg},
+	} {
+		if path, err := volume.path(); err == nil {
+			dmgs = append(dmgs, DmgInfo{volume.name, path})
+		}
 	}
-	if systemOS, err := i.GetSystemOsDmg(); err == nil {
-		dmgs = append(dmgs, DmgInfo{"SystemOS", systemOS})
-	}
-	if appOS, err := i.GetAppOsDmg(); err == nil {
-		dmgs = append(dmgs, DmgInfo{"AppOS", appOS})
-	}
-	if excOS, err := i.GetExclaveOSDmg(); err == nil {
-		dmgs = append(dmgs, DmgInfo{"ExclaveOS", excOS})
-	}
-	return dmgs, nil
+	return dmgs
 }
 
 // ScanAllDMGsForDevice selects a product type or board before scanning volumes.
@@ -472,32 +477,53 @@ func withMachoSlices(machoPath string, handler func([]*macho.File) error) error 
 		return skipUnreadable(machoPath, err)
 	}
 	defer f.Close()
-	var header [4]byte
-	if _, err := io.ReadFull(f, header[:]); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil // A file shorter than the magic is not a Mach-O.
-		}
+	ok, err := hasMachoMagic(f)
+	if err != nil {
 		return skipUnreadable(machoPath, err)
 	}
-	if ok, _ := magic.IsMachOData(header[:]); !ok {
+	if !ok {
 		return nil
 	}
-	fat, err := macho.NewFatFileWithConfig(f, macho.FatConfig{LargeImages: true})
+	slices, _ := parseMachoSlices(f) // fails only for a malformed Mach-O
+	if slices == nil {
+		return nil
+	}
+	return handler(slices)
+}
+
+// hasMachoMagic is false for a file shorter than the magic.
+func hasMachoMagic(r io.ReaderAt) (bool, error) {
+	var header [4]byte
+	if n, err := r.ReadAt(header[:], 0); n < len(header) {
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+		return false, err
+	}
+	ok, _ := magic.IsMachOData(header[:]) // fails only for another magic
+	return ok, nil
+}
+
+// parseMachoSlices returns every slice of the file in r, which has the magic of
+// a Mach-O. The error is that of a malformed thin Mach-O. A malformed universal
+// one returns nothing, as it can also be a Java class, whose magic is the same.
+func parseMachoSlices(r io.ReaderAt) ([]*macho.File, error) {
+	fat, err := macho.NewFatFileWithConfig(r, macho.FatConfig{LargeImages: true})
 	if err == nil {
 		var slices []*macho.File
 		for _, arch := range fat.Arches {
 			slices = append(slices, arch.File)
 		}
-		return handler(slices)
+		return slices, nil
 	}
 	if !errors.Is(err, macho.ErrNotFat) {
-		return nil
+		return nil, nil
 	}
-	m, err := macho.NewFile(f)
+	m, err := macho.NewFile(r)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return handler([]*macho.File{m})
+	return []*macho.File{m}, nil
 }
 
 // withMachoSlicesStrict distinguishes ordinary non-Mach-O files from unreadable
@@ -746,37 +772,28 @@ func ForEachMachoInIPSWForDevice(ipswPath, pemDbPath, device string, handler fun
 // caller already parsed and narrowed with SelectDevice, so a command that
 // validated its selection up front does not decode the IPSW a second time.
 // An optional selector chooses the FAT slice; by default the last slice is used.
-func ForEachMachoInIPSWWithInfo(i *info.Info, ipswPath, pemDbPath string, handler func(string, *macho.File) error, selector ...MachoSliceSelector) error {
-	scanMacho := func(mountPoint, machoPath string) error {
-		return handleMachoInMount(mountPoint, machoPath, func(path string, slices []*macho.File) error {
-			return handler(path, selectMachoSlice(path, slices, selector...))
-		})
+//
+// The volumes are read in place, or mounted if their format needs it. Files are
+// parsed in parallel, but selector and handler are called one at a time, in the
+// order of a walk of each volume. A volume that cannot be read ends the scan.
+func ForEachMachoInIPSWWithInfo(
+	i *info.Info, ipswPath, pemDbPath string,
+	handler func(string, *macho.File) error, selector ...MachoSliceSelector,
+) (err error) {
+	volumes, err := OpenVolumes(ipswPath, pemDbPath)
+	if err != nil {
+		return err
 	}
-	if fsOS, err := i.GetFileSystemOsDmg(); err == nil {
-		log.Info("Scanning FileSystem")
-		if err := scanDmg(ipswPath, fsOS, "filesystem", pemDbPath, scanMacho); err != nil {
-			return fmt.Errorf("failed to scan files in FileSystem %s: %w", fsOS, err)
+	defer func() { err = withCleanup(err, volumes.Close()) }()
+	visit := MachoVisitor{Slices: func(path string, slices []*macho.File) error {
+		return handler(path, selectMachoSlice(path, slices, selector...))
+	}}
+	for _, dmg := range listDMGs(i) {
+		log.Info("Scanning " + dmg.Name)
+		if err := volumes.ForEachMacho(dmg.Path, visit); err != nil {
+			return fmt.Errorf("failed to scan files in %s %s: %w", dmg.Name, dmg.Path, err)
 		}
 	}
-	if systemOS, err := i.GetSystemOsDmg(); err == nil {
-		log.Info("Scanning SystemOS")
-		if err := scanDmg(ipswPath, systemOS, "SystemOS", pemDbPath, scanMacho); err != nil {
-			return fmt.Errorf("failed to scan files in SystemOS %s: %w", systemOS, err)
-		}
-	}
-	if appOS, err := i.GetAppOsDmg(); err == nil {
-		log.Info("Scanning AppOS")
-		if err := scanDmg(ipswPath, appOS, "AppOS", pemDbPath, scanMacho); err != nil {
-			return fmt.Errorf("failed to scan files in AppOS %s: %w", appOS, err)
-		}
-	}
-	if excOS, err := i.GetExclaveOSDmg(); err == nil {
-		log.Info("Scanning ExclaveOS")
-		if err := scanDmg(ipswPath, excOS, "ExclaveOS", pemDbPath, scanMacho); err != nil {
-			return fmt.Errorf("failed to scan files in ExclaveOS %s: %w", excOS, err)
-		}
-	}
-
 	return nil
 }
 

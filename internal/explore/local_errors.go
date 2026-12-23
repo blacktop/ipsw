@@ -11,52 +11,51 @@ import (
 	"syscall"
 )
 
-// registeredImage is a local image opened by a registered reader. Its errors
-// name the image and the step that failed, not the reader's own diagnostics.
-type registeredImage struct {
+// reportedImage is an open local image. Its errors name the image and the step
+// that failed, not the diagnostics of its reader.
+type reportedImage struct {
 	Image
-	name  string
-	keyed bool
+	name string
 }
 
-func (m registeredImage) ReadDir(id uint64) ([]ImageEntry, error) {
+func (m reportedImage) ReadDir(id uint64) ([]ImageEntry, error) {
 	entries, err := m.Image.ReadDir(id)
 	return entries, m.failure("list a folder in", err)
 }
 
-func (m registeredImage) Stat(id uint64) (ImageInfo, error) {
+func (m reportedImage) Stat(id uint64) (ImageInfo, error) {
 	info, err := m.Image.Stat(id)
 	return info, m.failure("look up a file in", err)
 }
 
-func (m registeredImage) Readlink(id uint64) (string, error) {
+func (m reportedImage) Readlink(id uint64) (string, error) {
 	target, err := m.Image.Readlink(id)
 	return target, m.failure("read a link in", err)
 }
 
-func (m registeredImage) Open(id uint64) (io.ReaderAt, int64, error) {
+func (m reportedImage) Open(id uint64) (io.ReaderAt, int64, error) {
 	file, size, err := m.Image.Open(id)
 	if err != nil {
 		return nil, 0, m.failure("open a file in", err)
 	}
-	return registeredFile{file, m}, size, nil
+	return reportedFile{file, m}, size, nil
 }
 
-func (m registeredImage) Close() error { return m.failure("close", m.Image.Close()) }
+func (m reportedImage) Close() error { return m.failure("close", m.Image.Close()) }
 
-func (m registeredImage) failure(step string, err error) error {
+func (m reportedImage) failure(step string, err error) error {
 	if err == nil {
 		return nil
 	}
-	return &imageError{step: step, name: m.name, keyed: m.keyed, cause: err}
+	return &imageError{step: step, name: m.name, cause: err}
 }
 
-type registeredFile struct {
+type reportedFile struct {
 	io.ReaderAt
-	image registeredImage
+	image reportedImage
 }
 
-func (f registeredFile) ReadAt(p []byte, off int64) (int, error) {
+func (f reportedFile) ReadAt(p []byte, off int64) (int, error) {
 	n, err := f.ReaderAt.ReadAt(p, off)
 	if err == io.EOF { // callers compare it
 		return n, err
@@ -64,7 +63,7 @@ func (f registeredFile) ReadAt(p []byte, off int64) (int, error) {
 	return n, f.image.failure("read a file in", err)
 }
 
-// imageError is a failure of a registered reader. The cause answers errors.Is
+// imageError is a failure to read a disk image. The cause answers errors.Is
 // and errors.As, but its text is not shown and Unwrap does not return it.
 type imageError struct {
 	step, name string

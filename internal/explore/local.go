@@ -230,9 +230,14 @@ func (a *LocalIPSW) section(member *zip.File) (io.ReaderAt, error) {
 func (m *LocalImage) Unpack(dir string) (string, error) {
 	name := filepath.Join(dir, strings.TrimSuffix(path.Base(m.Name), ".aea"))
 	if err := m.unpackTo(name); err != nil {
-		return "", fmt.Errorf("failed to unpack disk image %s: %w", m.Name, err)
+		return "", m.failure("unpack", err)
 	}
 	return name, nil
+}
+
+// failure leaves out what the reader of the image or of its encryption said.
+func (m *LocalImage) failure(step string, err error) error {
+	return &imageError{step: step, name: m.Name, keyed: m.key != nil, cause: err}
 }
 
 func (m *LocalImage) unpackTo(name string) error {
@@ -275,18 +280,10 @@ func (m *LocalImage) Open(opts ImageOpenOptions) (Image, uint64, error) {
 	if err != nil && !errors.Is(err, ErrUnsupportedImage) && m.hasPartitionMap() {
 		err = fmt.Errorf("%w: Apple partition map: %w", ErrUnsupportedImage, err)
 	}
-	if imageReader != nil {
-		registered := registeredImage{Image: image, name: m.Name, keyed: m.key != nil}
-		if err != nil {
-			return nil, 0, registered.failure("open", err)
-		}
-		registered.keyed = false // opening the image proved its key
-		return registered, root, nil
-	}
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to open disk image %s: %w", m.Name, err)
+		return nil, 0, m.failure("open", err)
 	}
-	return image, root, nil
+	return reportedImage{Image: image, name: m.Name}, root, nil
 }
 
 func (m *LocalImage) open(opts ImageOpenOptions) (Image, uint64, error) {

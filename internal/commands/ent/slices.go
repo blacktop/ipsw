@@ -29,13 +29,17 @@ func fileEntitlements(path string, conf *Config) (string, error) {
 		return "", err
 	}
 	defer closeSlices()
+	return sliceOutput(path, slices, conf), nil
+}
 
-	m := PreferredSlice(path, slices)
-	cs := m.CodeSignature()
+// sliceOutput renders the entitlements of the preferred slice, or "" when it is
+// not signed.
+func sliceOutput(path string, slices []*macho.File, conf *Config) string {
+	cs := PreferredSlice(path, slices).CodeSignature()
 	if cs == nil {
-		return "", nil
+		return ""
 	}
-	return renderEntitlements(path, cs, conf.LaunchConstraints), nil
+	return renderEntitlements(path, cs, conf.LaunchConstraints)
 }
 
 // scanFileEntitlements is fileEntitlements for a database scan: ok is false for

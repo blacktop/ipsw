@@ -4,28 +4,57 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/blacktop/go-macho/types"
 )
 
-// MachoArch describes a synthetic slice with an optional XML entitlement blob.
+// MachoArch describes a synthetic slice. It is signed when it has any of the
+// signature's blobs.
 type MachoArch struct {
-	CPU          types.CPU
-	SubCPU       types.CPUSubtype
-	Entitlements string
+	CPU              types.CPU
+	SubCPU           types.CPUSubtype
+	Entitlements     string
+	EntitlementsDER  []byte
+	LaunchConstraint []byte // on the program itself
+}
+
+type signatureBlob struct {
+	slot, magic uint32
+	data        []byte
+}
+
+// signature returns an embedded signature superblob, or nil without blobs.
+func (arch MachoArch) signature() []byte {
+	var index, blobs []byte
+	slots := []signatureBlob{
+		{5, 0xfade7171, []byte(arch.Entitlements)},
+		{7, 0xfade7172, arch.EntitlementsDER},
+		{8, 0xfade8181, arch.LaunchConstraint},
+	}
+	slots = slices.DeleteFunc(slots, func(s signatureBlob) bool { return len(s.data) == 0 })
+	if len(slots) == 0 {
+		return nil
+	}
+	be := binary.BigEndian
+	start := uint32(12 + 8*len(slots))
+	for _, s := range slots {
+		index = be.AppendUint32(be.AppendUint32(index, s.slot), start+uint32(len(blobs)))
+		blobs = be.AppendUint32(be.AppendUint32(blobs, s.magic), uint32(8+len(s.data)))
+		blobs = append(blobs, s.data...)
+	}
+	header := be.AppendUint32(nil, 0xfade0cc0)
+	header = be.AppendUint32(header, start+uint32(len(blobs)))
+	header = be.AppendUint32(header, uint32(len(slots)))
+	return slices.Concat(header, index, blobs)
 }
 
 // machoImage returns a synthetic thin executable for arch.
 func machoImage(arch MachoArch) []byte {
-	var signature []byte
+	signature := arch.signature()
 	var ncmd, cmdsize uint32
-	if arch.Entitlements != "" {
-		// Embedded signature superblob, one entitlement slot, and its blob.
-		for _, word := range []uint32{0xfade0cc0, 28 + uint32(len(arch.Entitlements)), 1, 5, 20, 0xfade7171, 8 + uint32(len(arch.Entitlements))} {
-			signature = binary.BigEndian.AppendUint32(signature, word)
-		}
-		signature = append(signature, arch.Entitlements...)
+	if len(signature) > 0 {
 		ncmd, cmdsize = 1, 16
 	}
 	var data []byte
@@ -46,12 +75,24 @@ func machoImage(arch MachoArch) []byte {
 // WriteMacho writes a synthetic thin or universal executable in the given order.
 func WriteMacho(t testing.TB, path string, arches ...MachoArch) {
 	t.Helper()
+	data := MachoData(t, arches...)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// MachoData returns what WriteMacho writes.
+func MachoData(t testing.TB, arches ...MachoArch) []byte {
+	t.Helper()
 	var images [][]byte
 	for _, arch := range arches {
 		images = append(images, machoImage(arch))
 	}
 	if len(images) == 0 {
-		t.Fatal("WriteMacho requires at least one architecture")
+		t.Fatal("a Mach-O requires at least one architecture")
 	}
 	data := images[0]
 	if len(images) > 1 {
@@ -68,12 +109,7 @@ func WriteMacho(t testing.TB, path string, arches ...MachoArch) {
 			data = append(data, image...)
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	return data
 }
 
 // WriteFat64 writes a synthetic fat64 (CA FE BA BF) executable whose slices

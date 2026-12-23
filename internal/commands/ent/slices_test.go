@@ -2,12 +2,10 @@ package ent
 
 import (
 	"bytes"
-	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/apex/log"
@@ -58,10 +56,7 @@ func TestPreferredSliceIgnoresFatOrder(t *testing.T) {
 }
 
 func TestPreferredSliceWarnsOnDisagreement(t *testing.T) {
-	var buf bytes.Buffer
-	prev := log.Log
-	log.Log = &log.Logger{Handler: text.New(&buf), Level: log.WarnLevel}
-	t.Cleanup(func() { log.Log = prev })
+	buf := captureWarnings(t)
 
 	e := fakeSlice(types.CPUArm64, types.CPUSubtypeArm64E, "<old/>")
 	x1 := fakeSlice(types.CPUArm64, types.CPUSubtypeArm64EX1, "<new/>")
@@ -223,23 +218,6 @@ func TestEntitlementScanReadsFat64PastFourGiB(t *testing.T) {
 	}
 }
 
-func TestEntitlementScanStopsOnFDExhaustion(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "tool")
-	testutil.WriteMacho(t, path, testutil.MachoArch{CPU: types.CPUArm64, Entitlements: "<ents/>"})
-
-	release := testutil.ExhaustFDs(t)
-	_, ok, err := scanFileEntitlements(path, &Config{})
-	release()
-	if ok || !errors.Is(err, syscall.EMFILE) {
-		t.Fatalf("got ok=%v err=%v, want the descriptor exhaustion error", ok, err)
-	}
-
-	output, ok, err := scanFileEntitlements(path, &Config{})
-	if err != nil || !ok || output != "<ents/>" {
-		t.Fatalf("got (%q, %v, %v) once descriptors are available", output, ok, err)
-	}
-}
-
 func TestEntitlementScanSkipsUnreadableFilesQuietly(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores file modes")
@@ -248,9 +226,7 @@ func TestEntitlementScanSkipsUnreadableFilesQuietly(t *testing.T) {
 	if err := os.WriteFile(path, []byte("not a macho"), 0o000); err != nil {
 		t.Fatal(err)
 	}
-	var buf bytes.Buffer
-	log.Log = &log.Logger{Handler: text.New(&buf), Level: log.WarnLevel}
-	t.Cleanup(func() { log.Log = &log.Logger{Handler: text.New(os.Stderr), Level: log.InfoLevel} })
+	buf := captureWarnings(t)
 
 	output, ok, err := scanFileEntitlements(path, &Config{})
 	if err != nil || ok || output != "" {

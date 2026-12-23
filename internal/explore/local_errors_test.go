@@ -2,6 +2,7 @@ package explore
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/blacktop/ipsw/internal/testutil"
 )
 
 const internals = "node 0x1f of tree 7 has a bad key at 0x40"
@@ -172,5 +175,56 @@ func TestRegisteredReaderUnsupported(t *testing.T) {
 		if err == nil || errors.Is(err, ErrUnsupportedImage) != tc.want {
 			t.Errorf("%s: %v, want unsupported %t", name, err, tc.want)
 		}
+	}
+}
+
+// TestBuiltInReaderDiagnostics checks the whole text of errors that come from
+// the reader every build has.
+func TestBuiltInReaderDiagnostics(t *testing.T) {
+	volume := testutil.APFSImage(t, map[string]string{localFile: localData})
+	tree := bytes.Clone(volume)
+	clear(tree[7*4096 : 9*4096])
+	key := bytes.Repeat([]byte{5}, 32)
+	sealed := sealAEA(t, volume, key, bytes.Repeat([]byte{6}, 32))
+	archive := openLocal(t, localIPSW(t,
+		localMember{"open.dmg", zip.Store, make([]byte, 8192)},
+		localMember{"walk.dmg", zip.Store, tree},
+		localMember{"key.dmg.aea", zip.Store, sealed},
+	))
+	for _, tc := range []struct{ name, want string }{
+		{"open.dmg", "failed to open disk image open.dmg: the image may be damaged"},
+		{"walk.dmg", "failed to list a folder in disk image walk.dmg: the image may be damaged"},
+		{"key.dmg.aea", "failed to open disk image key.dmg.aea: " +
+			"the image may be damaged or its key wrong"},
+	} {
+		source, err := archive.Image(tc.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		image, root, err := source.Open(ImageOpenOptions{})
+		if err == nil {
+			_, err = image.ReadDir(root)
+		}
+		if err == nil || err.Error() != tc.want {
+			t.Errorf("%s: %v, want %s", tc.name, err, tc.want)
+		}
+	}
+}
+
+// TestBuiltInReaderUnpackDiagnostics checks unpack error text for a wrong key.
+func TestBuiltInReaderUnpackDiagnostics(t *testing.T) {
+	volume := testutil.APFSImage(t, map[string]string{localFile: localData})
+	key := bytes.Repeat([]byte{5}, 32)
+	sealed := sealAEA(t, volume, key, bytes.Repeat([]byte{6}, 32))
+	archive := openLocal(t, localIPSW(t,
+		localMember{"key.dmg.aea", zip.Store, sealed},
+	))
+	source, err := archive.Image("key.dmg.aea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "failed to unpack disk image key.dmg.aea: the image may be damaged or its key wrong"
+	if _, err := source.Unpack(t.TempDir()); err == nil || err.Error() != want {
+		t.Errorf("unpack: %v, want %s", err, want)
 	}
 }

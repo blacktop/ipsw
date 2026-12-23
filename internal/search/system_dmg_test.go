@@ -1,9 +1,7 @@
 package search_test
 
 import (
-	"archive/zip"
 	"bytes"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,37 +12,19 @@ import (
 	mcmd "github.com/blacktop/ipsw/internal/commands/macho"
 	"github.com/blacktop/ipsw/internal/search"
 	"github.com/blacktop/ipsw/internal/syms"
+	"github.com/blacktop/ipsw/internal/testutil"
 	"github.com/blacktop/ipsw/pkg/launchd"
 )
 
 func multiSystemIPSW(t *testing.T) string {
 	t.Helper()
-	var data bytes.Buffer
-	zw := zip.NewWriter(&data)
-	manifest := `<plist version="1.0"><dict><key>ProductVersion</key><string>99.0</string><key>ProductBuildVersion</key><string>99A1</string><key>SupportedProductTypes</key><array><string>Mac99,1</string><string>Mac99,2</string></array><key>BuildIdentities</key><array>`
-	for idx, name := range []string{"missing-common.dmg", "missing-special.dmg"} {
-		manifest += fmt.Sprintf(`<dict><key>Ap,ProductType</key><string>Mac99,%d</string><key>Info</key><dict><key>DeviceClass</key><string>j99%dap</string></dict><key>Manifest</key><dict>`, idx+1, idx+1)
-		for _, component := range []string{"OS", "Cryptex1,SystemOS", "Cryptex1,AppOS"} {
-			manifest += fmt.Sprintf(`<key>%s</key><dict><key>Info</key><dict><key>Path</key><string>%s</string></dict></dict>`, component, name)
-		}
-		manifest += `</dict></dict>`
+	var identities []map[string]string
+	for _, name := range []string{"missing-common.dmg", "missing-special.dmg"} {
+		identities = append(identities, map[string]string{
+			"OS": name, "Cryptex1,SystemOS": name, "Cryptex1,AppOS": name,
+		})
 	}
-	manifest += `</array></dict></plist>`
-	w, err := zw.Create("BuildManifest.plist")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Write([]byte(manifest)); err != nil {
-		t.Fatal(err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(t.TempDir(), "synthetic.ipsw")
-	if err := os.WriteFile(path, data.Bytes(), 0600); err != nil {
-		t.Fatal(err)
-	}
-	return path
+	return testutil.WriteIPSW(t, nil, identities...)
 }
 
 func TestDeviceSelectionReachesScanResources(t *testing.T) {
