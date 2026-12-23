@@ -5341,8 +5341,8 @@
     },
     "149036": {
       "name": "tvOS 27",
-      "etag": "\"246dc-65ec46a29f700\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:48 GMT",
+      "etag": "\"246dc-65ec46a0b7280\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:46 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -6523,8 +6523,8 @@
     },
     "149037": {
       "name": "watchOS 27",
-      "etag": "\"26442-65ec46972dc00\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:36 GMT",
+      "etag": "\"26442-65ec469545780\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:34 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -7770,8 +7770,8 @@
     },
     "149038": {
       "name": "visionOS 27",
-      "etag": "\"3516a-65ec469afe500\"",
-      "last_modified": "Mon, 26 Oct 2026 20:45:40 GMT",
+      "etag": "\"3516a-65ec469916080\"",
+      "last_modified": "Mon, 26 Oct 2026 20:45:38 GMT",
       "vulnerabilities": {
         "CVE-2026-112608": {
           "component": "Core Bluetooth",
@@ -40836,8 +40836,8 @@
     },
     "150144": {
       "name": "macOS Tahoe 26.7.4",
-      "etag": "\"4acd9-6629e7801c280\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:18 GMT",
+      "etag": "\"4acd9-6629e77e33e00\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:16 GMT",
       "vulnerabilities": {
         "CVE-2026-112419": {
           "component": "ImageIO",
@@ -45997,8 +45997,8 @@
     },
     "150146": {
       "name": "tvOS 27.3",
-      "etag": "\"1b30d-6629e785d5000\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:24 GMT",
+      "etag": "\"1b30d-6629e787bd480\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:26 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -49025,8 +49025,8 @@
     },
     "150149": {
       "name": "Safari 27.3",
-      "etag": "\"bc31-6629e7923ad40\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:37 GMT",
+      "etag": "\"bc31-6629e790528c0\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:35 GMT",
       "vulnerabilities": {
         "CVE-2026-125350": {
           "component": "libxslt",
@@ -49448,8 +49448,8 @@
     },
     "150186": {
       "name": "HomeView Software Version 27.3",
-      "etag": "\"1a3a1-6629e796ff880\"",
-      "last_modified": "Mon, 14 Dec 2026 21:10:42 GMT",
+      "etag": "\"1a3a1-6629e798e7d00\"",
+      "last_modified": "Mon, 14 Dec 2026 21:10:44 GMT",
       "vulnerabilities": {
         "CVE-2026-112411": {
           "component": "Compression",
@@ -50451,8 +50451,8 @@
     },
     "150287": {
       "name": "macOS Sequoia 15.8.5",
-      "etag": "\"11d9-6632ad618f500\"",
-      "last_modified": "Mon, 21 Dec 2026 20:38:12 GMT",
+      "etag": "\"11d9-6632ad5fa7080\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:10 GMT",
       "vulnerabilities": {
         "CVE-2026-114015": {
           "component": "boringssl",
@@ -50493,8 +50493,8 @@
     },
     "150289": {
       "name": "tvOS 27.3.1",
-      "etag": "\"119f-6632ad618f500\"",
-      "last_modified": "Mon, 21 Dec 2026 20:38:12 GMT",
+      "etag": "\"119f-6632ad5fa7080\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:10 GMT",
       "vulnerabilities": {
         "CVE-2026-114015": {
           "component": "boringssl",
@@ -50589,8 +50589,8 @@
     },
     "150293": {
       "name": "Safari 27.3.1",
-      "etag": "\"17a6-6632ad618f500\"",
-      "last_modified": "Mon, 21 Dec 2026 20:38:12 GMT",
+      "etag": "\"17a6-6632ad5fa7080\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:10 GMT",
       "vulnerabilities": {
         "CVE-2026-114015": {
           "component": "boringssl",
@@ -50655,8 +50655,8 @@
     },
     "150298": {
       "name": "HomePod Software Version 27.3.1",
-      "etag": "\"1207-6632ad5fa7080\"",
-      "last_modified": "Mon, 21 Dec 2026 20:38:10 GMT",
+      "etag": "\"1207-6632ad618f500\"",
+      "last_modified": "Mon, 21 Dec 2026 20:38:12 GMT",
       "vulnerabilities": {
         "CVE-2026-114015": {
           "component": "boringssl",
