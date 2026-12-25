@@ -1,4 +1,4 @@
-//go:build ipsw_rd && cgo && ((darwin && arm64) || (linux && (arm64 || amd64))) && !ios
+//go:build ipsw_rd && cgo && ((darwin && (arm64 || amd64)) || (linux && (arm64 || amd64)) || (windows && amd64)) && !ios
 
 package main
 
