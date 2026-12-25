@@ -12,9 +12,7 @@ import (
 )
 
 const (
-	// maxImageLinks is MAXSYMLINKS of Darwin: a path that takes more links than
-	// that does not resolve on a mounted image either.
-	maxImageLinks = 32
+	maxImageLinks = explore.MaxImageLinks
 	// listRun is how many folders found one after the other go to one handle,
 	// which then loads what they share only once.
 	listRun = 16

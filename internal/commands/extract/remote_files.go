@@ -510,8 +510,16 @@ func (w *imageWalk) copyLink(id uint64, name string) error {
 	if err != nil {
 		return err
 	}
-	if filepath.IsAbs(target) || !filepath.IsLocal(filepath.Join(filepath.Dir(name), target)) {
+	if leavesImage(name, target) {
 		return fmt.Errorf("link target %q outside image", target)
 	}
 	return w.root.Symlink(target, filepath.FromSlash(name))
+}
+
+// leavesImage reports whether a copy of the link name would lead out of the
+// destination. On Windows "/usr/lib" is not an absolute path, but a link to it
+// leads to the root of the drive.
+func leavesImage(name, target string) bool {
+	return path.IsAbs(target) || filepath.IsAbs(target) ||
+		!filepath.IsLocal(filepath.Join(filepath.Dir(name), target))
 }

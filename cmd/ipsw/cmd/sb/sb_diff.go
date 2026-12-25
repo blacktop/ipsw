@@ -24,20 +24,24 @@ THE SOFTWARE.
 package sb
 
 import (
-	"archive/zip"
+	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
-	"time"
 
 	"github.com/alecthomas/chroma/v2/quick"
 	"github.com/apex/log"
+	"github.com/blacktop/ipsw/internal/explore"
 	"github.com/blacktop/ipsw/internal/utils"
-	"github.com/blacktop/ipsw/pkg/aea"
 	"github.com/blacktop/ipsw/pkg/info"
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
@@ -75,198 +79,164 @@ var sbDiffCmd = &cobra.Command{
 	SilenceErrors: true,
 	Hidden:        true,
 	RunE: func(cmd *cobra.Command, args []string) error {
-
-		pemDB := viper.GetString("sb.diff.pem-db")
-		proxy := viper.GetString("sb.diff.proxy")
-		insecure := viper.GetBool("sb.diff.insecure")
 		profilePattern := viper.GetString("sb.diff.profile")
 		profileFilter, err := compileSBDiffProfileFilter(profilePattern)
 		if err != nil {
 			return err
 		}
-		classifyRules := viper.GetBool("sb.diff.rules") || profilePattern != ""
-
-		var sbDBs []map[string]string
+		reader := sbProfileReader{
+			device: viper.GetString("sb.diff.device"),
+			filter: profileFilter,
+			opts: explore.Options{
+				PemDB:    viper.GetString("sb.diff.pem-db"),
+				Proxy:    viper.GetString("sb.diff.proxy"),
+				Insecure: viper.GetBool("sb.diff.insecure"),
+			},
+		}
 
 		log.Info("Parsing IPSWs")
-		for _, ipswPath := range []string{filepath.Clean(args[0]), filepath.Clean(args[1])} {
-			sbDB := make(map[string]string)
-
-			i, err := info.Parse(ipswPath)
-			if err != nil {
-				return fmt.Errorf("failed to parse IPSW %s: %v", ipswPath, err)
-			}
-
-			i, err = i.SelectDevice(viper.GetString("sb.diff.device"))
-			if err != nil {
-				return err
-			}
-
-			var dmgs []string
-
-			if appDMG, err := i.GetAppOsDmg(); err != nil {
-				return fmt.Errorf("failed to get filesystem DMG path: %v", err)
-			} else {
-				dmgs = append(dmgs, appDMG)
-			}
-			if fsDMG, err := i.GetFileSystemOsDmg(); err != nil {
-				return fmt.Errorf("failed to get filesystem DMG path: %v", err)
-			} else {
-				dmgs = append(dmgs, fsDMG)
-			}
-			if sysDMG, err := i.GetSystemOsDmg(); err != nil {
-				return fmt.Errorf("failed to get filesystem DMG path: %v", err)
-			} else {
-				dmgs = append(dmgs, sysDMG)
-			}
-
-			for _, dmgPath := range dmgs {
-				skipCleanup := false
-				// check if filesystem DMG already exists (due to previous mount command)
-				if _, err := os.Stat(dmgPath); os.IsNotExist(err) {
-					dmgs, err := utils.Unzip(ipswPath, "", func(f *zip.File) bool {
-						return strings.EqualFold(filepath.Base(f.Name), dmgPath)
-					})
-					if err != nil {
-						return fmt.Errorf("failed to extract %s from IPSW: %v", dmgPath, err)
-					}
-					if len(dmgs) == 0 {
-						return fmt.Errorf("failed to find %s in IPSW", dmgPath)
-					}
-					defer func(path string) {
-						if !skipCleanup {
-							os.Remove(path)
-						}
-					}(dmgs[0])
-				} else {
-					utils.Indent(log.Debug, 2)(fmt.Sprintf("Found extracted %s", dmgPath))
-				}
-
-				if filepath.Ext(dmgPath) == ".aea" {
-					dmgPath, err = aea.Decrypt(&aea.DecryptConfig{
-						Input:    dmgPath,
-						Output:   filepath.Dir(dmgPath),
-						PemDB:    pemDB,
-						Proxy:    proxy,
-						Insecure: insecure,
-					})
-					if err != nil {
-						return fmt.Errorf("failed to parse AEA encrypted DMG: %v", err)
-					}
-					defer func(path string) {
-						if !skipCleanup {
-							os.Remove(path)
-						}
-					}(dmgPath)
-				}
-
-				utils.Indent(log.Debug, 2)(fmt.Sprintf("Mounting FS %s", dmgPath))
-				m, err := utils.MountDMG(dmgPath, "")
-				if err != nil {
-					return fmt.Errorf("failed to mount DMG: %v", err)
-				}
-				mountPoint := m.MountPoint
-				if m.AlreadyMounted {
-					skipCleanup = true
-					utils.Indent(log.Debug, 3)(fmt.Sprintf("%s already mounted", dmgPath))
-				} else {
-					defer func() {
-						utils.Indent(log.Debug, 2)(fmt.Sprintf("Unmounting %s", dmgPath))
-						if err := utils.Retry(3, 2*time.Second, func() error {
-							return m.Unmount(true)
-						}); err != nil {
-							skipCleanup = true
-							utils.Indent(log.Error, 3)(fmt.Sprintf("failed to unmount %s at %s: %v", dmgPath, mountPoint, err))
-						}
-					}()
-				}
-
-				var files []string
-				if err := filepath.Walk(mountPoint, func(path string, info os.FileInfo, err error) error {
-					if err != nil {
-						// utils.Indent(log.Error, 3)(fmt.Sprintf("failed to walk mount %s: %v", mountPoint, err))
-						return nil
-					}
-					if !info.IsDir() && filepath.Ext(path) == ".sb" {
-						files = append(files, path)
-					}
-					return nil
-				}); err != nil {
-					return fmt.Errorf("failed to walk files in dir %s: %v", mountPoint, err)
-				}
-
-				for _, file := range files {
-					profilePath := strings.TrimPrefix(file, mountPoint)
-					if !sbDiffProfileMatches(profileFilter, profilePath) {
-						continue
-					}
-					data, err := os.ReadFile(file)
-					if err != nil {
-						return fmt.Errorf("failed to read file %s: %v", file, err)
-					}
-					sbDB[profilePath] = string(data)
-				}
-			}
-
-			sbDBs = append(sbDBs, sbDB)
+		oldProfiles, err := reader.read(cmd.Context(), filepath.Clean(args[0]))
+		if err != nil {
+			return err
+		}
+		newProfiles, err := reader.read(cmd.Context(), filepath.Clean(args[1]))
+		if err != nil {
+			return err
 		}
 
 		log.Info("Diffing SB Profiles")
-
-		for f, oldSbData := range sbDBs[0] {
-			if _, ok := sbDBs[1][f]; !ok {
-				utils.Indent(log.WithFields(log.Fields{"profile": f}).Warn, 2)("Sandbox Profile Removed")
-				if classifyRules {
-					printSandboxRuleClassificationDiff(f, oldSbData, "")
-				}
-			}
-		}
-
-		var files []string
-		for f := range sbDBs[1] {
-			files = append(files, f)
-		}
-		sort.Strings(files)
-
-		if profilePattern != "" && len(sbDBs[0]) == 0 && len(sbDBs[1]) == 0 {
+		if profilePattern != "" && len(oldProfiles) == 0 && len(newProfiles) == 0 {
 			log.Warnf("No sandbox profiles matched --profile %q", profilePattern)
 		}
-
-		for _, f := range files {
-			newSbData := sbDBs[1][f]
-			if oldSbData, ok := sbDBs[0][f]; ok {
-				out, err := utils.GitDiff(oldSbData+"\n", newSbData+"\n", &utils.GitDiffConfig{Color: utils.ColorEnabled()})
-				if err != nil {
-					return fmt.Errorf("failed to diff %s: %v", f, err)
-				}
-				if len(out) == 0 {
-					continue
-				}
-				if classifyRules {
-					printSandboxRuleClassificationDiff(f, oldSbData, newSbData)
-				}
-				fmt.Println(color.New(color.Bold).Sprintf("\n%s\n", f))
-				fmt.Println(" ╭╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴")
-				fmt.Println(out)
-				fmt.Println(" ╰╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴")
-			} else { // NEW sandbox profile
-				if classifyRules {
-					printSandboxRuleClassificationDiff(f, "", newSbData)
-				}
-				fmt.Println(color.New(color.Bold).Sprintf("\n🆕 %s\n", f))
-				fmt.Println(" ╭╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴")
-				if utils.ColorAllowed() {
-					quick.Highlight(os.Stdout, newSbData, "scheme", "terminal256", "nord")
-				} else {
-					fmt.Print(newSbData)
-				}
-				fmt.Println(" ╰╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴")
-			}
-
-		}
-
-		return nil
+		classifyRules := viper.GetBool("sb.diff.rules") || profilePattern != ""
+		return printSandboxProfileDiff(oldProfiles, newProfiles, classifyRules)
 	},
+}
+
+// sbProfileReader collects the *.sb files of an IPSW by their path.
+type sbProfileReader struct {
+	device string
+	filter *regexp.Regexp
+	opts   explore.Options
+}
+
+func (r sbProfileReader) read(
+	ctx context.Context, ipswPath string,
+) (map[string]string, error) {
+	i, err := info.Parse(ipswPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse IPSW %s: %v", ipswPath, err)
+	}
+	i, err = i.SelectDevice(r.device)
+	if err != nil {
+		return nil, err
+	}
+	profiles := make(map[string]string)
+	for _, volume := range []struct {
+		name string
+		path func() (string, error)
+	}{
+		{"AppOS", i.GetAppOsDmg},
+		{"filesystem", i.GetFileSystemOsDmg},
+		{"SystemOS", i.GetSystemOsDmg},
+	} {
+		dmg, err := volume.path()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get %s DMG path: %w", volume.name, err)
+		}
+		if err := r.readVolume(ctx, ipswPath, dmg, profiles); err != nil {
+			return nil, fmt.Errorf("failed to read sandbox profiles of %s %s: %w", volume.name, dmg, err)
+		}
+	}
+	return profiles, nil
+}
+
+func (r sbProfileReader) readVolume(
+	ctx context.Context, ipswPath, dmg string, profiles map[string]string,
+) (err error) {
+	files, err := explore.OpenVolume(ctx, ipswPath, dmg, r.opts)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, files.Close()) }()
+	return fs.WalkDir(files, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		profilePath := "/" + name
+		if d.IsDir() || path.Ext(name) != ".sb" || !sbDiffProfileMatches(r.filter, profilePath) {
+			return nil
+		}
+		data, err := files.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		profiles[profilePath] = string(data)
+		return nil
+	})
+}
+
+func printSandboxProfileDiff(oldProfiles, newProfiles map[string]string, classifyRules bool) error {
+	for f, oldSbData := range oldProfiles {
+		if _, ok := newProfiles[f]; !ok {
+			utils.Indent(log.WithFields(log.Fields{"profile": f}).Warn, 2)("Sandbox Profile Removed")
+			if classifyRules {
+				printSandboxRuleClassificationDiff(f, oldSbData, "")
+			}
+		}
+	}
+	for _, f := range slices.Sorted(maps.Keys(newProfiles)) {
+		oldSbData, ok := oldProfiles[f]
+		if !ok {
+			if err := printNewSandboxProfile(f, newProfiles[f], classifyRules); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := printChangedSandboxProfile(f, oldSbData, newProfiles[f], classifyRules); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const sbDiffRuler = "╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴╴"
+
+func printChangedSandboxProfile(f, oldSbData, newSbData string, classifyRules bool) error {
+	out, err := utils.GitDiff(oldSbData+"\n", newSbData+"\n",
+		&utils.GitDiffConfig{Color: utils.ColorEnabled()})
+	if err != nil {
+		return fmt.Errorf("failed to diff %s: %v", f, err)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	if classifyRules {
+		printSandboxRuleClassificationDiff(f, oldSbData, newSbData)
+	}
+	fmt.Println(color.New(color.Bold).Sprintf("\n%s\n", f))
+	fmt.Println(" ╭" + sbDiffRuler)
+	fmt.Println(out)
+	fmt.Println(" ╰" + sbDiffRuler)
+	return nil
+}
+
+func printNewSandboxProfile(f, newSbData string, classifyRules bool) error {
+	if classifyRules {
+		printSandboxRuleClassificationDiff(f, "", newSbData)
+	}
+	fmt.Println(color.New(color.Bold).Sprintf("\n🆕 %s\n", f))
+	fmt.Println(" ╭" + sbDiffRuler)
+	if utils.ColorAllowed() {
+		err := quick.Highlight(os.Stdout, newSbData, "scheme", "terminal256", "nord")
+		if err != nil {
+			return fmt.Errorf("failed to highlight %s: %w", f, err)
+		}
+	} else {
+		fmt.Print(newSbData)
+	}
+	fmt.Println(" ╰" + sbDiffRuler)
+	return nil
 }
 
 type sbDiffRule struct {
@@ -299,12 +269,12 @@ func sbDiffProfileMatches(filter *regexp.Regexp, profilePath string) bool {
 	if filter == nil {
 		return true
 	}
-	base := filepath.Base(profilePath)
+	base := path.Base(profilePath)
 	candidates := []string{
 		profilePath,
-		strings.TrimPrefix(profilePath, string(filepath.Separator)),
+		strings.TrimPrefix(profilePath, "/"),
 		base,
-		strings.TrimSuffix(base, filepath.Ext(base)),
+		strings.TrimSuffix(base, path.Ext(base)),
 	}
 	for _, candidate := range candidates {
 		if filter.MatchString(candidate) {

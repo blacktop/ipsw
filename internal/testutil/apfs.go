@@ -31,6 +31,7 @@ func APFSImage(t testing.TB, files map[string]string) []byte {
 	t.Helper()
 	b := &apfsBuilder{image: make([]byte, 8<<20), files: files, next: 3}
 	b.end = len(b.image) / apfsBlock
+	b.inode(2, 0o040755, 0)
 	b.folder(2, "")
 	b.superblocks()
 	b.node(2, 3, 0, []apfsRecord{apfsMapping(100, 3)})

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -30,6 +31,7 @@ import (
 	fwcmd "github.com/blacktop/ipsw/internal/commands/fw"
 	"github.com/blacktop/ipsw/internal/commands/mount"
 	"github.com/blacktop/ipsw/internal/download"
+	"github.com/blacktop/ipsw/internal/explore"
 	"github.com/blacktop/ipsw/internal/magic"
 	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/aea"
@@ -119,7 +121,7 @@ type Config struct {
 	FirmwareKeys download.WikiFWKeys `json:"-"`
 	// BuildManifest identity selector (used for rdisk)
 	Ident string `json:"ident,omitempty"`
-	// Context stops the extraction of local dyld_shared_caches; nil never does
+	// Context stops the reading of local disk images; nil never does
 	Context context.Context `json:"-"`
 
 	info     *info.Info
@@ -1821,86 +1823,103 @@ func filesystemDMG(c *Config) (string, error) {
 	return path, nil
 }
 
-// LaunchdConfig extracts the launchd config from the IPSW's filesystem DMG,
+// LaunchdConfig reads the launchd config from the IPSW's filesystem DMG,
 // decrypting legacy firmware with the configured or looked-up keys.
 func LaunchdConfig(c *Config) (string, error) {
-	fsDMG, err := filesystemDMG(c)
+	data, err := readFilesystemFile(c, "sbin/launchd")
 	if err != nil {
 		return "", err
 	}
-	extracted, err := extractFromDMG(filepath.Clean(c.IPSW), fsDMG, os.TempDir(), dmgExtractOptions{
-		pemDB: c.PemDB, pattern: regexp.MustCompile(`.*/sbin/launchd$`), keys: c.wikiKeys,
-	})
+	m, err := lastMachoSlice(data)
 	if err != nil {
-		return "", fmt.Errorf("failed to extract launchd from %s: %v", fsDMG, err)
+		return "", err
 	}
-
-	if len(extracted) == 0 {
-		return "", fmt.Errorf("failed to extract launchd from %s: no files extracted", fsDMG)
-	} else if len(extracted) > 1 {
-		return "", fmt.Errorf("failed to extract launchd from %s: too many files extracted", fsDMG)
-	}
-	defer os.Remove(filepath.Clean(extracted[0]))
-
-	var m *macho.File
-	fat, err := macho.OpenFat(filepath.Clean(extracted[0]))
-	if err == nil {
-		defer fat.Close()
-		if len(fat.Arches) == 0 {
-			return "", fmt.Errorf("launchd universal binary has no architectures")
-		}
-		m = fat.Arches[len(fat.Arches)-1].File // grab last arch (probably arm64e)
-	} else {
-		if err == macho.ErrNotFat {
-			m, err = macho.Open(filepath.Clean(extracted[0]))
-			if err != nil {
-				return "", fmt.Errorf("failed to open macho file: %v", err)
-			}
-			defer m.Close()
-		} else {
-			return "", fmt.Errorf("failed to open universal macho file: %v", err)
-		}
-	}
-
 	section := m.Section("__TEXT", "__config")
 	if section == nil {
 		return "", fmt.Errorf("launchd has no __TEXT.__config section")
 	}
-	data, err := section.Data()
+	config, err := section.Data()
 	if err != nil {
 		return "", fmt.Errorf("failed to get launchd config: %v", err)
 	}
-
-	return string(data), nil
+	return string(config), nil
 }
 
-// SystemVersion extracts SystemVersion.plist from the IPSW's filesystem DMG,
+// lastMachoSlice parses a Mach-O. Of a universal one it returns the last
+// architecture (probably arm64e).
+func lastMachoSlice(data []byte) (*macho.File, error) {
+	fat, err := macho.NewFatFile(bytes.NewReader(data))
+	if errors.Is(err, macho.ErrNotFat) {
+		m, err := macho.NewFile(bytes.NewReader(data))
+		if err != nil {
+			return nil, fmt.Errorf("failed to open macho file: %v", err)
+		}
+		return m, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to open universal macho file: %v", err)
+	}
+	if len(fat.Arches) == 0 {
+		return nil, fmt.Errorf("launchd universal binary has no architectures")
+	}
+	return fat.Arches[len(fat.Arches)-1].File, nil
+}
+
+// SystemVersion reads SystemVersion.plist from the IPSW's filesystem DMG,
 // decrypting legacy firmware with the configured or looked-up keys.
 func SystemVersion(c *Config) (*plist.SystemVersion, error) {
+	data, err := readFilesystemFile(c, "System/Library/CoreServices/SystemVersion.plist")
+	if err != nil {
+		return nil, err
+	}
+	return plist.ParseSystemVersion(data)
+}
+
+// readFilesystemFile returns the file at name, from the root of the IPSW's
+// filesystem DMG. The DMG is read in place, or mounted if its format or its
+// legacy encryption needs that.
+func readFilesystemFile(c *Config, name string) ([]byte, error) {
 	fsDMG, err := filesystemDMG(c)
 	if err != nil {
 		return nil, err
 	}
-	extracted, err := extractFromDMG(filepath.Clean(c.IPSW), fsDMG, os.TempDir(), dmgExtractOptions{
-		pemDB: c.PemDB, pattern: regexp.MustCompile(`System/Library/CoreServices/SystemVersion.plist$`), keys: c.wikiKeys,
+	data, err := readInPlace(c, fsDMG, name)
+	if errors.Is(err, explore.ErrEncryptedImage) && c.wikiKeys != nil {
+		data, err = readEncrypted(c, fsDMG, name)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to extract %s from %s: %w", path.Base(name), fsDMG, err)
+	}
+	return data, nil
+}
+
+func readInPlace(c *Config, dmg, name string) (_ []byte, err error) {
+	files, err := explore.OpenVolume(
+		c.context(), filepath.Clean(c.IPSW), dmg, explore.Options{PemDB: c.PemDB})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, files.Close()) }()
+	return files.ReadFile(name)
+}
+
+// readEncrypted decrypts and mounts a DMG that predates AEA.
+func readEncrypted(c *Config, dmg, name string) (_ []byte, err error) {
+	dir, err := os.MkdirTemp("", "ipsw_extract_file")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temp dir: %w", err)
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
+	extracted, err := extractFromDMG(filepath.Clean(c.IPSW), dmg, dir, dmgExtractOptions{
+		pemDB: c.PemDB, keys: c.wikiKeys, pattern: regexp.MustCompile("/" + regexp.QuoteMeta(name) + "$"),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to extract SystemVersion.plist from %s: %w", fsDMG, err)
+		return nil, err
 	}
-
-	if len(extracted) == 0 {
-		return nil, fmt.Errorf("failed to extract SystemVersion.plist from %s: no files extracted", fsDMG)
-	} else if len(extracted) > 1 {
-		return nil, fmt.Errorf("failed to extract SystemVersion.plist from %s: too many files extracted", fsDMG)
+	if len(extracted) != 1 {
+		return nil, fmt.Errorf("expected one file, found %d", len(extracted))
 	}
-	defer os.Remove(filepath.Clean(extracted[0]))
-
-	dat, err := os.ReadFile(extracted[0])
-	if err != nil {
-		return nil, fmt.Errorf("failed to read SystemVersion.plist: %v", err)
-	}
-
-	return plist.ParseSystemVersion(dat)
+	return os.ReadFile(extracted[0])
 }
 
 // selectDmgInfo validates SystemOS selection before file-search outputs are written.

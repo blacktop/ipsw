@@ -36,11 +36,15 @@ type LocalIPSW struct {
 // OpenLocalIPSW opens the IPSW at name. pemDB is the AEA private-key database,
 // or empty. Unpacking an image stops when ctx is canceled.
 func OpenLocalIPSW(ctx context.Context, name, pemDB string) (*LocalIPSW, error) {
+	return openLocalIPSW(ctx, name, Options{PemDB: pemDB})
+}
+
+func openLocalIPSW(ctx context.Context, name string, opts Options) (*LocalIPSW, error) {
 	f, err := os.Open(name)
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{ctx: ctx, opts: Options{PemDB: pemDB}}
+	s := &Session{ctx: ctx, opts: opts}
 	s.closers = append(s.closers, f)
 	info, err := f.Stat()
 	if err != nil {

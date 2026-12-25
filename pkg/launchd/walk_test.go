@@ -256,6 +256,37 @@ func TestWalkVolumeParseErrorPassthrough(t *testing.T) {
 	}
 }
 
+func TestWalkVolumeReadErrorHasMountedPath(t *testing.T) {
+	const name = "/System/Library/LaunchDaemons/missing.plist"
+	for _, prefix := range []string{"", "root"} {
+		mount := t.TempDir()
+		path := filepath.Join(mount, prefix, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("gone", path); err != nil {
+			t.Fatal(err)
+		}
+		_, want := os.ReadFile(path)
+		records, err := WalkVolume(mount, "SystemOS")
+		if err != nil || len(records) != 1 {
+			t.Fatalf("%v, %v, want one record", records, err)
+		}
+		got := records[0]
+		if got.PlistPath != name || got.Extra["parse_error"] != want.Error() {
+			t.Errorf("%s: %v, want %v", got.PlistPath, got.Extra["parse_error"], want)
+		}
+	}
+}
+
+func TestWalkVolumeErrorHasMountedPath(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "gone")
+	_, err := WalkVolume(root, "SystemOS")
+	if err == nil || !strings.Contains(err.Error(), root) {
+		t.Errorf("%v, want an error with the path %s", err, root)
+	}
+}
+
 func TestEncodeJSONLDeterministic(t *testing.T) {
 	records := []Record{
 		{

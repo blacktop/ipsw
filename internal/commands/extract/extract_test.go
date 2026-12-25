@@ -3,12 +3,14 @@ package extract
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/asn1"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,7 +23,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/ipsw/internal/download"
+	"github.com/blacktop/ipsw/internal/explore"
 	"github.com/blacktop/ipsw/internal/testutil"
 	"github.com/blacktop/ipsw/pkg/bundle"
 	"github.com/blacktop/ipsw/pkg/dyld"
@@ -158,42 +162,115 @@ func TestCleanupDMGFileHonorsLateRetention(t *testing.T) {
 	}
 }
 
-func TestSystemFileHelpersUseConfiguredKeys(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "synthetic.dmg")
-	data := []byte("encrcdsa synthetic encrypted DMG")
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+// systemFileHelpers are the functions that read one file of the filesystem DMG.
+var systemFileHelpers = map[string]func(*Config) (string, error){
+	"launchd": LaunchdConfig,
+	"system version": func(c *Config) (string, error) {
+		version, err := SystemVersion(c)
+		if err != nil {
+			return "", err
+		}
+		return version.ProductBuildVersion, nil
+	},
+}
+
+// wantUnchanged checks at the end of the test that a file still has its bytes.
+func wantUnchanged(t *testing.T, path string) {
+	t.Helper()
+	before, err := os.ReadFile(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	keys := download.WikiFWKeys{"RootFS": {Filename: []string{filepath.Base(path)}, Key: []string{"00"}}}
+	t.Cleanup(func() {
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, before) {
+			t.Errorf("%s changed: %v", path, err)
+		}
+	})
+}
+
+func TestSystemFileHelpersUseConfiguredKeys(t *testing.T) {
+	const image = "synthetic.dmg"
+	testutil.SetTempDir(t, t.TempDir())
+	ipsw := testutil.WriteIPSW(t, map[string]testutil.IPSWMember{
+		image: {Data: []byte("encrcdsa synthetic encrypted DMG"), Deflate: true},
+	}, map[string]string{"OS": image})
+	keys := download.WikiFWKeys{"RootFS": {Filename: []string{image}, Key: []string{"00"}}}
 	metadata := map[string]*info.Info{
-		"build manifest": {Plists: &plist.Plists{BuildManifest: &plist.BuildManifest{
-			ProductBuildVersion: "99A1", SupportedProductTypes: []string{"iPhone99,1"},
-			BuildIdentities: []plist.BuildIdentity{{Manifest: map[string]plist.IdentityManifest{
-				"OS": {Info: map[string]any{"Path": path}},
-			}}},
-		}}},
+		"build manifest": nil,
 		// Pre-BuildManifest IPSWs only name the filesystem in Restore.plist.
 		"restore plist": {Plists: &plist.Plists{Restore: &plist.Restore{
-			SystemRestoreImages: map[string]string{"User": path},
+			SystemRestoreImages: map[string]string{"User": image},
 		}}},
 	}
-	for _, tc := range []struct {
-		name string
-		run  func(*Config) error
-	}{
-		{"launchd", func(c *Config) error { _, err := LaunchdConfig(c); return err }},
-		{"system version", func(c *Config) error { _, err := SystemVersion(c); return err }},
-	} {
+	for helper, run := range systemFileHelpers {
 		for name, meta := range metadata {
-			t.Run(tc.name+"/"+name, func(t *testing.T) {
-				c := &Config{IPSW: "synthetic.ipsw", Lookup: true, FirmwareKeys: keys, info: meta}
-				if err := tc.run(c); err == nil || !strings.Contains(err.Error(), "invalid key length") {
+			t.Run(helper+"/"+name, func(t *testing.T) {
+				wantUnchanged(t, ipsw)
+				c := &Config{IPSW: ipsw, Lookup: true, FirmwareKeys: keys, info: meta}
+				if _, err := run(c); err == nil || !strings.Contains(err.Error(), "invalid key length") {
 					t.Fatalf("configured key did not reach DMG decryption: %v", err)
 				}
-				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, data) {
-					t.Fatalf("source changed: %v", err)
+				if _, err := run(&Config{IPSW: ipsw, info: meta}); !errors.Is(err, explore.ErrEncryptedImage) {
+					t.Fatalf("without a key: %v", err)
 				}
+				testutil.WantNoTempFiles(t)
 			})
+		}
+	}
+}
+
+// TestSystemFileHelpersInPlace reads both files without a mount, and nothing
+// else that has a similar path.
+func TestSystemFileHelpersInPlace(t *testing.T) {
+	registerTestImage(t, nil)
+	testutil.SetTempDir(t, t.TempDir())
+	const version = "System/Library/CoreServices/SystemVersion.plist"
+	plistFor := func(build string) string {
+		return `<plist version="1.0"><dict><key>ProductBuildVersion</key><string>` + build +
+			"</string></dict></plist>"
+	}
+	sound := testutil.APFSImage(t, map[string]string{
+		"sbin/launchd": string(testutil.MachoData(t, testutil.MachoArch{
+			CPU: types.CPUArm64, SubCPU: types.CPUSubtypeArm64E,
+		})),
+		version:                        plistFor("99A1"),
+		"System/iOSSupport/" + version: plistFor("99B2"), "usr/sbin/launchd": "",
+	})
+	damaged := bytes.Clone(sound)
+	damaged[100] ^= 1
+	empty := testutil.APFSImage(t, map[string]string{"x": ""})
+	const absent, broken = "does not exist", "may be damaged"
+	for _, tc := range []struct {
+		helper, name string
+		image        []byte
+		want, fail   string
+	}{
+		{"system version", "sound", sound, "99A1", ""},
+		{"system version", "empty", empty, "", absent},
+		{"system version", "damaged", damaged, "", broken},
+		{"launchd", "sound", sound, "", "launchd has no __TEXT.__config section"},
+		{"launchd", "empty", empty, "", absent},
+		{"launchd", "damaged", damaged, "", broken},
+	} {
+		t.Run(tc.helper+"/"+tc.name, func(t *testing.T) {
+			ipsw := testutil.WriteIPSW(t, map[string]testutil.IPSWMember{
+				"os.dmg": {Data: tc.image, Deflate: true},
+			}, map[string]string{"OS": "os.dmg"})
+			got, err := systemFileHelpers[tc.helper](&Config{IPSW: ipsw})
+			if got != tc.want || !strings.Contains(fmt.Sprint(err), cmp.Or(tc.fail, "<nil>")) {
+				t.Errorf("%q, %v, want %q, %q", got, err, tc.want, tc.fail)
+			}
+			testutil.WantNoTempFiles(t)
+		})
+	}
+}
+
+func TestLeavesImage(t *testing.T) {
+	for target, want := range map[string]bool{
+		"tool": false, "../lib/tool": false, "../../tool": true, "/usr/lib": true, "/": true, "": false,
+	} {
+		if got := leavesImage("bin/alias", target); got != want {
+			t.Errorf("link to %q leaves the image: %t, want %t", target, got, want)
 		}
 	}
 }

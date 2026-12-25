@@ -18,6 +18,7 @@ import (
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/types"
 	fwcmd "github.com/blacktop/ipsw/internal/commands/fw"
+	"github.com/blacktop/ipsw/internal/explore"
 	"github.com/blacktop/ipsw/internal/magic"
 	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/aea"
@@ -191,92 +192,6 @@ func scanDmgMulti(ipswPath, dmgPath, dmgType, pemDB string, handlers []func(stri
 	return nil
 }
 
-// scanDmg mounts a DMG and runs a single handler across files.
-// Why: simple case; multi-pass should use ScanDmgWithMultipleHandlers.
-func scanDmg(ipswPath, dmgPath, dmgType, pemDB string, handler func(string, string) error) error {
-	skipCleanup := false
-
-	// For AEA-encrypted DMGs, check if the decrypted version already exists
-	// (e.g. already extracted + mounted by a prior step like mountSystemOsDMGs).
-	// Reuse it to avoid overwriting a mounted DMG's backing file.
-	if filepath.Ext(dmgPath) == ".aea" {
-		decryptedPath := strings.TrimSuffix(dmgPath, filepath.Ext(dmgPath))
-		if _, err := os.Stat(decryptedPath); err == nil {
-			dmgPath = decryptedPath
-			skipCleanup = true
-		}
-	}
-
-	if !skipCleanup {
-		// check if filesystem DMG already exists (due to previous mount command)
-		if _, err := os.Stat(dmgPath); os.IsNotExist(err) {
-			dmgs, err := utils.Unzip(ipswPath, "", func(f *zip.File) bool {
-				return strings.EqualFold(filepath.Base(f.Name), dmgPath)
-			})
-			if err != nil {
-				return fmt.Errorf("failed to extract %s from IPSW: %v", dmgPath, err)
-			}
-			if len(dmgs) == 0 {
-				return fmt.Errorf("failed to find %s in IPSW", dmgPath)
-			}
-			defer func(path string) {
-				if !skipCleanup {
-					os.Remove(path)
-				}
-			}(dmgs[0])
-		} else {
-			utils.Indent(log.Debug, 2)(fmt.Sprintf("Found extracted %s", dmgPath))
-		}
-		if filepath.Ext(dmgPath) == ".aea" {
-			var err error
-			dmgPath, err = aea.Decrypt(&aea.DecryptConfig{
-				Input:    dmgPath,
-				Output:   filepath.Dir(dmgPath),
-				PemDB:    pemDB,
-				Proxy:    "",    // TODO: make proxy configurable
-				Insecure: false, // TODO: make insecure configurable
-			})
-			if err != nil {
-				return fmt.Errorf("failed to parse AEA encrypted DMG: %v", err)
-			}
-			defer func(path string) {
-				if !skipCleanup {
-					os.Remove(path)
-				}
-			}(dmgPath)
-		}
-	}
-	utils.Indent(log.Debug, 2)(fmt.Sprintf("Mounting %s %s", dmgType, dmgPath))
-	m, err := utils.MountDMG(dmgPath, "")
-	if err != nil {
-		return fmt.Errorf("failed to mount DMG: %v", err)
-	}
-	mountPoint := m.MountPoint
-	if m.AlreadyMounted {
-		skipCleanup = true
-		utils.Indent(log.Debug, 3)(fmt.Sprintf("%s already mounted", dmgPath))
-	} else {
-		defer func() {
-			utils.Indent(log.Debug, 2)(fmt.Sprintf("Unmounting %s", dmgPath))
-			if err := utils.Retry(3, 2*time.Second, func() error {
-				return m.Unmount(true)
-			}); err != nil {
-				skipCleanup = true
-				log.Errorf("failed to unmount %s at %s: %v", dmgPath, mountPoint, err)
-			}
-		}()
-	}
-
-	// Stream file paths directly to handler to avoid huge in-memory file list
-	if err := walkFilesInMount(mountPoint, func(path string) error {
-		return handler(mountPoint, path)
-	}); err != nil {
-		return fmt.Errorf("failed to walk files in dir %s: %w", mountPoint, err)
-	}
-
-	return nil
-}
-
 // WalkFilesInRoot streams every regular file under root to handle. Symlinked
 // files are skipped; symlinked directories are followed and deduped by resolved
 // path. Absolute symlink targets are resolved inside root, never against the
@@ -389,8 +304,8 @@ func FirmwareMemberKey(member, name string) string {
 	return filepath.ToSlash(filepath.Join(member, name))
 }
 
-// walkFilesInMount is the shared mounted-root walker behind scanDmg,
-// scanDmgMulti, and the ForEach*InMount helpers.
+// walkFilesInMount is the shared mounted-root walker behind
+// scanDmgMulti and the ForEach*InMount helpers.
 func walkFilesInMount(mountPoint string, handle func(path string) error) error {
 	return WalkFilesInRoot(mountPoint, handle)
 }
@@ -665,12 +580,8 @@ func isMetalUniversal(r io.ReaderAt, size int64) (bool, error) {
 }
 
 // handlePlistInMount reads a .plist under directory, keyed relative to directory.
-// Shared by ForEachPlistInIPSW and ForEachPlistInMount.
 func handlePlistInMount(mountPoint, directory, plistPath string, handler func(string, string) error) error {
-	if directory != "" && !strings.Contains(plistPath, directory) {
-		return nil
-	}
-	if !strings.HasSuffix(plistPath, ".plist") {
+	if !isPlistIn(directory, plistPath) {
 		return nil
 	}
 	data, err := os.ReadFile(plistPath)
@@ -680,12 +591,35 @@ func handlePlistInMount(mountPoint, directory, plistPath string, handler func(st
 	if _, rest, ok := strings.Cut(plistPath, mountPoint); ok {
 		plistPath = rest
 	}
-	plistPath, err = filepath.Rel(directory, plistPath)
-	if err != nil {
-		return fmt.Errorf("failed to get relative path for %s: %v", plistPath, err)
+	return handlePlist(directory, plistPath, data, handler)
+}
+
+// handlePlistInImage is handlePlistInMount for a file of an open disk image.
+func handlePlistInImage(
+	image explore.Image, directory string, file imageFile, handler func(string, string) error,
+) error {
+	if !isPlistIn(directory, file.path) {
+		return nil
 	}
-	if err := handler(plistPath, string(data)); err != nil {
-		return fmt.Errorf("failed to handle plist %s: %v", plistPath, err)
+	data, err := explore.ReadImageFile(image, file.id)
+	if err != nil {
+		return fmt.Errorf("failed to read plist %s: %w", file.path, err)
+	}
+	return handlePlist(directory, file.path, data, handler)
+}
+
+func isPlistIn(directory, path string) bool {
+	return strings.Contains(path, directory) && strings.HasSuffix(path, ".plist")
+}
+
+func handlePlist(directory, path string, data []byte, handler func(string, string) error) error {
+	key, err := filepath.Rel(directory, path)
+	if err != nil {
+		return fmt.Errorf("failed to get relative path for %s: %v", path, err)
+	}
+	key = filepath.ToSlash(key)
+	if err := handler(key, string(data)); err != nil {
+		return fmt.Errorf("failed to handle plist %s: %v", key, err)
 	}
 	return nil
 }
@@ -987,112 +921,55 @@ func extractZipMember(f *zip.File, path string) error {
 
 // ForEachPlistInIPSWForDevice selects the product type or board before scanning IPSW volumes.
 func ForEachPlistInIPSWForDevice(ipswPath, directory, pemDB, device string, handler func(string, string) error) error {
-	i, err := info.Parse(ipswPath)
-	if err != nil {
-		return fmt.Errorf("failed to parse IPSW: %v", err)
-	}
-
-	scanPlist := func(mountPoint, plistPath string) error {
-		return handlePlistInMount(mountPoint, directory, plistPath, handler)
-	}
-
-	i, err = i.SelectDevice(device)
+	dmgs, err := ListDMGsForDevice(ipswPath, device)
 	if err != nil {
 		return err
 	}
-	if fsOS, err := i.GetFileSystemOsDmg(); err == nil {
-		log.Info("Scanning FileSystem")
-		if err := scanDmg(ipswPath, fsOS, "filesystem", pemDB, scanPlist); err != nil {
-			return fmt.Errorf("failed to scan files in FileSystem %s: %w", fsOS, err)
-		}
-	}
-	if systemOS, err := i.GetSystemOsDmg(); err == nil {
-		log.Info("Scanning SystemOS")
-		if err := scanDmg(ipswPath, systemOS, "SystemOS", pemDB, scanPlist); err != nil {
-			return fmt.Errorf("failed to scan files in SystemOS %s: %w", systemOS, err)
-		}
-	}
-	if appOS, err := i.GetAppOsDmg(); err == nil {
-		log.Info("Scanning AppOS")
-		if err := scanDmg(ipswPath, appOS, "AppOS", pemDB, scanPlist); err != nil {
-			return fmt.Errorf("failed to scan files in AppOS %s: %w", appOS, err)
-		}
-	}
-	if excOS, err := i.GetExclaveOSDmg(); err == nil {
-		log.Info("Scanning ExclaveOS")
-		if err := scanDmg(ipswPath, excOS, "ExclaveOS", pemDB, scanPlist); err != nil {
-			return fmt.Errorf("failed to scan files in ExclaveOS %s: %w", excOS, err)
-		}
-	}
-
-	return nil
+	return forEachVolumeFile(ipswPath, pemDB, dmgs,
+		func(_ DmgInfo, image explore.Image, file imageFile) error {
+			return handlePlistInImage(image, directory, file, handler)
+		})
 }
 
 // ForEachFileInIPSWForDevice selects the product type or board before scanning IPSW volumes.
 func ForEachFileInIPSWForDevice(ipswPath, directory, pemDB, device string, handler func(string, string) error) error {
-	i, err := info.Parse(ipswPath)
-	if err != nil {
-		return fmt.Errorf("failed to parse IPSW: %v", err)
-	}
-
-	i, err = i.SelectDevice(device)
+	dmgs, err := ListDMGsForDevice(ipswPath, device)
 	if err != nil {
 		return err
 	}
+	if err := ForEachFileInZip(ipswPath, "IPSW", directory, handler); err != nil {
+		return err
+	}
+	return forEachVolumeFile(ipswPath, pemDB, dmgs,
+		func(dmg DmgInfo, _ explore.Image, file imageFile) error {
+			label := dmg.Name
+			if label == "FileSystem" {
+				label = "filesystem"
+			}
+			return handleFileInMount("", directory, label, file.path, handler)
+		})
+}
 
-	var dmg string
-	scanFile := func(mountPoint, filePath string) error {
-		return handleFileInMount(mountPoint, directory, dmg, filePath, handler)
-	}
-
-	// scan the IPSW as a zip file
-	zr, err := zip.OpenReader(ipswPath)
-	if err != nil {
-		return fmt.Errorf("failed to open IPSW: %v", err)
-	}
-	defer zr.Close()
-	dmg = "IPSW"
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
+// forEachVolumeFile visits the files of each volume, one volume at a time. What
+// was unpacked for a volume is removed before the next. The first error ends
+// the scan.
+func forEachVolumeFile(
+	ipswPath, pemDB string, dmgs []DmgInfo,
+	visit func(dmg DmgInfo, image explore.Image, file imageFile) error,
+) error {
+	for _, dmg := range dmgs {
+		log.Info("Scanning " + dmg.Name)
+		volumes, err := OpenVolumes(ipswPath, pemDB)
+		if err != nil {
+			return err
 		}
-		// skip DMGs/cryptexes as they always have a different name (i.e. 090-43228-337.dmg.aea)
-		if reDmgAeaFile.MatchString(f.Name) {
-			continue
-		}
-		if err := scanFile("", f.Name); err != nil {
-			return fmt.Errorf("failed to scan file %s: %w", f.Name, err)
+		err = volumes.forEachFile(dmg.Path, func(image explore.Image, file imageFile) error {
+			return visit(dmg, image, file)
+		})
+		err = withCleanup(err, volumes.Close())
+		if err != nil {
+			return fmt.Errorf("failed to scan files in %s %s: %w", dmg.Name, dmg.Path, err)
 		}
 	}
-	// scan the IPSW's DMGs/cryptexes
-	if fsOS, err := i.GetFileSystemOsDmg(); err == nil {
-		log.Info("Scanning FileSystem")
-		dmg = "filesystem"
-		if err := scanDmg(ipswPath, fsOS, dmg, pemDB, scanFile); err != nil {
-			return fmt.Errorf("failed to scan files in FileSystem %s: %w", fsOS, err)
-		}
-	}
-	if systemOS, err := i.GetSystemOsDmg(); err == nil {
-		log.Info("Scanning SystemOS")
-		dmg = "SystemOS"
-		if err := scanDmg(ipswPath, systemOS, dmg, pemDB, scanFile); err != nil {
-			return fmt.Errorf("failed to scan files in SystemOS %s: %w", systemOS, err)
-		}
-	}
-	if appOS, err := i.GetAppOsDmg(); err == nil {
-		log.Info("Scanning AppOS")
-		dmg = "AppOS"
-		if err := scanDmg(ipswPath, appOS, dmg, pemDB, scanFile); err != nil {
-			return fmt.Errorf("failed to scan files in AppOS %s: %w", appOS, err)
-		}
-	}
-	if excOS, err := i.GetExclaveOSDmg(); err == nil {
-		log.Info("Scanning ExclaveOS")
-		dmg = "ExclaveOS"
-		if err := scanDmg(ipswPath, excOS, dmg, pemDB, scanFile); err != nil {
-			return fmt.Errorf("failed to scan files in ExclaveOS %s: %w", excOS, err)
-		}
-	}
-
 	return nil
 }

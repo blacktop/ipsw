@@ -80,7 +80,7 @@ func (x dscExtractor) extract(
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, archive.Close()) }()
-	images, err := x.openImages(ctx, archive, dmgs)
+	images, err := x.openImages(archive, dmgs)
 	defer func() {
 		for _, image := range images {
 			err = errors.Join(err, image.close())
@@ -104,15 +104,6 @@ func (x dscExtractor) extractFrom(
 		return nil, err
 	}
 	return publishDscFiles(ctx, files, opts.Output)
-}
-
-// checkCanMount returns the reason a mount is needed as the error on systems
-// that have no way to mount a disk image.
-func checkCanMount(goos string, reason error) error {
-	if goos == "windows" {
-		return fmt.Errorf("this image cannot be read on Windows: %w", reason)
-	}
-	return nil
 }
 
 // localDscPlan returns the planned DMGs with their paths in the IPSW.
@@ -168,7 +159,7 @@ func (x dscExtractor) selectDscs(
 // openImages opens every planned image, so that one which cannot be opened is
 // known before any of them is used. On error it returns those it opened.
 func (x dscExtractor) openImages(
-	ctx context.Context, archive *explore.LocalIPSW, dmgs []DscExtractionDMG,
+	archive *explore.LocalIPSW, dmgs []DscExtractionDMG,
 ) ([]*dscImage, error) {
 	images := make([]*dscImage, 0, len(dmgs))
 	for _, dmg := range dmgs {
@@ -177,7 +168,7 @@ func (x dscExtractor) openImages(
 		if err != nil {
 			return images, err
 		}
-		image, err := x.openImage(ctx, source, dmg)
+		image, err := x.openImage(source, dmg)
 		if err != nil {
 			return images, err
 		}
@@ -189,18 +180,14 @@ func (x dscExtractor) openImages(
 // openImage is the only place that turns to a mount: once an image is open, no
 // failure is answered with another way to read it.
 func (x dscExtractor) openImage(
-	ctx context.Context, source *explore.LocalImage, dmg DscExtractionDMG,
+	source *explore.LocalImage, dmg DscExtractionDMG,
 ) (*dscImage, error) {
-	first, root, err := source.Open(dscImageOptions)
-	if errors.Is(err, explore.ErrUnsupportedImage) {
-		if err := cmp.Or(ctx.Err(), checkCanMount(runtime.GOOS, err)); err != nil {
-			return nil, err
-		}
-		log.Debugf("Cannot read the image in place, trying a mount: %v", err)
-		return x.mountImage(ctx, source, dmg)
-	}
+	first, root, mounted, err := source.OpenShared(dscImageOptions, x.mounter(dmg))
 	if err != nil {
 		return nil, err
+	}
+	if mounted != nil {
+		return mountedImage(dmg, mounted)
 	}
 	open := func() (explore.Image, error) {
 		image, _, err := source.Open(dscImageOptions)

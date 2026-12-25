@@ -2,12 +2,14 @@ package launchd
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,7 +17,7 @@ import (
 	"time"
 
 	"github.com/blacktop/go-plist"
-	"github.com/blacktop/ipsw/internal/commands/mount"
+	"github.com/blacktop/ipsw/internal/explore"
 	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/info"
 )
@@ -31,6 +33,7 @@ const (
 type ipswVolume struct {
 	name string
 	typ  string
+	dmg  func(*info.Info) (string, error) // its name in the IPSW
 }
 
 type launchdPlistDir struct {
@@ -39,16 +42,16 @@ type launchdPlistDir struct {
 }
 
 var ipswFilesystemVolumes = []ipswVolume{
-	{name: "AppOS", typ: "app"},
-	{name: "FileSystem", typ: "fs"},
-	{name: "SystemOS", typ: "sys"},
-	{name: "ExclaveOS", typ: "exc"},
+	{name: "AppOS", typ: "app", dmg: (*info.Info).GetAppOsDmg},
+	{name: "FileSystem", typ: "fs", dmg: (*info.Info).GetFileSystemOsDmg},
+	{name: "SystemOS", typ: "sys", dmg: systemDMG},
+	{name: "ExclaveOS", typ: "exc", dmg: (*info.Info).GetExclaveOSDmg},
 }
 
 var launchdPlistDirs = []launchdPlistDir{
-	{kind: SourceKindLaunchdDaemon, dir: "/System/Library/LaunchDaemons"},
-	{kind: SourceKindLaunchdAgent, dir: "/System/Library/LaunchAgents"},
-	{kind: SourceKindNanoLaunchdDaemon, dir: "/System/Library/NanoLaunchDaemons"},
+	{kind: SourceKindLaunchdDaemon, dir: "System/Library/LaunchDaemons"},
+	{kind: SourceKindLaunchdAgent, dir: "System/Library/LaunchAgents"},
+	{kind: SourceKindNanoLaunchdDaemon, dir: "System/Library/NanoLaunchDaemons"},
 }
 
 var launchdCapturedTopLevelKeys = map[string]bool{
@@ -106,120 +109,110 @@ func (s SkippedVolume) Error() string {
 	return fmt.Sprintf("%s: %v", s.Volume, s.Err)
 }
 
+// WalkIPSW reads the launchd and XPC plists of an IPSW's volumes in place. A
+// volume in a format that needs it is mounted.
 func WalkIPSW(path string, cfg *IPSWConfig) ([]Record, []SkippedVolume, error) {
 	if cfg == nil {
 		cfg = &IPSWConfig{}
 	}
-
-	inf := cfg.Info
-	if inf == nil {
-		var err error
-		inf, err = info.Parse(path)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-	inf, err := inf.SelectDevice(cfg.Device)
+	inf, err := selectInfo(path, cfg)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	var records []Record
-	var skipped []SkippedVolume
-	mounted := 0
-	seenDMGs := make(map[string]struct{})
-
+	w := ipswWalk{
+		path: filepath.Clean(path), opts: explore.Options{PemDB: cfg.PemDB},
+		info: inf, seen: make(map[string]bool),
+	}
 	for _, vol := range ipswFilesystemVolumes {
-		ctx, err := mount.DmgInIPSW(path, vol.typ, &mount.Config{PemDB: cfg.PemDB, Device: cfg.Device, Info: inf})
-		if err != nil {
-			skipped = append(skipped, SkippedVolume{Volume: vol.name, Type: vol.typ, Err: err})
-			continue
-		}
-
-		dmgPath := filepath.Clean(ctx.DmgPath)
-		if _, seen := seenDMGs[dmgPath]; seen {
-			if !ctx.AlreadyMounted {
-				if err := ctx.Unmount(); err != nil {
-					skipped = append(skipped, SkippedVolume{Volume: vol.name, Type: vol.typ, Err: fmt.Errorf("unmount failed: %w", err)})
-				}
-			}
-			continue
-		}
-		seenDMGs[dmgPath] = struct{}{}
-		mounted++
-
-		volumeRecords, walkErr := WalkVolume(ctx.MountPoint, vol.name)
-		var unmountErr error
-		if !ctx.AlreadyMounted {
-			unmountErr = ctx.Unmount()
-		}
-		if walkErr != nil {
-			skipped = append(skipped, SkippedVolume{Volume: vol.name, Type: vol.typ, Err: walkErr})
-			if unmountErr != nil {
-				skipped = append(skipped, SkippedVolume{Volume: vol.name, Type: vol.typ, Err: fmt.Errorf("unmount failed: %w", unmountErr)})
-			}
-			continue
-		}
-		records = append(records, volumeRecords...)
-		if unmountErr != nil {
-			skipped = append(skipped, SkippedVolume{Volume: vol.name, Type: vol.typ, Err: fmt.Errorf("unmount failed: %w", unmountErr)})
-		}
+		w.volume(vol)
 	}
-
-	if mounted == 0 {
-		return nil, skipped, errors.New("no IPSW filesystem DMGs mounted successfully")
+	if len(w.seen) == 0 {
+		return nil, w.skipped, errors.New("none of the IPSW filesystem DMGs could be opened")
 	}
-	SortRecords(records)
-	return records, skipped, nil
+	SortRecords(w.records)
+	return w.records, w.skipped, nil
 }
 
-func WalkVolume(root, volume string) ([]Record, error) {
-	volumeRoot := utils.MountedFilesystemRoot(root)
-
-	var candidates []plistCandidate
-	seen := make(map[string]struct{})
-	addCandidate := func(kind, path string) {
-		rel := relativePlistPath(volumeRoot, path)
-		key := kind + "\x00" + rel
-		if _, ok := seen[key]; ok {
-			return
-		}
-		seen[key] = struct{}{}
-		candidates = append(candidates, plistCandidate{kind: kind, path: path})
-	}
-
-	for _, spec := range launchdPlistDirs {
-		matches, err := filepath.Glob(filepath.Join(volumeRoot, filepath.FromSlash(spec.dir), "*.plist"))
-		if err != nil {
+func selectInfo(path string, cfg *IPSWConfig) (*info.Info, error) {
+	inf := cfg.Info
+	if inf == nil {
+		var err error
+		if inf, err = info.Parse(path); err != nil {
 			return nil, err
 		}
-		for _, match := range matches {
-			addCandidate(spec.kind, match)
-		}
 	}
+	return inf.SelectDevice(cfg.Device)
+}
 
-	if err := filepath.WalkDir(volumeRoot, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			if os.IsPermission(err) {
-				return nil
-			}
-			return err
-		}
-		if d.IsDir() || d.Name() != "Info.plist" {
-			return nil
-		}
-		rel := relativePlistPath(volumeRoot, path)
-		switch {
-		case isXPCInfoPlist(rel):
-			addCandidate(SourceKindXPCBundle, path)
-		case strings.HasSuffix(rel, ".app/Info.plist"):
-			addCandidate(SourceKindAppXPC, path)
-		}
-		return nil
-	}); err != nil {
+type ipswWalk struct {
+	path    string
+	opts    explore.Options
+	info    *info.Info
+	seen    map[string]bool // the DMGs that were opened
+	records []Record
+	skipped []SkippedVolume
+}
+
+func (w *ipswWalk) skip(vol ipswVolume, err error) {
+	w.skipped = append(w.skipped, SkippedVolume{Volume: vol.name, Type: vol.typ, Err: err})
+}
+
+func (w *ipswWalk) volume(vol ipswVolume) {
+	dmg, err := vol.dmg(w.info)
+	if err != nil {
+		w.skip(vol, fmt.Errorf("failed to get %s DMG: %w", vol.name, err))
+		return
+	}
+	if w.seen[dmg] {
+		return
+	}
+	files, err := explore.OpenVolume(context.Background(), w.path, dmg, w.opts)
+	if err != nil {
+		w.skip(vol, err)
+		return
+	}
+	w.seen[dmg] = true
+	records, err := walkFiles(files, vol.name)
+	if err != nil {
+		w.skip(vol, err)
+	}
+	w.records = append(w.records, records...)
+	if err := files.Close(); err != nil {
+		w.skip(vol, fmt.Errorf("failed to close disk image: %w", err))
+	}
+}
+
+// systemDMG falls back to the filesystem, as older IPSWs have no cryptexes.
+func systemDMG(inf *info.Info) (string, error) {
+	dmg, err := inf.GetSystemOsDmg()
+	if errors.Is(err, info.ErrorCryptexNotFound) {
+		return inf.GetFileSystemOsDmg()
+	}
+	return dmg, err
+}
+
+// WalkVolume reads the launchd and XPC plists of a volume mounted at root.
+func WalkVolume(root, volume string) ([]Record, error) {
+	return walkFiles(mountedFiles(utils.MountedFilesystemRoot(root)), volume)
+}
+
+// mountedFiles is the folder of a mounted volume. Unlike those of os.DirFS, its
+// errors have the path on this computer.
+type mountedFiles string
+
+func (m mountedFiles) Open(name string) (fs.File, error) {
+	file, err := os.Open(filepath.Join(string(m), name))
+	if err != nil {
 		return nil, err
 	}
+	return file, nil
+}
 
+func walkFiles(files fs.FS, volume string) ([]Record, error) {
+	candidates, err := findPlists(files)
+	if err != nil {
+		return nil, err
+	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].path != candidates[j].path {
 			return candidates[i].path < candidates[j].path
@@ -229,13 +222,52 @@ func WalkVolume(root, volume string) ([]Record, error) {
 
 	records := make([]Record, 0, len(candidates))
 	for _, candidate := range candidates {
-		record, ok := recordFromFile(volumeRoot, volume, candidate.kind, candidate.path)
+		record, ok := recordFromFile(files, volume, candidate)
 		if ok {
 			records = append(records, record)
 		}
 	}
 	SortRecords(records)
 	return records, nil
+}
+
+func findPlists(files fs.FS) ([]plistCandidate, error) {
+	var candidates []plistCandidate
+	for _, spec := range launchdPlistDirs {
+		matches, err := fs.Glob(files, spec.dir+"/*.plist")
+		if err != nil {
+			return nil, err
+		}
+		for _, match := range matches {
+			candidates = append(candidates, plistCandidate{kind: spec.kind, path: match})
+		}
+	}
+	err := fs.WalkDir(files, ".", func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrPermission) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if kind := bundleKind(path); kind != "" && !d.IsDir() {
+			candidates = append(candidates, plistCandidate{kind: kind, path: path})
+		}
+		return nil
+	})
+	return candidates, err
+}
+
+// bundleKind returns the source kind of a bundle's Info.plist, or nothing for
+// any other file.
+func bundleKind(path string) string {
+	switch {
+	case isXPCInfoPlist(path):
+		return SourceKindXPCBundle
+	case strings.HasSuffix(path, ".app/Info.plist"):
+		return SourceKindAppXPC
+	default:
+		return ""
+	}
 }
 
 func EncodeJSONL(records []Record) ([]byte, error) {
@@ -284,14 +316,15 @@ func MarshalRecord(record Record) ([]byte, error) {
 	return marshalCompactJSON(top)
 }
 
+// plistCandidate is a file at a path below the root of its volume.
 type plistCandidate struct {
 	kind string
 	path string
 }
 
-func recordFromFile(root, volume, sourceKind, path string) (Record, bool) {
-	rel := relativePlistPath(root, path)
-	raw, err := os.ReadFile(path)
+func recordFromFile(files fs.FS, volume string, plist plistCandidate) (Record, bool) {
+	sourceKind, rel := plist.kind, "/"+plist.path
+	raw, err := fs.ReadFile(files, plist.path)
 	if err != nil {
 		return parseErrorRecord(sourceKind, rel, volume, "", err), true
 	}
@@ -350,14 +383,6 @@ func parsePlist(raw []byte) (map[string]any, string, error) {
 func rawDigest(raw []byte) string {
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
-}
-
-func relativePlistPath(root, path string) string {
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		rel = path
-	}
-	return "/" + filepath.ToSlash(filepath.Clean(rel))
 }
 
 func isXPCInfoPlist(rel string) bool {
