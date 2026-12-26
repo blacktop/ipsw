@@ -2,14 +2,14 @@ package download
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
-	"net/url"
-
-	"github.com/blacktop/ipsw/internal/utils"
-	"github.com/blacktop/ranger"
+	"sync"
+	"time"
 )
 
 // ErrDevPortalAuthRequired is returned when a request is redirected to the
@@ -27,24 +27,27 @@ type RemoteConfig struct {
 	// Client overrides Proxy/Insecure when set and is safe to share across
 	// readers for connection reuse.
 	Client *http.Client
-	// BlockSize controls the ranger HTTP range request block size. Values are
+	// BlockSize is the size of one HTTP range request of a remote ZIP. Values are
 	// clamped to [DefaultRemoteZipBlockSize, LargeRemoteZipBlockSize]; if unset,
-	// ranger's default is used.
+	// DefaultRemoteZipBlockSize is used.
 	BlockSize int
 }
 
 const (
-	// DefaultRemoteZipBlockSize preserves ranger's default for metadata and tiny
-	// member reads.
-	DefaultRemoteZipBlockSize = ranger.DefaultBlockSize
+	// DefaultRemoteZipBlockSize suits metadata and tiny member reads.
+	DefaultRemoteZipBlockSize = 128 * 1024
 	// LargeRemoteZipBlockSize is tuned for multi-GB firmware members.
 	LargeRemoteZipBlockSize = 8 * 1024 * 1024
 
 	mediumRemoteZipBlockSize = 4 * 1024 * 1024
 	smallRemoteZipBlockSize  = 1 * 1024 * 1024
+
+	// remoteZipCacheSize bounds the blocks a remote ZIP reader keeps. It holds
+	// two of the largest, so a read across a boundary does not evict its own.
+	remoteZipCacheSize = 2 * LargeRemoteZipBlockSize
 )
 
-// NormalizeRemoteZipBlockSize returns a bounded block size safe for ranger.
+// NormalizeRemoteZipBlockSize clamps blockSize to the supported range.
 func NormalizeRemoteZipBlockSize(blockSize int) int {
 	switch {
 	case blockSize <= 0:
@@ -69,16 +72,47 @@ func NormalizeRemoteZipBlockSize(blockSize int) int {
 const remoteIdleConnsPerHost = 16
 
 // NewRemoteHTTPClient returns an HTTP client configured for remote ZIP range
-// requests.
+// requests. Its timeouts bound a stalled connection, not a slow transfer.
 func NewRemoteHTTPClient(proxy string, insecure bool) *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
-			Proxy:               GetProxy(proxy),
-			TLSClientConfig:     &tls.Config{InsecureSkipVerify: insecure},
-			MaxIdleConnsPerHost: remoteIdleConnsPerHost,
+			Proxy: GetProxy(proxy),
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSClientConfig:       &tls.Config{InsecureSkipVerify: insecure},
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+			MaxIdleConnsPerHost:   remoteIdleConnsPerHost,
 		},
 		CheckRedirect: rejectAppleIDSignInRedirect,
 	}
+}
+
+type remoteClientKey struct {
+	proxy    string
+	insecure bool
+}
+
+var (
+	remoteClientsMu sync.Mutex
+	remoteClients   = make(map[remoteClientKey]*http.Client)
+)
+
+// sharedRemoteHTTPClient returns the client that all readers with the same
+// settings use, so that repeated calls reuse connections.
+func sharedRemoteHTTPClient(proxy string, insecure bool) *http.Client {
+	key := remoteClientKey{proxy: proxy, insecure: insecure}
+	remoteClientsMu.Lock()
+	defer remoteClientsMu.Unlock()
+	client, ok := remoteClients[key]
+	if !ok {
+		client = NewRemoteHTTPClient(proxy, insecure)
+		remoteClients[key] = client
+	}
+	return client
 }
 
 // rejectAppleIDSignInRedirect keeps net/http's default redirect limit but fails
@@ -121,40 +155,24 @@ func RemoteZipBlockSizeForFiles(files []*zip.File) int {
 	return RemoteZipBlockSizeForMemberSize(maxSize)
 }
 
-// NewRemoteZipReader returns a new remote zip file reader
+// NewRemoteZipReader returns a new remote zip file reader. It keeps at most
+// remoteZipCacheSize bytes of the file in memory and needs no Close.
 func NewRemoteZipReader(zipURL string, config *RemoteConfig) (*zip.Reader, error) {
 	if config == nil {
 		config = &RemoteConfig{}
 	}
 
-	url, err := url.Parse(zipURL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse url: %w", err)
-	}
-
-	client := config.Client
-	if client == nil {
-		client = NewRemoteHTTPClient(config.Proxy, config.Insecure)
-	}
-
-	reader := &ranger.Reader{
-		Fetcher: &ranger.HTTPRanger{
-			URL:       url,
-			UserAgent: utils.RandomAgent(),
-			Client:    client,
-		},
-		BlockSize: NormalizeRemoteZipBlockSize(config.BlockSize),
-	}
-
-	length, err := reader.Length()
+	blockSize := NormalizeRemoteZipBlockSize(config.BlockSize)
+	reader, err := newRangeReader(
+		context.Background(), zipURL, config, blockSize, remoteZipCacheSize)
 	if err != nil {
 		if errors.Is(err, ErrDevPortalAuthRequired) {
-			return nil, ErrDevPortalAuthRequired
+			return nil, err
 		}
-		return nil, fmt.Errorf("failed to get reader length: %w", err)
+		return nil, fmt.Errorf("failed to open remote zip: %w", err)
 	}
 
-	zr, err := zip.NewReader(reader, length)
+	zr, err := zip.NewReader(reader, reader.Size())
 	if err != nil {
 		return nil, fmt.Errorf("failed to create zip reader: %w", err)
 	}

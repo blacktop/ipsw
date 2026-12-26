@@ -189,8 +189,6 @@ github.com/blacktop/lzfse-cgo v1.3.0 h1:xwdRCagXQdWqCeIzEh4qsohbuGQVuiwbWY1WIxRu
 github.com/blacktop/lzfse-cgo v1.3.0/go.mod h1:15Cq5AR1p28tzzCqcTJJ663TR42xSy2jD+JtcmyANHo=
 github.com/blacktop/lzss v0.1.8 h1:El89/FGEjtf8hb4NcPYTxssHzTkNQj3rZX6Gj2mlPFs=
 github.com/blacktop/lzss v0.1.8/go.mod h1:TOBycDBKPAldv/R+4FbxGTdeCjnVxT1xyx+ktfX8B74=
-github.com/blacktop/ranger v1.0.3 h1:uIWlR8chK6AtNNPZz67+cwibOe8T5XnYyQfkk04ueZA=
-github.com/blacktop/ranger v1.0.3/go.mod h1:2KXlAasHzrHMkXg1+/87hT5ISdQjxlcjbmZFZD69zas=
 github.com/boombuler/barcode v1.2.0 h1:tR9VecMgZeB1WXViNr9Xz4VTEcteFY0kZ6cbTfNx6nU=
 github.com/boombuler/barcode v1.2.0/go.mod h1:paBWMcWSl3LHKBqUq+rly7CNSldXjb2rDl3JlRe0mD8=
 github.com/briandowns/spinner v1.23.2 h1:Zc6ecUnI+YzLmJniCfDNaMbW0Wid1d5+qcTq4L2FW8w=

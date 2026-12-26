@@ -3,9 +3,11 @@ package download
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net"
 	"net/http"
@@ -79,22 +81,7 @@ func TestNewRemoteZipReaderClampsTinyBlockSize(t *testing.T) {
 func readRemoteZipMemberRangeSpans(t *testing.T, blockSize int) []int64 {
 	t.Helper()
 
-	var zipData bytes.Buffer
-	zw := zip.NewWriter(&zipData)
-	w, err := zw.CreateHeader(&zip.FileHeader{
-		Name:   "payload.bin",
-		Method: zip.Store,
-	})
-	if err != nil {
-		t.Fatalf("create zip member: %v", err)
-	}
-	payload := bytes.Repeat([]byte("A"), 2*1024*1024)
-	if _, err := w.Write(payload); err != nil {
-		t.Fatalf("write zip member: %v", err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatalf("close zip: %v", err)
-	}
+	zipData := storedZip(t, bytes.Repeat([]byte("A"), 2*1024*1024))
 
 	var (
 		mu    sync.Mutex
@@ -102,7 +89,7 @@ func readRemoteZipMemberRangeSpans(t *testing.T, blockSize int) []int64 {
 	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"remote-test"`)
-		rangeSpans, err := parseRangeSpans(r.Header.Get("Range"), int64(zipData.Len()))
+		rangeSpans, err := parseRangeSpans(r.Header.Get("Range"), int64(len(zipData)))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -112,7 +99,7 @@ func readRemoteZipMemberRangeSpans(t *testing.T, blockSize int) []int64 {
 			spans = append(spans, rangeSpans...)
 			mu.Unlock()
 		}
-		http.ServeContent(w, r, "payload.zip", time.Unix(0, 0), bytes.NewReader(zipData.Bytes()))
+		http.ServeContent(w, r, "payload.zip", time.Unix(0, 0), bytes.NewReader(zipData))
 	}))
 	defer server.Close()
 
@@ -313,5 +300,139 @@ func TestNewRemoteHTTPClientReusesConnectionsOfConcurrentRequests(t *testing.T) 
 	}
 	if got := opened.Load(); got != together {
 		t.Fatalf("%d connections opened for two rounds of %d requests, want %d", got, together, together)
+	}
+}
+
+// storedZip returns a ZIP with one uncompressed member for each payload.
+func storedZip(t *testing.T, payloads ...[]byte) []byte {
+	t.Helper()
+	var data bytes.Buffer
+	zw := zip.NewWriter(&data)
+	for i, payload := range payloads {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: fmt.Sprint(i), Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return data.Bytes()
+}
+
+// numberedBytes returns size bytes that differ between blocks.
+func numberedBytes(size int) []byte {
+	data := make([]byte, 0, size+8)
+	for i := 0; len(data) < size; i++ {
+		data = binary.LittleEndian.AppendUint64(data, uint64(i))
+	}
+	return data[:size]
+}
+
+func TestNewRemoteZipReaderExtractsMembers(t *testing.T) {
+	payloads := [][]byte{[]byte("small"), numberedBytes(3*DefaultRemoteZipBlockSize + 5)}
+	// Without Accept-Ranges, Content-Type and validators on HEAD.
+	data := storedZip(t, payloads...)
+	url := serveObject(t, data, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+		} else {
+			w.Header()["Content-Type"] = nil
+			serveRange(w, r, data)
+		}
+		return true
+	})
+	zr, err := NewRemoteZipReader(url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range payloads {
+		got, err := fs.ReadFile(zr, fmt.Sprint(i))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Errorf("member %d: %d bytes, %v, want %d", i, len(got), err, len(want))
+		}
+	}
+}
+
+func TestNewRemoteZipReaderReportsReplacedObject(t *testing.T) {
+	var replaced atomic.Bool
+	data := storedZip(t, make([]byte, 4*DefaultRemoteZipBlockSize))
+	url := serveObject(t, data, func(w http.ResponseWriter, _ *http.Request) bool {
+		w.Header().Set("ETag", fmt.Sprintf(`"%t"`, replaced.Load()))
+		return false
+	})
+	zr, err := NewRemoteZipReader(url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaced.Store(true)
+	_, err = fs.ReadFile(zr, "0")
+	wantError(t, err, "changed")
+}
+
+func TestRemoteZipCacheIsBounded(t *testing.T) {
+	const blockSize = smallRemoteZipBlockSize
+	data := make([]byte, remoteZipCacheSize+4*blockSize)
+	url := serveObject(t, data, func(http.ResponseWriter, *http.Request) bool { return false })
+	r, err := newRangeReader(t.Context(), url, nil, blockSize, remoteZipCacheSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, io.NewSectionReader(r, 0, r.Size())); err != nil {
+		t.Fatal(err)
+	}
+	// The object is a multiple of the block size, so every block is full.
+	if kept := r.cache.Len() * blockSize; kept != remoteZipCacheSize {
+		t.Fatalf("cache keeps %d bytes, want %d", kept, remoteZipCacheSize)
+	}
+	before, _ := r.Stats()
+	if want := int64(len(data) / blockSize); before != want {
+		t.Fatalf("sequential read took %d requests, want %d", before, want)
+	}
+	for _, read := range []struct{ off, requests int64 }{
+		{r.Size() - 1, before}, // still cached
+		{0, before + 1},        // evicted
+	} {
+		if _, err := r.ReadAt(make([]byte, 1), read.off); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := r.Stats(); got != read.requests {
+			t.Fatalf("read at %d: %d requests in all, want %d", read.off, got, read.requests)
+		}
+	}
+}
+
+func TestRemoteReadersShareDefaultClient(t *testing.T) {
+	var opened atomic.Int64
+	data := storedZip(t, []byte("shared"))
+	server := httptest.NewUnstartedServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			http.ServeContent(w, r, "", objectTime, bytes.NewReader(data))
+		}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+	for range 3 {
+		if _, err := NewRemoteZipReader(server.URL, &RemoteConfig{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := opened.Load(); got != 1 {
+		t.Errorf("%d connections opened by three readers, want 1", got)
+	}
+	shared := sharedRemoteHTTPClient("", false)
+	if shared != sharedRemoteHTTPClient("", false) {
+		t.Error("same settings, different clients")
+	}
+	if shared == sharedRemoteHTTPClient("", true) ||
+		shared == sharedRemoteHTTPClient("http://127.0.0.1:1", false) {
+		t.Error("different settings, same client")
 	}
 }

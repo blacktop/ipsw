@@ -30,7 +30,6 @@ require (
 	github.com/blacktop/go-termimg v0.1.26
 	github.com/blacktop/lzfse-cgo v1.3.0
 	github.com/blacktop/lzss v0.1.8
-	github.com/blacktop/ranger v1.0.3
 	github.com/boombuler/barcode v1.2.0
 	github.com/briandowns/spinner v1.23.2
 	github.com/caarlos0/ctrlc v1.2.0
