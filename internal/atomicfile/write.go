@@ -13,13 +13,29 @@ import (
 // A destination symlink is replaced. Call Resolve first to write through it.
 // The callback must not close the supplied file.
 func Write(path string, perm os.FileMode, write func(*os.File) error) error {
-	return replace(osFS{}, path, perm, write)
+	return replace(osFS{}, path, perm, synced(write))
 }
 
 // WriteRoot is Write for a name inside root: the temporary file and the rename
 // are both confined to root.
 func WriteRoot(root *os.Root, name string, perm os.FileMode, write func(*os.File) error) error {
+	return replace(root, name, perm, synced(write))
+}
+
+// PublishRoot is WriteRoot without the flush to stable storage. Use it for bulk
+// output that can be produced again. An interrupted process still leaves no
+// partial file, but a power cut may leave one that is empty or incomplete.
+func PublishRoot(root *os.Root, name string, perm os.FileMode, write func(*os.File) error) error {
 	return replace(root, name, perm, write)
+}
+
+func synced(write func(*os.File) error) func(*os.File) error {
+	return func(f *os.File) error {
+		if err := write(f); err != nil {
+			return err
+		}
+		return f.Sync()
+	}
 }
 
 // filesystem is the part of *os.Root that replace needs; osFS is the same
@@ -40,7 +56,9 @@ func (osFS) OpenFile(name string, flag int, perm os.FileMode) (*os.File, error) 
 func (osFS) Remove(name string) error             { return os.Remove(name) }
 func (osFS) Rename(oldname, newname string) error { return os.Rename(oldname, newname) }
 
-func replace(fsys filesystem, path string, perm os.FileMode, write func(*os.File) error) error {
+func replace(
+	fsys filesystem, path string, perm os.FileMode, write func(*os.File) error,
+) error {
 	info, err := fsys.Lstat(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
@@ -49,32 +67,41 @@ func replace(fsys filesystem, path string, perm os.FileMode, write func(*os.File
 	if preserve {
 		perm = info.Mode().Perm()
 	}
+	return publish(fsys, path, perm, func(f *os.File) error {
+		if preserve {
+			// Restore bits masked by the umask when recreating an existing file.
+			if err := f.Chmod(perm); err != nil {
+				return err
+			}
+		}
+		return write(f)
+	})
+}
 
+func publish(
+	fsys filesystem, path string, perm os.FileMode, write func(*os.File) error,
+) error {
 	temp := filepath.Join(filepath.Dir(path), ".ipsw-"+rand.Text()+".tmp")
 	f, err := fsys.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		return err
 	}
+	renamed := false
 	defer func() {
-		_ = f.Close()
-		_ = fsys.Remove(temp)
-	}()
-	if preserve {
-		// Restore bits masked by the umask when recreating an existing file.
-		if err := f.Chmod(perm); err != nil {
-			return err
+		if !renamed {
+			_ = f.Close()
+			_ = fsys.Remove(temp)
 		}
-	}
+	}()
 	if err := write(f); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
 		return err
 	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return fsys.Rename(temp, path)
+	err = fsys.Rename(temp, path)
+	renamed = err == nil
+	return err
 }
 
 // Resolve follows destination symlinks, including links to a missing final

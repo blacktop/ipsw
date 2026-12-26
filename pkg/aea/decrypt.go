@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -558,117 +559,159 @@ func decryptClusters(ctx context.Context, r io.ReaderAt, archiveSize, offset int
 	return group.Wait()
 }
 
+// readHeader reads the header of a symmetric archive of size bytes, which must
+// have room for the rest of the prologue.
+func readHeader(r io.Reader, size int64) (Header, error) {
+	var hdr Header
+	if err := binary.Read(r, binary.LittleEndian, &hdr); err != nil {
+		return hdr, fmt.Errorf("failed to read AEA header: %w", err)
+	}
+	if string(hdr.Magic[:]) != Magic {
+		return hdr, fmt.Errorf("invalid AEA header: found '%s' expected '%s'", hdr.Magic[:], Magic)
+	}
+	if hdr.ProfileID() != SymmetricEncryption {
+		return hdr, fmt.Errorf("invalid profile: %d; expected %d", hdr.ProfileID(), SymmetricEncryption)
+	}
+	fixed := int64(binary.Size(hdr)) + 32 + int64(binary.Size(encRootHeader{}))
+	if size < fixed+int64(hdr.AuthDataLength) {
+		return hdr, fmt.Errorf("truncated AEA prologue: %w", io.ErrUnexpectedEOF)
+	}
+	return hdr, nil
+}
+
+// decryptRoot authenticates the root header, along with the auth data, and
+// decrypts it.
+func decryptRoot(
+	mainKey []byte, enc encRootHeader, authData io.Reader, authSize uint32,
+) (root RootHeader, err error) {
+	var key headerKey
+	kdf := hkdf.New(sha256.New, mainKey, nil, []byte(RootHeaderEncryptedKeyInfo))
+	if err := binary.Read(kdf, binary.LittleEndian, &key); err != nil {
+		return root, fmt.Errorf("failed to derive root header key: %w", err)
+	}
+	mac, err := getRootHeaderHMAC(key.MAC[:], enc.Data[:], enc.ClusterHmac, authData, authSize)
+	if err != nil {
+		return root, fmt.Errorf("failed to get encrypted root header HMAC: %w", err)
+	}
+	if !hmac.Equal(enc.Hmac[:], mac[:]) {
+		return root, fmt.Errorf("invalid root header HMAC: %x; expected %x", enc.Hmac, mac)
+	}
+	data, err := cryptCTR(enc.Data[:], key.Key[:], key.IV[:])
+	if err != nil {
+		return root, fmt.Errorf("failed to decrypt root header: %w", err)
+	}
+	if err := binary.Read(bytes.NewReader(data), binary.LittleEndian, &root); err != nil {
+		return root, fmt.Errorf("failed to parse root header: %w", err)
+	}
+	return root, nil
+}
+
 // readPrologue authenticates the root header of a symmetric archive. It returns
 // the main key, the root header, and the offset and expected HMAC of the first
 // cluster header.
-func readPrologue(r io.ReaderAt, size int64, symmetricKey []byte) (mainKey []byte, root RootHeader, clusterMAC HMAC, offset int64, err error) {
+func readPrologue(
+	r io.ReaderAt, size int64, symmetricKey []byte,
+) (mainKey []byte, root RootHeader, clusterMAC HMAC, offset int64, err error) {
 	f := io.NewSectionReader(r, 0, size)
-	var hdr Header
-	if err := binary.Read(f, binary.LittleEndian, &hdr); err != nil {
-		return nil, root, clusterMAC, 0, fmt.Errorf("failed to read AEA header: %v", err)
-	}
-
-	if string(hdr.Magic[:]) != Magic {
-		return nil, root, clusterMAC, 0, fmt.Errorf("invalid AEA header: found '%s' expected '%s'", string(hdr.Magic[:]), Magic)
-	}
-
-	if hdr.ProfileID() != SymmetricEncryption {
-		return nil, root, clusterMAC, 0, fmt.Errorf("invalid profile: %d; expected %d", hdr.ProfileID(), SymmetricEncryption)
-	}
-
-	authOffset := int64(binary.Size(hdr))
-	authSize := int64(hdr.AuthDataLength)
-	if size < authOffset+authSize+32+int64(binary.Size(encRootHeader{})) {
-		return nil, root, clusterMAC, 0, fmt.Errorf("truncated AEA prologue: %w", io.ErrUnexpectedEOF)
-	}
-	authData := io.NewSectionReader(r, authOffset, authSize)
-	if _, err := f.Seek(authOffset+authSize, io.SeekStart); err != nil {
-		return nil, root, clusterMAC, 0, fmt.Errorf("failed to seek past auth data: %w", err)
-	}
-
-	mainSalt := make([]byte, 32)
-	if _, err := io.ReadFull(f, mainSalt); err != nil {
-		return nil, root, clusterMAC, 0, fmt.Errorf("failed to read main salt: %v", err)
-	}
-
-	/* main key */
-	mainKey, err = deriveKey(
-		symmetricKey,
-		mainSalt,
-		binary.LittleEndian.AppendUint32(
-			[]byte(MainKeyInfo),
-			hdr.ProfileAndScryptStrength,
-		))
+	hdr, err := readHeader(f, size)
 	if err != nil {
-		return nil, root, clusterMAC, 0, fmt.Errorf("failed to derive main key: %v", err)
-	}
-
-	var encRootHdr encRootHeader
-	if err := binary.Read(f, binary.LittleEndian, &encRootHdr); err != nil {
-		return nil, root, clusterMAC, 0, fmt.Errorf("failed to read encrypted root header: %v", err)
-	}
-
-	/* root header */
-	var rootHdrKey headerKey
-	if err := binary.Read(
-		hkdf.New(sha256.New, mainKey, []byte{}, []byte(RootHeaderEncryptedKeyInfo)),
-		binary.LittleEndian,
-		&rootHdrKey,
-	); err != nil {
-		return nil, root, clusterMAC, 0, fmt.Errorf("failed to derive root header key: %v", err)
-	}
-	// verify root header HMAC
-	rhmac, err := getRootHeaderHMAC(rootHdrKey.MAC[:], encRootHdr.Data[:], encRootHdr.ClusterHmac, authData, hdr.AuthDataLength)
-	if err != nil {
-		return nil, root, clusterMAC, 0, fmt.Errorf("failed to get encrypted root header HMAC: %v", err)
-	}
-	if !hmac.Equal(encRootHdr.Hmac[:], rhmac[:]) {
-		return nil, root, clusterMAC, 0, fmt.Errorf("invalid root header HMAC: %x; expected %x", encRootHdr.Hmac, rhmac)
-	}
-	rootHdrData, err := cryptCTR(encRootHdr.Data[:], rootHdrKey.Key[:], rootHdrKey.IV[:])
-	if err != nil {
-		return nil, root, clusterMAC, 0, fmt.Errorf("failed to decrypt root header: %v", err)
-	}
-	if err := binary.Read(bytes.NewReader(rootHdrData), binary.LittleEndian, &root); err != nil {
 		return nil, root, clusterMAC, 0, err
 	}
-	offset, _ = f.Seek(0, io.SeekCurrent)
-	return mainKey, root, encRootHdr.ClusterHmac, offset, nil
+	authOffset, authSize := int64(binary.Size(hdr)), int64(hdr.AuthDataLength)
+	if _, err := f.Seek(authSize, io.SeekCurrent); err != nil {
+		return nil, root, clusterMAC, 0, fmt.Errorf("failed to seek past auth data: %w", err)
+	}
+	mainSalt := make([]byte, 32)
+	if _, err := io.ReadFull(f, mainSalt); err != nil {
+		return nil, root, clusterMAC, 0, fmt.Errorf("failed to read main salt: %w", err)
+	}
+	info := binary.LittleEndian.AppendUint32([]byte(MainKeyInfo), hdr.ProfileAndScryptStrength)
+	mainKey, err = deriveKey(symmetricKey, mainSalt, info)
+	if err != nil {
+		return nil, root, clusterMAC, 0, fmt.Errorf("failed to derive main key: %w", err)
+	}
+	var enc encRootHeader
+	if err := binary.Read(f, binary.LittleEndian, &enc); err != nil {
+		return nil, root, clusterMAC, 0, fmt.Errorf("failed to read encrypted root header: %w", err)
+	}
+	authData := io.NewSectionReader(r, authOffset, authSize)
+	root, err = decryptRoot(mainKey, enc, authData, hdr.AuthDataLength)
+	if err != nil {
+		return nil, root, clusterMAC, 0, err
+	}
+	offset = authOffset + authSize + int64(len(mainSalt)+binary.Size(enc))
+	return mainKey, root, enc.ClusterHmac, offset, nil
+}
+
+// contextReaderAt starts no read once its context is done. It drops the io.EOF
+// that an io.ReaderAt may return along with the last bytes of its source.
+type contextReaderAt struct {
+	ctx    context.Context
+	source io.ReaderAt
+}
+
+func (r contextReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := r.source.ReadAt(p, off)
+	if n == len(p) {
+		return n, nil
+	}
+	return n, err
+}
+
+// DecryptFrom writes the plaintext of the symmetric archive in the size bytes
+// of source to out, which must be empty. It authenticates every segment and the
+// padding. It writes as it goes, so after an error out may hold a part of the
+// plaintext, which the caller must discard.
+func DecryptFrom(
+	ctx context.Context, source io.ReaderAt, size int64, out *os.File, key []byte,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	source = contextReaderAt{ctx, source}
+	mainKey, root, clusterMAC, offset, err := readPrologue(source, size, key)
+	if err != nil {
+		return err
+	}
+	err = decryptClusters(ctx, source, size, offset, out, mainKey, clusterMAC, root)
+	if err != nil {
+		return fmt.Errorf("failed to decrypt clusters: %w", err)
+	}
+	info, err := out.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to get output file info: %w", err)
+	}
+	if uint64(info.Size()) != root.FileSize {
+		return fmt.Errorf("invalid file size: %d; expected %d", info.Size(), root.FileSize)
+	}
+	return ctx.Err() // the last read may have come before a cancellation
 }
 
 func decrypt(in, out string, symmetricKey []byte) (string, error) {
 	f, err := os.Open(in)
 	if err != nil {
-		return "", fmt.Errorf("decrypt: failed to open AEA file: %v", err)
+		return "", fmt.Errorf("decrypt: failed to open AEA file: %w", err)
 	}
 	defer f.Close()
-	finfo, err := f.Stat()
+	info, err := f.Stat()
 	if err != nil {
 		return "", fmt.Errorf("failed to get input file info: %w", err)
 	}
-	mainKey, rootHdr, clusterMAC, offset, err := readPrologue(f, finfo.Size(), symmetricKey)
-	if err != nil {
+	// Try the key first: a wrong one must not empty an existing output.
+	if _, _, _, _, err := readPrologue(f, info.Size(), symmetricKey); err != nil {
 		return "", err
 	}
-
 	of, err := os.Create(out)
 	if err != nil {
-		return "", fmt.Errorf("failed to create output file: %v", err)
+		return "", fmt.Errorf("failed to create output file: %w", err)
 	}
-	defer of.Close()
-
-	if err := decryptClusters(context.Background(), f, finfo.Size(), offset, of, mainKey, clusterMAC, rootHdr); err != nil {
-		return "", fmt.Errorf("failed to decrypt clusters: %v", err)
+	err = DecryptFrom(context.Background(), f, info.Size(), of, symmetricKey)
+	if err := errors.Join(err, of.Close()); err != nil {
+		return "", err
 	}
-
-	finfo, err = of.Stat()
-	if err != nil {
-		return "", fmt.Errorf("failed to get output file info: %v", err)
-	}
-	if int(finfo.Size()) != int(rootHdr.FileSize) {
-		return "", fmt.Errorf("invalid file size: %d; expected %d", finfo.Size(), rootHdr.FileSize)
-	}
-
 	return out, nil
 }
 

@@ -279,7 +279,7 @@ func publishDscFile(
 	if mode == 0 {
 		mode = 0o644
 	}
-	return atomicfile.WriteRoot(root, file.name, mode, func(out *os.File) error {
+	return atomicfile.PublishRoot(root, file.name, mode, func(out *os.File) error {
 		return splitDscFile(ctx, file, out, ranges)
 	})
 }

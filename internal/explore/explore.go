@@ -457,8 +457,8 @@ func WriteFile(root *os.Root, name string, perm fs.FileMode, size int64, in io.R
 	if perm == 0 {
 		perm = 0644
 	}
-	return atomicfile.WriteRoot(root, name, perm, func(output *os.File) error {
-		// WriteRoot applies the umask to a new file and keeps the bits of an
+	return atomicfile.PublishRoot(root, name, perm, func(output *os.File) error {
+		// PublishRoot applies the umask to a new file and keeps the bits of an
 		// existing one; the image's bits win in both cases.
 		if err := output.Chmod(perm); err != nil {
 			return err

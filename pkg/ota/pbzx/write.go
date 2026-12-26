@@ -1,51 +1,36 @@
 package pbzx
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"io"
 )
 
-func write(ctx context.Context, writeCh <-chan _Chunk, dst io.Writer) error {
+// write puts the chunks in order. Only when a chunk is written does it give up
+// its buffer and its slot, so slots also bound the chunks that wait here.
+func (p *pipeline) write(ctx context.Context, dst io.Writer) error {
+	pending := make(map[int]*[]byte)
 	next := 0
-	write := func(c _Chunk) error {
-		if _, err := dst.Write(c.data); err != nil {
-			return fmt.Errorf("write error: %w", err)
-		}
-		next += 1
-		return nil
-	}
-
-	h := make(_Heap, 0, 4)
 	for {
-		var chunk _Chunk
+		var c chunk
 		var ok bool
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case chunk, ok = <-writeCh:
+		case c, ok = <-p.decoded:
 		}
 		if !ok {
-			if len(h) == 0 {
-				return nil
-			} else {
-				return io.ErrUnexpectedEOF
-			}
+			return nil
 		}
-		if chunk.idx == next {
-			if err := write(chunk); err != nil {
-				return err
+		pending[c.idx] = c.data
+		for data := pending[next]; data != nil; data = pending[next] {
+			if _, err := dst.Write(*data); err != nil {
+				return fmt.Errorf("write error: %w", err)
 			}
-
-			// drain existing chunks
-			for len(h) > 0 && h[0].idx == next {
-				if err := write(heap.Pop(&h).(_Chunk)); err != nil {
-					return err
-				}
-			}
-		} else {
-			heap.Push(&h, chunk)
+			delete(pending, next)
+			next++
+			p.outputs.Put(data)
+			<-p.slots
 		}
 	}
 }

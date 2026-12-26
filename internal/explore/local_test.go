@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -493,6 +494,77 @@ func TestLocalImageUnpackFailures(t *testing.T) {
 	if _, err := archive.Image("image.dmg"); !errors.Is(err, context.Canceled) {
 		t.Errorf("image after cancellation: %v", err)
 	}
+}
+
+// sourceFunc is an image source that a test controls.
+type sourceFunc func([]byte, int64) (int, error)
+
+func (f sourceFunc) ReadAt(p []byte, off int64) (int, error) { return f(p, off) }
+
+// openAEA opens an encrypted image of several segments. It returns the image's
+// plaintext and its size in the archive.
+func openAEA(t *testing.T, ctx context.Context) (image *LocalImage, data []byte, size int64) {
+	t.Helper()
+	key := bytes.Repeat([]byte{5}, 32)
+	data = make([]byte, 5<<20+17)
+	rand.New(rand.NewSource(1)).Read(data)
+	sealed := sealAEA(t, data, key, key)
+	name := localIPSW(t, localMember{"image.dmg.aea", zip.Store, sealed})
+	archive, err := OpenLocalIPSW(ctx, name, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = archive.Close() })
+	image, err = archive.Image("image.dmg.aea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return image, data, int64(len(sealed))
+}
+
+func TestLocalImageUnpackAEA(t *testing.T) {
+	image, data, _ := openAEA(t, t.Context())
+	got, err := image.Unpack(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read, err := os.ReadFile(got); err != nil || !bytes.Equal(read, data) {
+		t.Fatalf("unpacked %d other bytes, %v", len(read), err)
+	}
+}
+
+// TestLocalImageUnpackAEAFailures checks that a failure leaves no part of the
+// image under its name.
+func TestLocalImageUnpackAEAFailures(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	image, _, size := openAEA(t, ctx)
+	source, half := image.source, size/2
+	wantFailure := func(want string) {
+		t.Helper()
+		dir := t.TempDir()
+		if _, err := image.Unpack(dir); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("unpacked with %v, want %s", err, want)
+		}
+		if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
+			t.Errorf("%s: left %v, %v", want, left, err)
+		}
+	}
+	image.source = sourceFunc(func(p []byte, off int64) (int, error) {
+		n, err := source.ReadAt(p, off)
+		if off > half && n > 0 {
+			p[0] ^= 1
+		}
+		return n, err
+	})
+	wantFailure("the image may be damaged")
+	image.source = sourceFunc(func(p []byte, off int64) (int, error) {
+		if off > half {
+			cancel()
+		}
+		return source.ReadAt(p, off)
+	})
+	wantFailure(context.Canceled.Error())
 }
 
 func TestLocalUnpackCanceled(t *testing.T) {

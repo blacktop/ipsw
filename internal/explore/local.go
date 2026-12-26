@@ -251,30 +251,27 @@ func (m *LocalImage) unpackTo(name string) error {
 	if m.key == nil && m.unpacked != "" && os.Link(m.unpacked, name) == nil {
 		return nil
 	}
-	in, err := m.plain()
-	if err != nil {
-		return err
-	}
 	out, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, copyReader{ctx: m.ctx, Reader: in})
-	return errors.Join(err, out.Close())
+	if err := errors.Join(m.writePlain(out), out.Close()); err != nil {
+		return errors.Join(err, os.Remove(name))
+	}
+	return nil
 }
 
-// plain reads the whole image and verifies it: AEA authenticates its content,
-// any other image has the checksum of the archive.
-func (m *LocalImage) plain() (io.Reader, error) {
-	if m.key == nil {
-		in := io.NewSectionReader(m.source, 0, m.size)
-		return &checksumReader{in: in, hash: crc32.NewIEEE(), want: m.checksum}, nil
+// writePlain writes the whole image to out and verifies it: AEA authenticates
+// its content, any other image has the checksum of the archive.
+func (m *LocalImage) writePlain(out *os.File) error {
+	if m.key != nil {
+		return aea.DecryptFrom(m.ctx, m.source, m.size, out, m.key)
 	}
-	reader, err := aea.NewReader(m.source, m.size, m.key)
-	if err != nil {
-		return nil, err
+	in := &checksumReader{
+		in: io.NewSectionReader(m.source, 0, m.size), hash: crc32.NewIEEE(), want: m.checksum,
 	}
-	return io.NewSectionReader(reader, 0, reader.Size()), nil
+	_, err := io.Copy(out, copyReader{ctx: m.ctx, Reader: in})
+	return err
 }
 
 // Open opens a handle of its own on the image's file system. The error wraps
