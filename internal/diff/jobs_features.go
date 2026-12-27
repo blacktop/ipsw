@@ -28,7 +28,10 @@ type featuresJob struct {
 	hydrated map[string]*PlistDiff
 }
 
-var _ CacheableTask = (*featuresJob)(nil)
+var (
+	_ CacheableTask  = (*featuresJob)(nil)
+	_ VolumeTreeTask = (*featuresJob)(nil)
+)
 
 func newFeaturesJob(d *Diff) *featuresJob {
 	return &featuresJob{
@@ -49,6 +52,10 @@ func (j *featuresJob) Needs(typ string) bool {
 }
 
 func (j *featuresJob) ProcessVolume(typ, oldRoot, newRoot string) error {
+	return j.ProcessTrees(typ, volumeTree{root: oldRoot}, volumeTree{root: newRoot})
+}
+
+func (j *featuresJob) ProcessTrees(typ string, before, after volumeTree) error {
 	label := volumeLabel(typ)
 	trackVolumeOnce(&j.volumes, label)
 	if j.prevByVolume[label] == nil {
@@ -57,20 +64,17 @@ func (j *featuresJob) ProcessVolume(typ, oldRoot, newRoot string) error {
 	if j.nextByVolume[label] == nil {
 		j.nextByVolume[label] = make(map[string]string)
 	}
-	if err := scanFeaturePlists(oldRoot, j.prevByVolume[label]); err != nil {
+	if err := scanFeaturePlists(before, j.prevByVolume[label]); err != nil {
 		return err
 	}
-	return scanFeaturePlists(newRoot, j.nextByVolume[label])
+	return scanFeaturePlists(after, j.nextByVolume[label])
 }
 
-func scanFeaturePlists(root string, out map[string]string) error {
-	if root == "" {
-		return nil
-	}
-	return search.ForEachPlistInMount(root, "/System/Library/FeatureFlags",
-		func(path, content string) error {
-			return recordFeaturePlist(out, path, content)
-		})
+func scanFeaturePlists(tree volumeTree, out map[string]string) error {
+	record := func(path, content string) error { return recordFeaturePlist(out, path, content) }
+	return tree.walk(func(path string) error {
+		return search.HandlePlistInMount(tree.root, "/System/Library/FeatureFlags", path, record)
+	})
 }
 
 // Preserve source XML verbatim. Other encodings need stable text for Git,

@@ -98,6 +98,15 @@ type MountTask interface {
 	Finalize() error
 }
 
+// VolumeTreeTask is optionally implemented by [MountTask]s that select files by
+// path. The orchestrator lists each root once and hands the same listing to all
+// of them through ProcessTrees, in place of ProcessVolume.
+type VolumeTreeTask interface {
+	MountTask
+	// ProcessTrees is ProcessVolume for roots that may already be listed.
+	ProcessTrees(typ string, before, after volumeTree) error
+}
+
 // MachoWalkTask is a mount-scoped Task that participates in the shared
 // per-volume Mach-O walk. The orchestrator collects handlers from every
 // active task and feeds each Mach-O to all of them before moving on.

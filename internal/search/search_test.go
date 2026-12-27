@@ -110,6 +110,16 @@ func TestForEachMachoSlicesStrictMetalUniversal(t *testing.T) {
 	}
 }
 
+// withMachoSlicesStrict reads one file as a strict scan of its folder does.
+func withMachoSlicesStrict(path string, handler func([]*macho.File) error) error {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return withMachoSlicesInRoot(root, path, handler)
+}
+
 func TestForEachMachoSlicesStrictFailures(t *testing.T) {
 	visit := func(string, []*macho.File) error { return errors.New("unexpected Mach-O") }
 	missing := filepath.Join(t.TempDir(), "missing")
@@ -412,7 +422,7 @@ func TestHandlePlistInMount(t *testing.T) {
 	mustWrite(t, plist, "<plist/>")
 
 	var gotKey, gotData string
-	if err := handlePlistInMount(root, dir, plist, func(k, d string) error {
+	if err := HandlePlistInMount(root, dir, plist, func(k, d string) error {
 		gotKey, gotData = k, d
 		return nil
 	}); err != nil {
@@ -423,7 +433,8 @@ func TestHandlePlistInMount(t *testing.T) {
 	}
 
 	called := false
-	if err := handlePlistInMount(root, dir, filepath.Join(root, dir, "ignore.txt"), func(string, string) error {
+	ignored := filepath.Join(root, dir, "ignore.txt")
+	if err := HandlePlistInMount(root, dir, ignored, func(string, string) error {
 		called = true
 		return nil
 	}); err != nil {

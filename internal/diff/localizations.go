@@ -56,8 +56,10 @@ func (d *Diff) parseLocalizations() error {
 	nextByVolume := make(map[string]map[string]string)
 	names := unionMountNames(oldMounts, newMounts)
 	for _, name := range names {
-		prev, next, err := collectLocalizationPair(name, oldMounts[name].MountPath,
-			newMounts[name].MountPath, d.localizationDevice())
+		prev, next, err := collectLocalizationPair(name,
+			volumeTree{root: oldMounts[name].MountPath},
+			volumeTree{root: newMounts[name].MountPath},
+			d.localizationDevice())
 		if err != nil {
 			return err
 		}
@@ -110,41 +112,45 @@ func (d *Diff) localizationDevice() string {
 
 // Pair paths while both roots are mounted. Only one decoded table pair needs
 // to be resident at a time, even when a volume contains many English variants.
-func collectLocalizationPair(label, oldRoot, newRoot, device string) (
+func collectLocalizationPair(label string, before, after volumeTree, device string) (
 	map[string]string, map[string]string, error,
 ) {
-	type pair struct{ old, new string }
-	paths := make(map[string]pair)
-	for side, root := range []string{oldRoot, newRoot} {
-		if root == "" {
-			continue
-		}
-		err := walkFolderFiles(root, func(rel, path string) error {
-			if !isLocalizedResourcePath(path) || !isUSEnglishLocalizedResourcePath(path) {
-				return nil
-			}
-			key := filepath.ToSlash(filepath.Join(label, rel))
-			p := paths[key]
-			if side == 0 {
-				p.old = path
-			} else {
-				p.new = path
-			}
-			paths[key] = p
-			return nil
-		})
-		if err != nil {
-			return nil, nil, fmt.Errorf("scan %s localizations: %w", label, err)
-		}
+	oldPaths, err := localizedResourcePaths(label, before)
+	if err != nil {
+		return nil, nil, err
+	}
+	newPaths, err := localizedResourcePaths(label, after)
+	if err != nil {
+		return nil, nil, err
 	}
 	prev, next := make(map[string]string), make(map[string]string)
-	for key, pair := range paths {
-		old := readLocalizedVariants(pair.old)
-		newer := readLocalizedVariants(pair.new)
+	for key, path := range oldPaths {
+		old, newer := readLocalizedVariants(path), readLocalizedVariants(newPaths[key])
 		old.selectInto(prev, key, newer, device)
 		newer.selectInto(next, key, old, device)
 	}
+	for key, path := range newPaths {
+		if _, paired := oldPaths[key]; !paired {
+			readLocalizedVariants(path).selectInto(next, key, nil, device)
+		}
+	}
 	return prev, next, nil
+}
+
+// localizedResourcePaths maps the report key of each US English resource in
+// tree to its path.
+func localizedResourcePaths(label string, tree volumeTree) (map[string]string, error) {
+	paths := make(map[string]string)
+	err := tree.walk(func(path string) error {
+		if isLocalizedResourcePath(path) && isUSEnglishLocalizedResourcePath(path) {
+			paths[filepath.ToSlash(filepath.Join(label, relativeToRoot(tree.root, path)))] = path
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("scan %s localizations: %w", label, err)
+	}
+	return paths, nil
 }
 
 func isLocalizedResourcePath(path string) bool {

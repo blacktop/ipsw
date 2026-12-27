@@ -877,14 +877,11 @@ func parseOTAIBoot(ctx *Context) (*iboot.IBoot, error) {
 }
 
 // diffFirmwaresFromOTA extracts im4p firmware files from both
-// OTA handles and generates a firmware MachO diff.
+// OTA handles and generates a firmware MachO diff. Only the old side is held;
+// each new firmware is compared as it arrives.
 func diffFirmwaresFromOTA(
 	oldCtx, newCtx *Context, conf *mcmd.DiffConfig,
 ) (*mcmd.MachoDiff, error) {
-	diff := &mcmd.MachoDiff{
-		Updated: make(map[string]string),
-	}
-
 	prev := make(map[string]*mcmd.DiffInfo)
 	if err := forEachOTAFirmware(oldCtx.otaFile, func(
 		name string, m *macho.File,
@@ -897,22 +894,51 @@ func diffFirmwaresFromOTA(
 		)
 	}
 
-	next := make(map[string]*mcmd.DiffInfo)
+	updated := make(map[string]string)
+	seen := make(map[string]struct{})
 	if err := forEachOTAFirmware(newCtx.otaFile, func(
 		name string, m *macho.File,
 	) error {
-		next[name] = mcmd.GenerateDiffInfo(m, conf)
-		return nil
+		seen[name] = struct{}{}
+		old, ok := prev[name]
+		if !ok {
+			return nil
+		}
+		return recordUpdatedMacho(updated, name, old, mcmd.GenerateDiffInfo(m, conf), conf)
 	}); err != nil {
 		return nil, fmt.Errorf(
 			"failed to parse firmwares in 'New' OTA: %w", err,
 		)
 	}
 
-	if err := diff.Generate(prev, next, conf); err != nil {
-		return nil, err
+	oldNames, newNames := slices.Collect(maps.Keys(prev)), slices.Collect(maps.Keys(seen))
+	diff := &mcmd.MachoDiff{
+		New:     utils.Difference(newNames, oldNames),
+		Removed: utils.Difference(oldNames, newNames),
+		Updated: updated,
 	}
+	slices.Sort(diff.New)
+	slices.Sort(diff.Removed)
 	return diff, nil
+}
+
+// recordUpdatedMacho sets the entry of name to the difference between old and
+// newer. When an OTA holds several Mach-Os of one name, the last one counts.
+func recordUpdatedMacho(
+	updated map[string]string, name string, old, newer *mcmd.DiffInfo, conf *mcmd.DiffConfig,
+) error {
+	delete(updated, name)
+	if newer.Equivalent(*old, conf) {
+		return nil
+	}
+	formatted, err := mcmd.FormatUpdatedDiff(old, newer, conf)
+	if err != nil {
+		return err
+	}
+	if formatted != "" {
+		updated[name] = formatted
+	}
+	return nil
 }
 
 // otaFirmwareKey names a firmware Mach-O by its containing OTA member. A full
@@ -1070,44 +1096,72 @@ func collectFeatureFlagsFromMount(mountPath, volumeLabel string, out map[string]
 	return nil
 }
 
-// launchdConfigFromRoots finds and parses launchd from one of the
-// provided filesystem roots, preferring /sbin/launchd when present.
+// launchdConfigFromRoots is launchdConfigFromTrees for roots that were not
+// listed yet.
 func launchdConfigFromRoots(roots []string) (string, error) {
-	var candidates []string
-	for _, root := range roots {
-		if root == "" {
-			continue
-		}
-		if _, err := os.Stat(root); err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return "", fmt.Errorf("failed to stat launchd search root %s: %w", root, err)
-		}
-		if err := walkFolderFiles(root, func(_ string, path string) error {
-			if filepath.Base(path) == "launchd" {
-				candidates = append(candidates, path)
-			}
-			return nil
-		}); err != nil {
-			return "", fmt.Errorf("failed to walk launchd search root %s: %w", root, err)
-		}
+	trees := make([]volumeTree, len(roots))
+	for i, root := range roots {
+		trees[i].root = root
 	}
+	return launchdConfigFromTrees(trees...)
+}
 
+// launchdConfigFromTrees finds and parses launchd from one of the
+// provided filesystem roots, preferring /sbin/launchd when present.
+func launchdConfigFromTrees(trees ...volumeTree) (string, error) {
+	var candidates []string
+	for _, tree := range trees {
+		found, err := findLaunchd(tree)
+		if err != nil {
+			return "", err
+		}
+		candidates = append(candidates, found...)
+	}
 	if len(candidates) == 0 {
 		return "", fmt.Errorf("launchd not found under any OTA source root")
 	}
+	return readLaunchdConfig(slices.MinFunc(candidates, compareLaunchdPaths))
+}
 
-	sort.Slice(candidates, func(i, j int) bool {
-		iPreferred := strings.HasSuffix(candidates[i], filepath.Join("sbin", "launchd"))
-		jPreferred := strings.HasSuffix(candidates[j], filepath.Join("sbin", "launchd"))
-		if iPreferred != jPreferred {
-			return iPreferred
+// findLaunchd returns the files named launchd in tree. A root that does not
+// exist has none.
+func findLaunchd(tree volumeTree) ([]string, error) {
+	if tree.root == "" {
+		return nil, nil
+	}
+	if _, err := os.Stat(tree.root); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
 		}
-		return candidates[i] < candidates[j]
-	})
+		return nil, fmt.Errorf("failed to stat launchd search root %s: %w", tree.root, err)
+	}
+	var found []string
+	if err := tree.walk(func(path string) error {
+		if filepath.Base(path) == "launchd" {
+			found = append(found, path)
+		}
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("failed to walk launchd search root %s: %w", tree.root, err)
+	}
+	return found, nil
+}
 
-	launchdPath := candidates[0]
+// compareLaunchdPaths orders paths ending in sbin/launchd first, then by name.
+func compareLaunchdPaths(a, b string) int {
+	preferred := filepath.Join("sbin", "launchd")
+	aPreferred, bPreferred := strings.HasSuffix(a, preferred), strings.HasSuffix(b, preferred)
+	switch {
+	case aPreferred == bPreferred:
+		return strings.Compare(a, b)
+	case aPreferred:
+		return -1
+	default:
+		return 1
+	}
+}
+
+func readLaunchdConfig(launchdPath string) (string, error) {
 	m, err := macho.Open(launchdPath)
 	if err != nil {
 		fat, ferr := macho.OpenFat(launchdPath)

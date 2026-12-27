@@ -1,12 +1,14 @@
 package diff
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/apex/log"
 	"github.com/blacktop/ipsw/internal/diff/storage"
@@ -78,9 +80,9 @@ func (d *Diff) acquireStore() (storage.Store, func()) {
 //  1. Filters jobs to those that need the volume.
 //  2. Skips when no job wants it or neither side resolves it.
 //  3. Skips when the per-volume short-circuit reports the digests match.
-//  4. Mounts both sides, fans MachoWalkTasks out via a single shared
-//     [search.ForEachMachoInMountMulti] per side, then runs the
-//     remaining MountTasks sequentially.
+//  4. Mounts both sides at once, fans MachoWalkTasks out via a single
+//     shared [search.ForEachMachoInMountMulti] per side, then runs the
+//     remaining MountTasks sequentially on one shared listing per side.
 //  5. Releases the volume pair (release fires even on scan error).
 //
 // After the loop, Finalize is called on every job (whether it processed any
@@ -112,24 +114,18 @@ func runVolumeJobsAcrossSessions(
 	lc := newCacheLifecycle(oldInfo, newInfo, jobs, store)
 
 	for _, typ := range ipswVolumeOrderMachos {
-		active := filterJobsByVolume(jobs, typ)
-		active = lc.excludeHydrated(active)
+		active := lc.excludeHydrated(filterJobsByVolume(jobs, typ))
+		// Metadata of a volume that no job reads is not looked at.
 		if len(active) == 0 {
 			continue
 		}
-
-		oldPresent := volumeResolves(oldInfo, typ)
-		newPresent := volumeResolves(newInfo, typ)
-		if !oldPresent && !newPresent {
+		before := volumeSide{"Old", volumeResolves(oldInfo, typ), oldSession}
+		after := volumeSide{"New", volumeResolves(newInfo, typ), newSession}
+		if skipVolumePair(typ, before, after, volumeUnchanged) {
 			continue
 		}
 
-		if volumeUnchanged != nil && volumeUnchanged(typ) {
-			utils.Indent(log.Info, 2)(fmt.Sprintf("Skipping %s volume (DMG digest unchanged)", volumeLabel(typ)))
-			continue
-		}
-
-		errs, errored := processVolumePair(typ, oldPresent, newPresent, oldSession, newSession, active)
+		errs, errored := processVolumePair(typ, before, after, active)
 		lc.markErrored(errored)
 		maps.Copy(failed, errored)
 		if errs != nil {
@@ -137,19 +133,7 @@ func runVolumeJobsAcrossSessions(
 		}
 	}
 
-	// Finalize runs for EVERY task, hydrated or not. A freshly-walked task
-	// folds its per-volume scan state here; a hydrated task takes its
-	// Finalize hydrate-branch and publishes the cached result to the Diff
-	// (e.g. machosJob.Finalize sets j.d.Machos = j.hydrated). Skipping
-	// Finalize for hydrated tasks would leave their Diff field at the zero
-	// value, serving empty output on every cache hit.
-	for _, job := range jobs {
-		if err := finalizeTask(job); err != nil {
-			lc.markErrored(map[string]bool{job.Name(): true})
-			failed[job.Name()] = true
-			log.WithError(err).Errorf("failed to finalize %s job", job.Name())
-		}
-	}
+	finalizeTasks(jobs, lc, failed)
 
 	// Persist freshly-walked cacheable tasks and stamp their completion
 	// sentinel. Hydrated tasks already have their rows and completion sentinel
@@ -160,6 +144,36 @@ func runVolumeJobsAcrossSessions(
 		return nil
 	}
 	return &failedTasksError{tasks: slices.Sorted(maps.Keys(failed))}
+}
+
+// skipVolumePair reports whether neither side has the volume or both have the
+// same one.
+func skipVolumePair(typ string, before, after volumeSide, unchanged func(typ string) bool) bool {
+	if !before.present && !after.present {
+		return true
+	}
+	if unchanged == nil || !unchanged(typ) {
+		return false
+	}
+	utils.Indent(log.Info, 2)(
+		fmt.Sprintf("Skipping %s volume (DMG digest unchanged)", volumeLabel(typ)))
+	return true
+}
+
+// finalizeTasks runs Finalize for EVERY task, hydrated or not. A freshly-walked
+// task folds its per-volume scan state here; a hydrated task takes its Finalize
+// hydrate-branch and publishes the cached result to the Diff (e.g.
+// machosJob.Finalize sets j.d.Machos = j.hydrated). Skipping Finalize for
+// hydrated tasks would leave their Diff field at the zero value, serving empty
+// output on every cache hit.
+func finalizeTasks(jobs []Task, lc *cacheLifecycle, failed map[string]bool) {
+	for _, job := range jobs {
+		if err := finalizeTask(job); err != nil {
+			lc.markErrored(map[string]bool{job.Name(): true})
+			failed[job.Name()] = true
+			log.WithError(err).Errorf("failed to finalize %s job", job.Name())
+		}
+	}
 }
 
 // setupTasks runs each task's setup hook and returns only the tasks that
@@ -217,71 +231,100 @@ func taskNeedsVolume(t Task, typ string) bool {
 	return false
 }
 
+// volumeSide is one input of a volume pair.
+type volumeSide struct {
+	name    string // "Old" or "New"
+	present bool   // the IPSW metadata resolves the volume
+	session ipswVolumeFileSession
+}
+
+// mount returns the root of typ, or "" when this side lacks the volume.
+func (s volumeSide) mount(typ string) (string, error) {
+	if !s.present {
+		return "", nil
+	}
+	if s.session == nil {
+		return "", fmt.Errorf("%s IPSW mount session is not initialized", s.name)
+	}
+	root, err := s.session.Root(typ)
+	if err != nil {
+		return "", fmt.Errorf("failed to mount %s %s volume: %w", s.name, typ, err)
+	}
+	return root, nil
+}
+
+// mountFallback asks the session to resolve a volume this side lacks:
+// mount.Session.Root("sys") falls back to the filesystem DMG on pre-cryptex
+// IPSWs. A failure is only logged; the requesting task errors downstream on the
+// empty root.
+func (s volumeSide) mountFallback(typ string) string {
+	if s.present || s.session == nil {
+		return ""
+	}
+	root, err := s.session.Root(typ)
+	if err != nil {
+		log.WithError(err).Warnf("failed to mount %s %s fallback volume", s.name, typ)
+		return ""
+	}
+	return root
+}
+
+func (s volumeSide) release(typ string) error {
+	if s.session == nil {
+		return nil
+	}
+	if err := s.session.Release(typ); err != nil {
+		return fmt.Errorf("failed to release %s %s volume: %w", s.name, typ, err)
+	}
+	return nil
+}
+
+// runPair runs both funcs at once and returns when both are done.
+func runPair(before, after func()) {
+	var group sync.WaitGroup
+	group.Go(before)
+	group.Go(after)
+	group.Wait()
+}
+
+// mountVolumePair mounts typ on both sides at once. It waits for both, so when
+// one side fails the other is not left half-mounted and can be released. The
+// fallback roots are mounted only when both sides are fine.
+func mountVolumePair(typ string, before, after volumeSide, fallback bool) (volumeRoots, error) {
+	var roots volumeRoots
+	var oldErr, newErr error
+	runPair(
+		func() { roots.old, oldErr = before.mount(typ) },
+		func() { roots.new, newErr = after.mount(typ) },
+	)
+	err := errors.Join(oldErr, newErr)
+	if err == nil && fallback {
+		runPair(
+			func() { roots.oldFallback = before.mountFallback(typ) },
+			func() { roots.newFallback = after.mountFallback(typ) },
+		)
+	}
+	return roots, err
+}
+
 // processVolumePair mounts the requested volume on both sides, runs the
 // MachoWalkTask fan-out plus any remaining MountTasks, then releases the
-// pair. Release fires even when a task errors so we never leak a mount.
+// pair. Release fires even when a mount or task errors so we never leak a
+// mount, and it covers fallback mounts too.
 //
 // The returned errored set names the tasks whose work for this volume failed
 // (mount, scan, or per-volume hook). The orchestrator uses it to keep those
 // tasks from being marked complete in the cache. A mount failure poisons
 // every active task for the volume because none of them saw the data.
 func processVolumePair(
-	typ string,
-	oldPresent, newPresent bool,
-	oldSession, newSession ipswVolumeFileSession,
-	jobs []Task,
+	typ string, before, after volumeSide, jobs []Task,
 ) (error, map[string]bool) {
 	utils.Indent(log.Info, 2)(fmt.Sprintf("Scanning %s volume", volumeLabel(typ)))
 
 	errored := make(map[string]bool)
-
-	var roots volumeRoots
-	var mountErrs []error
-	if oldPresent {
-		if oldSession == nil {
-			mountErrs = append(mountErrs, fmt.Errorf("Old IPSW mount session is not initialized"))
-		} else if r, err := oldSession.Root(typ); err != nil {
-			mountErrs = append(mountErrs, fmt.Errorf("failed to mount Old %s volume: %w", typ, err))
-		} else {
-			roots.old = r
-		}
-	}
-	if newPresent {
-		if newSession == nil {
-			mountErrs = append(mountErrs, fmt.Errorf("New IPSW mount session is not initialized"))
-		} else if r, err := newSession.Root(typ); err != nil {
-			mountErrs = append(mountErrs, fmt.Errorf("failed to mount New %s volume: %w", typ, err))
-		} else {
-			roots.new = r
-		}
-	}
-
-	// Session-fallback mounts for absent sides: when an active
-	// SessionFallbackTask wants this volume, ask the session to resolve the
-	// missing side itself (mount.Session.Root("sys") falls back to the
-	// filesystem DMG on pre-cryptex IPSWs). The fallback root is handed only
-	// to tasks that asked for it; a fallback mount failure is logged and the
-	// requesting task errors downstream on the empty root. releaseVolumePair
-	// releases typ on both sessions, covering these mounts too.
-	if len(mountErrs) == 0 && sessionFallbackWanted(jobs, typ) {
-		if !oldPresent && oldSession != nil {
-			if r, err := oldSession.Root(typ); err != nil {
-				log.WithError(err).Warnf("failed to mount Old %s fallback volume", typ)
-			} else {
-				roots.oldFallback = r
-			}
-		}
-		if !newPresent && newSession != nil {
-			if r, err := newSession.Root(typ); err != nil {
-				log.WithError(err).Warnf("failed to mount New %s fallback volume", typ)
-			} else {
-				roots.newFallback = r
-			}
-		}
-	}
-
 	var scanErrs []error
-	if len(mountErrs) == 0 {
+	roots, mountErr := mountVolumePair(typ, before, after, sessionFallbackWanted(jobs, typ))
+	if mountErr == nil {
 		scanErrs = runVolumeTasks(typ, roots, jobs)
 		for _, err := range scanErrs {
 			if name, ok := taskNameFromError(err); ok {
@@ -295,9 +338,9 @@ func processVolumePair(
 		}
 	}
 
-	releaseErr := releaseVolumePair(typ, oldSession, newSession)
+	releaseErr := errors.Join(before.release(typ), after.release(typ))
 
-	return errors.Join(errors.Join(mountErrs...), errors.Join(scanErrs...), releaseErr), errored
+	return errors.Join(mountErr, errors.Join(scanErrs...), releaseErr), errored
 }
 
 // volumeRoots carries the mounted roots for one volume pass. old/new are the
@@ -323,13 +366,8 @@ func sessionFallbackWanted(jobs []Task, typ string) bool {
 
 // runVolumeTasks dispatches MachoWalkTasks via a single shared Mach-O walk
 // per side, then runs any remaining MountTasks sequentially. A task that
-// implements both interfaces is treated as a MachoWalkTask. Tasks that
-// fail during the shared walk are disabled across both sides of the
-// current volume so the new-side closure never sees a half-populated
-// old-side state.
+// implements both interfaces is treated as a MachoWalkTask.
 func runVolumeTasks(typ string, roots volumeRoots, jobs []Task) []error {
-	var errs []error
-
 	// Resolve every mount root to its filesystem root (<mount>/root on
 	// APFS-FUSE) once so the Mach-O walk and every MountTask key their entries
 	// against the same path. Without it, MountTasks surface a spurious
@@ -342,103 +380,163 @@ func runVolumeTasks(typ string, roots volumeRoots, jobs []Task) []error {
 	for _, j := range jobs {
 		if mw, ok := j.(MachoWalkTask); ok {
 			machoTasks = append(machoTasks, mw)
-			continue
-		}
-		if mt, ok := j.(MountTask); ok {
+		} else if mt, ok := j.(MountTask); ok {
 			mountTasks = append(mountTasks, mt)
-			continue
+		} else {
+			log.Warnf("%s job is neither MachoWalkTask nor MountTask; skipping", j.Name())
 		}
-		log.Warnf("%s job is neither MachoWalkTask nor MountTask; skipping", j.Name())
 	}
+	errs := runMachoWalkTasks(typ, roots, machoTasks)
+	return append(errs, runMountTasks(typ, roots, mountTasks)...)
+}
 
-	// Track which MachoWalkTasks are disabled for this volume. A disable
-	// from the old-side walk also suppresses the new-side handler and the
-	// EndVolume hook to avoid mixing partial state.
-	disabled := make(map[string]bool, len(machoTasks))
-	machoByName := make(map[string]MachoWalkTask, len(machoTasks))
-	for _, mw := range machoTasks {
-		machoByName[mw.Name()] = mw
-	}
+// machoVolumeWalk is the shared Mach-O walk of one volume pair. A task that
+// fails is disabled for the rest of the volume, both sides and EndVolume
+// included, so it never mixes in a half-populated old side.
+type machoVolumeWalk struct {
+	typ      string
+	tasks    []MachoWalkTask
+	disabled map[string]bool
+	errs     []error
+}
 
-	for _, mw := range machoTasks {
+// runMachoWalkTasks walks each present root once for all tasks. Each returned
+// error starts with the name of the task it belongs to.
+func runMachoWalkTasks(typ string, roots volumeRoots, tasks []MachoWalkTask) []error {
+	w := &machoVolumeWalk{typ: typ, tasks: tasks, disabled: make(map[string]bool, len(tasks))}
+	for _, mw := range tasks {
 		if err := mw.BeginVolume(typ); err != nil {
-			disabled[mw.Name()] = true
-			abortMachoVolume(mw, typ)
-			errs = append(errs, fmt.Errorf("%s: BeginVolume(%s): %w", mw.Name(), typ, err))
+			w.disable(mw.Name())
+			w.errs = append(w.errs, fmt.Errorf("%s: BeginVolume(%s): %w", mw.Name(), typ, err))
 		}
 	}
-
-	runSide := func(root string, side Side) {
-		if root == "" {
-			return
-		}
-		handlers := make([]search.NamedMachoScanHandler, 0, len(machoTasks))
-		for _, mw := range machoTasks {
-			if disabled[mw.Name()] {
-				continue
-			}
-			h := mw.MachoHandler(typ, side)
-			if h == nil {
-				continue
-			}
-			handler := search.NamedMachoScanHandler{
-				Task:   mw.Name(),
-				Handle: h,
-			}
-			if task, ok := mw.(interface {
-				MachoSelector() search.MachoSliceSelector
-			}); ok {
-				handler.Select = task.MachoSelector()
-			}
-			handlers = append(handlers, handler)
-		}
-		if len(handlers) == 0 {
-			return
-		}
-		if err := search.ForEachMachoInMountMulti(root, handlers); err != nil {
-			for _, perTask := range splitJoinedErrors(err) {
-				if name, ok := taskNameFromError(perTask); ok {
-					disabled[name] = true
-					if mw, ok := machoByName[name]; ok {
-						abortMachoVolume(mw, typ)
-					}
-					// Keep the task name as the leading prefix so the
-					// orchestrator can attribute the failure back to the
-					// task (and skip its cache completion sentinel).
-					errs = append(errs, fmt.Errorf("%s: %s mount %s: %w", name, side, root, perTask))
-					continue
-				}
-				errs = append(errs, fmt.Errorf("%s mount %s: %w", side, root, perTask))
-			}
-		}
-	}
-	runSide(roots.old, SideOld)
-	runSide(roots.new, SideNew)
-
-	for _, mw := range machoTasks {
-		if disabled[mw.Name()] {
+	w.walk(roots.old, SideOld)
+	w.walk(roots.new, SideNew)
+	for _, mw := range tasks {
+		if w.disabled[mw.Name()] {
 			continue
 		}
 		if err := mw.EndVolume(typ); err != nil {
-			errs = append(errs, fmt.Errorf("%s: EndVolume(%s): %w", mw.Name(), typ, err))
+			w.errs = append(w.errs, fmt.Errorf("%s: EndVolume(%s): %w", mw.Name(), typ, err))
 		}
 	}
+	return w.errs
+}
 
-	for _, mt := range mountTasks {
-		oldRoot, newRoot := roots.old, roots.new
-		if f, ok := mt.(SessionFallbackTask); ok && f.WantsSessionFallback(typ) {
-			if oldRoot == "" {
-				oldRoot = roots.oldFallback
-			}
-			if newRoot == "" {
-				newRoot = roots.newFallback
-			}
+func (w *machoVolumeWalk) disable(name string) {
+	w.disabled[name] = true
+	for _, mw := range w.tasks {
+		if mw.Name() == name {
+			abortMachoVolume(mw, w.typ)
 		}
-		if err := mt.ProcessVolume(typ, oldRoot, newRoot); err != nil {
+	}
+}
+
+func (w *machoVolumeWalk) walk(root string, side Side) {
+	if root == "" {
+		return
+	}
+	err := search.ForEachMachoInMountMulti(root, w.handlers(side))
+	if err == nil {
+		return
+	}
+	for _, perTask := range splitJoinedErrors(err) {
+		name, ok := taskNameFromError(perTask)
+		if !ok {
+			w.errs = append(w.errs, fmt.Errorf("%s mount %s: %w", side, root, perTask))
+			continue
+		}
+		w.disable(name)
+		// Keep the task name as the leading prefix so the orchestrator can
+		// attribute the failure back to the task (and skip its cache
+		// completion sentinel).
+		w.errs = append(w.errs, fmt.Errorf("%s: %s mount %s: %w", name, side, root, perTask))
+	}
+}
+
+func (w *machoVolumeWalk) handlers(side Side) []search.NamedMachoScanHandler {
+	handlers := make([]search.NamedMachoScanHandler, 0, len(w.tasks))
+	for _, mw := range w.tasks {
+		if w.disabled[mw.Name()] {
+			continue
+		}
+		h := mw.MachoHandler(w.typ, side)
+		if h == nil {
+			continue
+		}
+		handler := search.NamedMachoScanHandler{Task: mw.Name(), Handle: h}
+		if task, ok := mw.(interface {
+			MachoSelector() search.MachoSliceSelector
+		}); ok {
+			handler.Select = task.MachoSelector()
+		}
+		handlers = append(handlers, handler)
+	}
+	return handlers
+}
+
+func runMountTasks(typ string, roots volumeRoots, tasks []MountTask) []error {
+	before, after := volumeTree{root: roots.old}, volumeTree{root: roots.new}
+	if slices.ContainsFunc(tasks, func(mt MountTask) bool {
+		_, ok := mt.(VolumeTreeTask)
+		return ok
+	}) {
+		runPair(before.list, after.list)
+	}
+	var errs []error
+	for _, mt := range tasks {
+		var err error
+		if f, ok := mt.(SessionFallbackTask); ok && f.WantsSessionFallback(typ) {
+			err = mt.ProcessVolume(typ,
+				cmp.Or(roots.old, roots.oldFallback), cmp.Or(roots.new, roots.newFallback))
+		} else if tt, ok := mt.(VolumeTreeTask); ok {
+			err = tt.ProcessTrees(typ, before, after)
+		} else {
+			err = mt.ProcessVolume(typ, roots.old, roots.new)
+		}
+		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", mt.Name(), err))
 		}
 	}
 	return errs
+}
+
+// volumeTree is a mounted root and, once listed, the files in it. The zero
+// value is an absent side, which has no files.
+type volumeTree struct {
+	root   string
+	listed bool
+	files  []string // paths [search.WalkFilesInRoot] visits, in its order
+	err    error    // what ended the listing early
+}
+
+// list walks the root so that every later walk repeats the result.
+func (t *volumeTree) list() {
+	if t.root == "" {
+		return
+	}
+	t.err = search.WalkFilesInRoot(t.root, func(path string) error {
+		t.files = append(t.files, path)
+		return nil
+	})
+	t.listed = true
+}
+
+// walk is [search.WalkFilesInRoot] for the root: a listed tree replays its
+// files, then the error that ended the listing; any other tree is read now.
+func (t volumeTree) walk(visit func(path string) error) error {
+	if t.root == "" {
+		return nil
+	}
+	if !t.listed {
+		return search.WalkFilesInRoot(t.root, visit)
+	}
+	for _, path := range t.files {
+		if err := visit(path); err != nil {
+			return err
+		}
+	}
+	return t.err
 }
 
 // normalizeVolumeRoots resolves each non-empty mount root to its filesystem
@@ -489,21 +587,6 @@ func taskNameFromError(err error) (string, bool) {
 		return msg[:i], true
 	}
 	return "", false
-}
-
-func releaseVolumePair(typ string, oldSession, newSession ipswVolumeFileSession) error {
-	var errs []error
-	if oldSession != nil {
-		if err := oldSession.Release(typ); err != nil {
-			errs = append(errs, fmt.Errorf("failed to release Old %s volume: %w", typ, err))
-		}
-	}
-	if newSession != nil {
-		if err := newSession.Release(typ); err != nil {
-			errs = append(errs, fmt.Errorf("failed to release New %s volume: %w", typ, err))
-		}
-	}
-	return errors.Join(errs...)
 }
 
 // runTopLevelTasks invokes Parse on each supplied top-level task. A MemoryStore

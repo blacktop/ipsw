@@ -20,7 +20,10 @@ type launchdJob struct {
 	hydrated *string
 }
 
-var _ CacheableTask = (*launchdJob)(nil)
+var (
+	_ CacheableTask  = (*launchdJob)(nil)
+	_ VolumeTreeTask = (*launchdJob)(nil)
+)
 
 func newLaunchdJob(d *Diff) *launchdJob {
 	return &launchdJob{d: d}
@@ -30,15 +33,20 @@ func (j *launchdJob) Name() string { return "launchd" }
 
 func (j *launchdJob) Needs(typ string) bool { return typ == "fs" }
 
-// ProcessVolume extracts launchd config from both fs roots and writes the
+// ProcessVolume is ProcessTrees for roots that were not listed yet.
+func (j *launchdJob) ProcessVolume(typ, oldRoot, newRoot string) error {
+	return j.ProcessTrees(typ, volumeTree{root: oldRoot}, volumeTree{root: newRoot})
+}
+
+// ProcessTrees extracts launchd config from both fs roots and writes the
 // git-diff result to d.Launchd directly. The result string is small (just
 // the formatted diff), so no per-volume accumulation is needed.
-func (j *launchdJob) ProcessVolume(typ, oldRoot, newRoot string) error {
-	oldConfig, err := launchdConfigFromRoots([]string{oldRoot})
+func (j *launchdJob) ProcessTrees(_ string, before, after volumeTree) error {
+	oldConfig, err := launchdConfigFromTrees(before)
 	if err != nil {
 		return fmt.Errorf("failed to read Old launchd config: %w", err)
 	}
-	newConfig, err := launchdConfigFromRoots([]string{newRoot})
+	newConfig, err := launchdConfigFromTrees(after)
 	if err != nil {
 		return fmt.Errorf("failed to read New launchd config: %w", err)
 	}

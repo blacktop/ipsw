@@ -3,6 +3,7 @@ package diff
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,7 +12,6 @@ import (
 	"time"
 
 	"github.com/apex/log"
-	"github.com/blacktop/go-macho"
 	mcmd "github.com/blacktop/ipsw/internal/commands/macho"
 	"github.com/blacktop/ipsw/internal/search"
 	"github.com/blacktop/ipsw/internal/utils"
@@ -238,44 +238,44 @@ func walkFolderFiles(root string, fn func(relPath, absPath string) error) error 
 // volume map matching the IPSW machosJob output shape so renderers and JSON
 // consumers see the same structure across input modes. Keys are mount-relative
 // with a leading slash, the same as IPSW mode.
-func diffMachosInMounts(oldMounts, newMounts map[string]mount, conf *mcmd.DiffConfig) (map[string]*mcmd.MachoDiff, error) {
+//
+// The tasks in shared get every Mach-O of the same walk. A failure of any task
+// ends the scan, so shared tasks may be finalized only when the error is nil.
+func diffMachosInMounts(
+	oldMounts, newMounts map[string]mount, conf *mcmd.DiffConfig, shared ...MachoWalkTask,
+) (map[string]*mcmd.MachoDiff, error) {
 	out := make(map[string]*mcmd.MachoDiff)
-
-	names := unionMountNames(oldMounts, newMounts)
-	for _, name := range names {
-		prev := make(map[string]*mcmd.DiffInfo)
-		if mnt, ok := oldMounts[name]; ok {
-			if err := search.ForEachMachoInMount(mnt.MountPath, func(path string, m *macho.File) error {
-				prev[path] = mcmd.GenerateDiffInfo(m, conf)
-				return nil
-			}); err != nil {
-				return nil, fmt.Errorf("failed to parse machos in old %s mount: %w", name, err)
-			}
+	for _, name := range unionMountNames(oldMounts, newMounts) {
+		roots := volumeRoots{old: oldMounts[name].MountPath, new: newMounts[name].MountPath}
+		diffs, err := diffVolumeMachos(name, roots, conf, shared)
+		if err != nil {
+			return nil, fmt.Errorf("failed to diff machos in %s mount: %w", name, err)
 		}
-
-		next := make(map[string]*mcmd.DiffInfo)
-		if mnt, ok := newMounts[name]; ok {
-			if err := search.ForEachMachoInMount(mnt.MountPath, func(path string, m *macho.File) error {
-				next[path] = mcmd.GenerateDiffInfo(m, conf)
-				return nil
-			}); err != nil {
-				return nil, fmt.Errorf("failed to parse machos in new %s mount: %w", name, err)
-			}
-		}
-
-		if len(prev) == 0 && len(next) == 0 {
-			continue
-		}
-		diff := &mcmd.MachoDiff{Updated: make(map[string]string)}
-		if err := diff.Generate(prev, next, conf); err != nil {
-			return nil, fmt.Errorf("failed to generate %s machos diff: %w", name, err)
-		}
-		if machoDiffHasContent(diff) {
-			out[name] = diff
-		}
+		maps.Copy(out, diffs)
 	}
-
 	return out, nil
+}
+
+// diffVolumeMachos runs one machosJob for one volume. The job keeps the old
+// side on disk, not in memory, and Finalize removes it before the next volume.
+func diffVolumeMachos(
+	name string, roots volumeRoots, conf *mcmd.DiffConfig, shared []MachoWalkTask,
+) (map[string]*mcmd.MachoDiff, error) {
+	result := &Diff{conf: &Config{}}
+	job := newMachosJob(result)
+	job.conf = conf
+	if err := job.Setup(nil); err != nil {
+		return nil, err
+	}
+	errs := runMachoWalkTasks(name, roots, append([]MachoWalkTask{job}, shared...))
+	if err := errors.Join(append(errs, job.Finalize())...); err != nil {
+		return nil, err
+	}
+	for _, diff := range result.Machos {
+		slices.Sort(diff.New)
+		slices.Sort(diff.Removed)
+	}
+	return result.Machos, nil
 }
 
 // unionMountNames returns the sorted union of two mount maps' keys.

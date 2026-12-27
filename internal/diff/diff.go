@@ -1193,8 +1193,12 @@ func (d *Diff) ensureOTAPayloadFilesystems() error {
 }
 
 // parseEntitlements handles OTA and Directory input modes. IPSW mode is
-// handled by entsJob via the volume-major orchestrator.
+// handled by entsJob via the volume-major orchestrator. parseMachos collects
+// the entitlements on its own walk, so another is needed only if that failed.
 func (d *Diff) parseEntitlements() (map[string]string, error) {
+	if d.Ents != nil {
+		return d.Ents, nil
+	}
 	var oldMounts, newMounts map[string]mount
 	switch d.Old.InputMode {
 	case inputModeOTA:
@@ -1210,40 +1214,18 @@ func (d *Diff) parseEntitlements() (map[string]string, error) {
 		return nil, fmt.Errorf("diff: parseEntitlements: IPSW mode uses entsJob via the volume-major orchestrator")
 	}
 
-	names := unionMountNames(oldMounts, newMounts)
-	out := make(map[string]string)
-	for _, name := range names {
-		oldDB := make(map[string]string)
-		if mnt, ok := oldMounts[name]; ok {
-			ents, err := ent.GetDatabase(&ent.Config{
-				Folder:            mnt.MountPath,
-				LaunchConstraints: true,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("failed to scan entitlements in old %s: %w", name, err)
-			}
-			maps.Copy(oldDB, ents)
-		}
-		newDB := make(map[string]string)
-		if mnt, ok := newMounts[name]; ok {
-			ents, err := ent.GetDatabase(&ent.Config{
-				Folder:            mnt.MountPath,
-				LaunchConstraints: true,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("failed to scan entitlements in new %s: %w", name, err)
-			}
-			maps.Copy(newDB, ents)
-		}
-		rendered, err := renderEntitlementsDiff(oldDB, newDB)
-		if err != nil {
-			return nil, err
-		}
-		if entitlementsDiffHasContent(rendered) {
-			out[name] = rendered
+	job := newEntitlementsJob(d)
+	for _, name := range unionMountNames(oldMounts, newMounts) {
+		roots := volumeRoots{old: oldMounts[name].MountPath, new: newMounts[name].MountPath}
+		if errs := runMachoWalkTasks(name, roots, []MachoWalkTask{job}); len(errs) > 0 {
+			return nil, fmt.Errorf("failed to scan entitlements in %s: %w",
+				name, errors.Join(errs...))
 		}
 	}
-	return out, nil
+	if err := job.Finalize(); err != nil {
+		return nil, err
+	}
+	return d.Ents, nil
 }
 
 // entitlementsDiffHasContent reports whether the rendered diff string
@@ -1264,21 +1246,41 @@ func renderEntitlementsDiff(oldDB, newDB map[string]string) (string, error) {
 }
 
 // parseMachos handles OTA and Directory input modes. IPSW mode is handled
-// by machosJob via the volume-major orchestrator.
-func (d *Diff) parseMachos() (err error) {
-	conf := d.machoDiffConfig()
-	if d.Old.InputMode == inputModeOTA {
+// by machosJob via the volume-major orchestrator. It drops the entitlements of
+// an earlier pass first: if this one fails, parseEntitlements must scan again.
+func (d *Diff) parseMachos() error {
+	d.Ents = nil
+	switch d.Old.InputMode {
+	case inputModeOTA:
 		if err := d.ensureOTAPayloadFilesystems(); err != nil {
 			return err
 		}
-		d.Machos, err = diffMachosInMounts(otaDiffMounts(&d.Old), otaDiffMounts(&d.New), conf)
-		return
+		return d.diffMountedMachos(otaDiffMounts(&d.Old), otaDiffMounts(&d.New))
+	case inputModeDirectory:
+		return d.diffMountedMachos(d.Old.Mount, d.New.Mount)
+	default:
+		return errors.New("diff: parseMachos: IPSW mode uses machosJob " +
+			"via the volume-major orchestrator")
 	}
-	if d.Old.InputMode == inputModeDirectory {
-		d.Machos, err = diffMachosInMounts(d.Old.Mount, d.New.Mount, conf)
-		return
+}
+
+// diffMountedMachos sets d.Machos and, when entitlements are wanted, d.Ents
+// from one walk. If the entitlements cannot be rendered, d.Ents stays nil and
+// parseEntitlements reports that for its own section.
+func (d *Diff) diffMountedMachos(oldMounts, newMounts map[string]mount) (err error) {
+	if !d.conf.Entitlements {
+		d.Machos, err = diffMachosInMounts(oldMounts, newMounts, d.machoDiffConfig())
+		return err
 	}
-	return fmt.Errorf("diff: parseMachos: IPSW mode uses machosJob via the volume-major orchestrator")
+	job := newEntitlementsJob(d)
+	d.Machos, err = diffMachosInMounts(oldMounts, newMounts, d.machoDiffConfig(), job)
+	if err != nil {
+		return err
+	}
+	if err := job.Finalize(); err != nil {
+		log.WithError(err).Debug("entitlements need a scan of their own")
+	}
+	return nil
 }
 
 // machoDiffConfig builds the mcmd.DiffConfig used by all macho diff paths.

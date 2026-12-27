@@ -37,7 +37,10 @@ type filesJob struct {
 	hydrated *FileDiff
 }
 
-var _ CacheableTask = (*filesJob)(nil)
+var (
+	_ CacheableTask  = (*filesJob)(nil)
+	_ VolumeTreeTask = (*filesJob)(nil)
+)
 
 func newFilesJob(d *Diff) *filesJob {
 	return &filesJob{
@@ -70,22 +73,30 @@ func (j *filesJob) Setup(storage.Store) error {
 	return nil
 }
 
-// ProcessVolume walks both sides of the given volume and appends discovered
-// file paths to the per-DMG buckets keyed by volumeLabel(typ). Scan state
-// stays per-DMG; there is nothing to free until Finalize.
+// ProcessVolume is ProcessTrees for roots that were not listed yet.
 func (j *filesJob) ProcessVolume(typ, oldRoot, newRoot string) error {
+	return j.ProcessTrees(typ, volumeTree{root: oldRoot}, volumeTree{root: newRoot})
+}
+
+// ProcessTrees appends the file paths of both sides of the given volume to the
+// per-DMG buckets keyed by volumeLabel(typ). Scan state stays per-DMG; there is
+// nothing to free until Finalize.
+func (j *filesJob) ProcessTrees(typ string, before, after volumeTree) error {
 	label := volumeLabel(typ)
-	if oldRoot != "" {
-		if err := search.ForEachFileInMount(oldRoot, label, "", j.collectOld); err != nil {
-			return err
-		}
+	if err := collectTreeFiles(before, label, j.collectOld); err != nil {
+		return err
 	}
-	if newRoot != "" {
-		if err := search.ForEachFileInMount(newRoot, label, "", j.collectNew); err != nil {
-			return err
+	return collectTreeFiles(after, label, j.collectNew)
+}
+
+// collectTreeFiles calls collect with the path of each file below the root.
+func collectTreeFiles(tree volumeTree, label string, collect func(dmg, path string) error) error {
+	return tree.walk(func(path string) error {
+		if _, rest, ok := strings.Cut(path, tree.root); ok {
+			path = rest
 		}
-	}
-	return nil
+		return collect(label, path)
+	})
 }
 
 // Finalize computes the per-DMG set diffs and replaces d.Files. On the

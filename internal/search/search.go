@@ -192,10 +192,9 @@ func scanDmgMulti(ipswPath, dmgPath, dmgType, pemDB string, handlers []func(stri
 	return nil
 }
 
-// WalkFilesInRoot streams every regular file under root to handle. Symlinked
-// files are skipped; symlinked directories are followed and deduped by resolved
-// path. Absolute symlink targets are resolved inside root, never against the
-// host filesystem.
+// WalkFilesInRoot streams every file under root to handle, except symlinks.
+// Symlinked directories are followed and deduped by resolved path. Absolute
+// symlink targets are resolved inside root, never against the host filesystem.
 func WalkFilesInRoot(root string, handle func(path string) error) error {
 	return WalkFilesInRootFrom(root, root, handle)
 }
@@ -218,73 +217,89 @@ func walkFilesInRootFrom(root, start string, strict bool, handle func(path strin
 	if !pathInRoot(rootAbs, startAbs) {
 		return fmt.Errorf("walk start %s escapes root %s", startAbs, rootAbs)
 	}
-
-	visitedFiles := make(map[string]bool)
-	visitedDirs := make(map[string]bool)
-
-	visitFile := func(path string, info os.FileInfo) error {
-		if info == nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if strict && !info.Mode().IsRegular() {
-			return nil
-		}
-		visitKey := absOrSelf(path)
-		if !pathInRoot(rootAbs, visitKey) {
-			return nil
-		}
-		if visitedFiles[visitKey] {
-			return nil
-		}
-		visitedFiles[visitKey] = true
-		return handle(path)
+	w := rootWalker{
+		root:    root,
+		strict:  strict,
+		handle:  handle,
+		visited: make(map[string]bool),
 	}
+	return w.walk(start)
+}
 
-	var walkDir func(string) error
-	walkDir = func(dir string) error {
-		return filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				if strict {
-					return err
-				}
-				return skipUnreadable(path, err)
-			}
-			if info.Mode()&os.ModeSymlink != 0 {
-				if strict {
-					// Strict scans walk the complete root. Every in-root target is
-					// visited at its real path, so aliases add no files or coverage.
-					return nil
-				}
-				linkPath, err := resolveSymlinkInRoot(root, path)
-				if err != nil {
-					return nil
-				}
-				info, err := os.Stat(linkPath)
-				if err != nil {
-					return nil
-				}
-				if info.IsDir() {
-					linkKey := absOrSelf(linkPath)
-					if visitedDirs[linkKey] {
-						return nil
-					}
-					return walkDir(linkPath)
-				}
-				return nil
-			}
+// rootWalker is one walk of a root. A strict walk ends at the first path it
+// cannot read and leaves out symlinks and special files. A lenient one skips
+// what it cannot read (see skipUnreadable).
+type rootWalker struct {
+	root   string
+	strict bool
+	handle func(path string) error
+	// visited holds the absolute path of each folder entered, so a folder that
+	// links also lead to is listed once, and so is every file in it.
+	visited map[string]bool
+}
 
-			if info.IsDir() {
-				dirKey := absOrSelf(path)
-				if visitedDirs[dirKey] {
-					return filepath.SkipDir
-				}
-				visitedDirs[dirKey] = true
-				return nil
-			}
-			return visitFile(path, info)
-		})
+// walk reads each entry with Lstat when it gets to it. The types that a folder
+// listing has (filepath.WalkDir) are not enough: a handler can replace a later
+// entry, and an entry can have a name but a path that nothing can open.
+func (w *rootWalker) walk(dir string) error {
+	return filepath.Walk(dir, w.entry)
+}
+
+func (w *rootWalker) entry(path string, info fs.FileInfo, err error) error {
+	if err != nil {
+		return w.unreadable(path, info, err)
 	}
-	return walkDir(start)
+	switch {
+	case info.Mode()&fs.ModeSymlink != 0:
+		return w.link(path)
+	case info.IsDir():
+		return w.folder(path)
+	case w.strict && !info.Mode().IsRegular():
+		return nil
+	default:
+		return w.handle(path)
+	}
+}
+
+// unreadable gets a nil info if path itself, not its listing, cannot be read.
+func (w *rootWalker) unreadable(path string, info fs.FileInfo, err error) error {
+	if w.strict {
+		return err
+	}
+	if err := skipUnreadable(path, err); err != nil {
+		return err
+	}
+	if info != nil && info.IsDir() {
+		return fs.SkipDir
+	}
+	return nil
+}
+
+// link follows a link to a folder. A strict walk covers the complete root, so
+// it gets to every target in the root at its real path.
+func (w *rootWalker) link(path string) error {
+	if w.strict {
+		return nil
+	}
+	target, err := resolveSymlinkInRoot(w.root, path)
+	if err != nil {
+		return nil
+	}
+	info, err := os.Stat(target)
+	if err != nil || !info.IsDir() || w.visited[absOrSelf(target)] {
+		return nil
+	}
+	return w.walk(target)
+}
+
+// folder enters a folder once.
+func (w *rootWalker) folder(path string) error {
+	key := absOrSelf(path)
+	if w.visited[key] {
+		return fs.SkipDir
+	}
+	w.visited[key] = true
+	return nil
 }
 
 func absOrSelf(path string) string {
@@ -441,24 +456,37 @@ func parseMachoSlices(r io.ReaderAt) ([]*macho.File, error) {
 	return []*macho.File{m}, nil
 }
 
-// withMachoSlicesStrict distinguishes ordinary non-Mach-O files from unreadable
-// files and recognized but malformed Mach-Os. Owned handles close before return.
-func withMachoSlicesStrict(machoPath string, handler func([]*macho.File) error) (retErr error) {
-	f, err := os.Open(machoPath)
+// withMachoSlicesInRoot is the strict withMachoSlices: it reports unreadable
+// files and recognized but malformed Mach-Os. It opens machoPath, a path below
+// root.Name(), inside root, so a link that replaced any part of it cannot lead
+// out. The file closes before return.
+func withMachoSlicesInRoot(
+	root *os.Root, machoPath string, handler func([]*macho.File) error,
+) (retErr error) {
+	name, err := filepath.Rel(root.Name(), machoPath)
 	if err != nil {
 		return err
 	}
+	f, err := root.Open(name)
+	if err != nil {
+		return fmt.Errorf("failed to open %s: %w", machoPath, err)
+	}
 	defer func() { retErr = errors.Join(retErr, f.Close()) }()
-	var header [4]byte
-	_, readErr := io.ReadFull(f, header[:])
-	if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return nil // A regular file shorter than magic is not a Mach-O.
+	slices, err := parseMachoSlicesStrict(f, machoPath)
+	if err != nil || slices == nil {
+		return err
 	}
-	if readErr != nil {
-		return fmt.Errorf("failed to read Mach-O magic from %s: %w", machoPath, readErr)
+	return handler(slices)
+}
+
+// parseMachoSlicesStrict returns nil for a file that is not a Mach-O.
+func parseMachoSlicesStrict(f *os.File, machoPath string) ([]*macho.File, error) {
+	ok, err := hasMachoMagic(f)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read Mach-O magic from %s: %w", machoPath, err)
 	}
-	if ok, _ := magic.IsMachOData(header[:]); !ok {
-		return nil
+	if !ok {
+		return nil, nil
 	}
 	fat, err := macho.NewFatFileWithConfig(f, macho.FatConfig{LargeImages: true})
 	if err == nil {
@@ -466,27 +494,33 @@ func withMachoSlicesStrict(machoPath string, handler func([]*macho.File) error) 
 		for _, arch := range fat.Arches {
 			slices = append(slices, arch.File)
 		}
-		return handler(slices)
+		return slices, nil
 	}
 	if !errors.Is(err, macho.ErrNotFat) {
-		info, statErr := f.Stat()
-		if statErr != nil {
-			return statErr
-		}
-		metal, metalErr := isMetalUniversal(f, info.Size())
-		if metalErr != nil {
-			return fmt.Errorf("failed to classify Mach-O %s: %w", machoPath, metalErr)
-		}
-		if metal {
-			return nil
-		}
-		return fmt.Errorf("failed to parse Mach-O %s: %w", machoPath, err)
+		return nil, malformedUniversal(f, machoPath, err)
 	}
 	m, err := macho.NewFile(f)
 	if err != nil {
-		return fmt.Errorf("failed to parse Mach-O %s: %w", machoPath, err)
+		return nil, fmt.Errorf("failed to parse Mach-O %s: %w", machoPath, err)
 	}
-	return handler([]*macho.File{m})
+	return []*macho.File{m}, nil
+}
+
+// malformedUniversal returns nil if f, which failed to parse with parseErr, is a
+// Metal library and not a Mach-O.
+func malformedUniversal(f *os.File, machoPath string, parseErr error) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	metal, err := isMetalUniversal(f, info.Size())
+	if err != nil {
+		return fmt.Errorf("failed to classify Mach-O %s: %w", machoPath, err)
+	}
+	if metal {
+		return nil
+	}
+	return fmt.Errorf("failed to parse Mach-O %s: %w", machoPath, parseErr)
 }
 
 // isMetalUniversal recognizes the AIR64/Apple-GPU wrappers used by Metal
@@ -579,8 +613,12 @@ func isMetalUniversal(r io.ReaderAt, size int64) (bool, error) {
 	return metal, nil
 }
 
-// handlePlistInMount reads a .plist under directory, keyed relative to directory.
-func handlePlistInMount(mountPoint, directory, plistPath string, handler func(string, string) error) error {
+// HandlePlistInMount calls handler with the content of the file at plistPath if
+// it is a .plist under directory, keyed relative to directory. It is
+// ForEachPlistInMount for one file of a mount that was already listed.
+func HandlePlistInMount(
+	mountPoint, directory, plistPath string, handler func(string, string) error,
+) error {
 	if !isPlistIn(directory, plistPath) {
 		return nil
 	}
@@ -594,7 +632,7 @@ func handlePlistInMount(mountPoint, directory, plistPath string, handler func(st
 	return handlePlist(directory, plistPath, data, handler)
 }
 
-// handlePlistInImage is handlePlistInMount for a file of an open disk image.
+// handlePlistInImage is HandlePlistInMount for a file of an open disk image.
 func handlePlistInImage(
 	image explore.Image, directory string, file imageFile, handler func(string, string) error,
 ) error {
@@ -653,7 +691,7 @@ func ForEachMachoInMount(mountPoint string, handler func(string, *macho.File) er
 // ForEachPlistInMount walks an already-mounted root for .plists under directory.
 func ForEachPlistInMount(mountPoint, directory string, handler func(string, string) error) error {
 	return walkFilesInMount(mountPoint, func(path string) error {
-		return handlePlistInMount(mountPoint, directory, path, handler)
+		return HandlePlistInMount(mountPoint, directory, path, handler)
 	})
 }
 
@@ -754,9 +792,16 @@ func ForEachMachoSlices(folder string, handler func(string, []*macho.File) error
 // ForEachMachoSlicesStrict scans regular files throughout folder, propagating
 // walk, read, recognized-format parse, handler, and owned-close errors. Symlink
 // aliases are skipped; their in-root targets are already part of the full walk.
+// No file outside folder is opened, even if handler or another process replaces
+// entries with links during the scan.
 func ForEachMachoSlicesStrict(folder string, handler func(string, []*macho.File) error) error {
+	root, err := os.OpenRoot(folder)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	return walkFilesInRootFrom(folder, folder, true, func(file string) error {
-		return withMachoSlicesStrict(file, func(slices []*macho.File) error {
+		return withMachoSlicesInRoot(root, file, func(slices []*macho.File) error {
 			return handler(file, slices)
 		})
 	})

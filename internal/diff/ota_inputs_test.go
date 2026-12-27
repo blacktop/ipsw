@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/blacktop/ipsw/internal/search"
+	"github.com/blacktop/ipsw/pkg/img4"
 	"github.com/blacktop/ipsw/pkg/info"
 	otapkg "github.com/blacktop/ipsw/pkg/ota"
 	"github.com/blacktop/ipsw/pkg/ota/types"
@@ -890,4 +891,42 @@ func TestExtractOTAExclaveOS(t *testing.T) {
 			}
 		})
 	}
+}
+
+func im4pFixture(t *testing.T, data []byte) []byte {
+	t.Helper()
+	payload, err := img4.CreatePayload(&img4.CreatePayloadConfig{
+		Type: "test", Version: "synthetic", Data: data,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := payload.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func otaWithMembers(t *testing.T, members map[string][]byte) *Context {
+	t.Helper()
+	var data bytes.Buffer
+	zw := zip.NewWriter(&data)
+	for name, content := range members {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ota, err := otapkg.NewOTA(bytes.NewReader(data.Bytes()), int64(data.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Context{otaFile: ota}
 }

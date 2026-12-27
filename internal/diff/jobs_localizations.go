@@ -25,7 +25,10 @@ type locsJob struct {
 	hydrated map[string]*PlistDiff
 }
 
-var _ CacheableTask = (*locsJob)(nil)
+var (
+	_ CacheableTask  = (*locsJob)(nil)
+	_ VolumeTreeTask = (*locsJob)(nil)
+)
 
 func newLocalizationsJob(d *Diff) *locsJob {
 	return &locsJob{
@@ -46,9 +49,13 @@ func (j *locsJob) Needs(typ string) bool {
 }
 
 func (j *locsJob) ProcessVolume(typ, oldRoot, newRoot string) error {
+	return j.ProcessTrees(typ, volumeTree{root: oldRoot}, volumeTree{root: newRoot})
+}
+
+func (j *locsJob) ProcessTrees(typ string, before, after volumeTree) error {
 	label := volumeListDMGLabel(typ)
 	trackVolumeOnce(&j.volumes, label)
-	prev, next, err := collectLocalizationPair(label, oldRoot, newRoot, j.d.localizationDevice())
+	prev, next, err := collectLocalizationPair(label, before, after, j.d.localizationDevice())
 	if err != nil {
 		return err
 	}
