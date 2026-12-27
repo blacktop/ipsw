@@ -14,6 +14,12 @@ piracy. Do not share decrypted apps or use them to get paid apps or features
 for free.
 
 :::info
+Install `ipsw` from the official Homebrew tap (`brew install blacktop/tap/ipsw`)
+or a [GitHub Releases](https://github.com/blacktop/ipsw/releases) binary.
+`brew install ipsw` installs the `homebrew-core` formula, which is built from
+source and does not include IPA decryption or `ipsw download ipa` sign-in/setup
+support.
+
 Exporting needs an Apple Silicon Mac that is signed in to the App Store with
 the Apple ID that owns the app, on macOS 26 or later. That Mac must also have
 downloaded at least one iPhone or iPad app with that Apple ID. Downloading

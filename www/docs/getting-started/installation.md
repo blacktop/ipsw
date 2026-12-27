@@ -23,8 +23,10 @@ import TabItem from '@theme/TabItem';
 brew install blacktop/tap/ipsw --with-git-delta
 ```
 
-:::info 
+:::info
 `--with-git-delta` is optional and will install [git-delta](https://github.com/dandavison/delta) for better looking diffs.
+
+Use `brew install blacktop/tap/ipsw` (not `brew install ipsw` from `homebrew-core`) to get the prebuilt `extras` binary with IPA download/decryption support.
 :::
 
 Install `frida` version
@@ -81,7 +83,7 @@ tar xzf ipsw_*_extras.tar.gz
 ```
 
 :::info 
-The `extras` version is what is installed via homebrew by default.
+The `extras` version is what `brew install blacktop/tap/ipsw` installs (not `brew install ipsw` from `homebrew-core`, which builds from source).
 :::
 
 ### Frida Version
