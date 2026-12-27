@@ -23,6 +23,7 @@ import (
 
 	"github.com/apex/log"
 	"github.com/apex/log/handlers/cli"
+	"github.com/blacktop/ipsw/internal/atomicfile"
 	"github.com/vbauerster/mpb/v8"
 	"github.com/vbauerster/mpb/v8/decor"
 )
@@ -242,21 +243,56 @@ type zipSearch struct {
 	prefix         *int64
 }
 
-func (s zipSearch) destination(name string) (string, error) {
+// destination returns the path of a member below the folder, as reported to the
+// caller, and its name inside the opened folder.
+func (s zipSearch) destination(member string) (dst, name string, err error) {
 	if s.flat {
-		name = filepath.Base(name)
+		member = filepath.Base(member)
 	}
-	return SanitizeArchivePath(s.folder, name)
+	dst, err = SanitizeArchivePath(s.folder, member)
+	if err != nil {
+		return "", "", err
+	}
+	name, err = filepath.Rel(s.folder, dst)
+	return dst, name, err
 }
 
-func (s zipSearch) extract(files []*zip.File, pattern *regexp.Regexp) ([]string, error) {
+// OpenFolder creates folder if needed and opens it. Links below the folder
+// cannot lead an operation on the result outside it. The name is cleaned first,
+// as callers report paths joined to it, and "link/.." is not the link's parent.
+func OpenFolder(folder string, perm os.FileMode) (*os.Root, error) {
+	folder = filepath.Clean(folder)
+	if err := os.MkdirAll(folder, perm); err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(folder)
+}
+
+func (s zipSearch) extract(
+	files []*zip.File, pattern *regexp.Regexp,
+) (artifacts []string, err error) {
+	var matches []*zip.File
+	for _, f := range files {
+		if pattern.MatchString(f.Name) && !f.FileInfo().IsDir() {
+			matches = append(matches, f)
+		}
+	}
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("%w %s", ErrZipNoMatch, pattern)
+	}
+	root, err := OpenFolder(s.folder, 0o750)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
+	return s.extractAll(root, matches)
+}
+
+func (s zipSearch) extractAll(root *os.Root, files []*zip.File) ([]string, error) {
 	var artifacts []string
 	owners := make(map[string]string)
 	for _, f := range files {
-		if !pattern.MatchString(f.Name) || f.FileInfo().IsDir() {
-			continue
-		}
-		dst, err := s.destination(f.Name)
+		dst, name, err := s.destination(f.Name)
 		if err != nil {
 			return artifacts, err
 		}
@@ -265,62 +301,68 @@ func (s zipSearch) extract(files []*zip.File, pattern *regexp.Regexp) ([]string,
 				"ZIP destination collision at %q between %q and %q", dst, first, f.Name,
 			)
 		}
-		if err := s.extractMember(f, dst); err != nil {
+		if err := s.extractMember(f, zipOutput{root, name}); err != nil {
 			return artifacts, fmt.Errorf("extract ZIP member %q to %q: %w", f.Name, dst, err)
 		}
 		owners[dst] = f.Name
 		artifacts = append(artifacts, dst)
 	}
-	if len(artifacts) == 0 {
-		return nil, fmt.Errorf("%w %s", ErrZipNoMatch, pattern)
-	}
 	return artifacts, nil
 }
 
-func (s zipSearch) extractMember(f *zip.File, dst string) (err error) {
+func (s zipSearch) extractMember(f *zip.File, out zipOutput) (err error) {
 	size := int64(f.UncompressedSize64)
 	if s.prefix != nil {
 		size = *s.prefix
 	} else if size < 0 {
 		return fmt.Errorf("ZIP size %d exceeds int64", f.UncompressedSize64)
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+	if err := out.root.MkdirAll(filepath.Dir(out.name), 0o750); err != nil {
 		return err
 	}
-	Indent(log.Debug, 2)(fmt.Sprintf("Extracting %d bytes to %s", size, dst))
-	var bar *mpb.Bar
-	if s.progress {
-		p := mpb.New(mpb.WithWidth(60), mpb.WithRefreshRate(180*time.Millisecond))
-		bar = zipProgressBar(p, size)
-		defer func() {
-			if err != nil {
-				bar.Abort(true)
-			} else {
-				bar.SetTotal(size, true)
-			}
-			p.Wait()
-		}()
+	Indent(log.Debug, 2)(fmt.Sprintf("Extracting %d bytes to %s", size, out.name))
+	if !s.progress {
+		return out.publish(f, size, nil)
 	}
-	info, err := os.Lstat(dst)
+	p := mpb.New(mpb.WithWidth(60), mpb.WithRefreshRate(180*time.Millisecond))
+	bar := zipProgressBar(p, size)
+	defer func() {
+		if err != nil {
+			bar.Abort(true)
+		} else {
+			bar.SetTotal(size, true)
+		}
+		p.Wait()
+	}()
+	return out.publish(f, size, bar)
+}
+
+// zipOutput is the name of an extracted member inside the open output folder.
+type zipOutput struct {
+	root *os.Root
+	name string
+}
+
+// publish writes the member, or accepts a file that already holds its contents.
+func (o zipOutput) publish(f *zip.File, size int64, bar *mpb.Bar) error {
+	info, err := o.root.Lstat(o.name)
 	if errors.Is(err, os.ErrNotExist) {
-		return writeZipMember(f, dst, size, bar, os.Link)
+		return o.write(f, size, bar, o.root.Link)
 	}
 	if err != nil {
 		return err
 	}
-	return verifyZipMember(f, dst, info, size, bar)
+	return o.verify(f, info, size, bar)
 }
 
-func verifyZipMember(
-	f *zip.File, dst string, info os.FileInfo, size int64, bar *mpb.Bar,
-) error {
+func (o zipOutput) verify(f *zip.File, info os.FileInfo, size int64, bar *mpb.Bar) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("destination collision: expected a regular file, found %s", info.Mode())
 	}
 	if info.Size() != size {
 		return fmt.Errorf("destination collision: found %d bytes, expected %d", info.Size(), size)
 	}
-	existing, err := os.Open(dst)
+	existing, err := o.root.Open(o.name)
 	if err != nil {
 		return err
 	}
@@ -329,19 +371,22 @@ func verifyZipMember(
 	if err := errors.Join(err, existing.Close()); err != nil {
 		return err
 	}
-	// The recorded checksum covers a whole member, so a repeat run need not download it again.
-	want := f.CRC32
-	if want == 0 || uint64(size) != f.UncompressedSize64 {
-		h := crc32.NewIEEE()
-		if err := copyZipMember(f, h, size, bar); err != nil {
-			return err
-		}
-		want = h.Sum32()
+	want, err := zipMemberChecksum(f, size, bar)
+	if err == nil && got.Sum32() != want {
+		err = errors.New("destination collision: contents differ")
 	}
-	if got.Sum32() != want {
-		return errors.New("destination collision: contents differ")
+	return err
+}
+
+// zipMemberChecksum returns the checksum of the first size bytes of f. The recorded
+// one covers a whole member, so a repeat run need not download it again.
+func zipMemberChecksum(f *zip.File, size int64, bar *mpb.Bar) (uint32, error) {
+	if f.CRC32 != 0 && uint64(size) == f.UncompressedSize64 {
+		return f.CRC32, nil
 	}
-	return nil
+	h := crc32.NewIEEE()
+	err := copyZipMember(f, h, size, bar)
+	return h.Sum32(), err
 }
 
 func zipProgressBar(p *mpb.Progress, size int64) *mpb.Bar {
@@ -359,16 +404,18 @@ func zipProgressBar(p *mpb.Progress, size int64) *mpb.Bar {
 	return bar
 }
 
-func writeZipMember(
-	f *zip.File, dst string, size int64, bar *mpb.Bar, link func(string, string) error,
+// write stages the member beside its destination. link, which takes names inside
+// the open folder, then publishes it.
+func (o zipOutput) write(
+	f *zip.File, size int64, bar *mpb.Bar, link func(string, string) error,
 ) error {
-	tmp := filepath.Join(filepath.Dir(dst), ".ipsw-"+cryptorand.Text()+".tmp")
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	tmp := filepath.Join(filepath.Dir(o.name), ".ipsw-"+cryptorand.Text()+".tmp")
+	out, err := o.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if err := os.Remove(tmp); err != nil {
+		if err := o.root.Remove(tmp); err != nil {
 			log.WithError(err).Warn("failed to remove ZIP staging file")
 		}
 	}()
@@ -377,11 +424,11 @@ func writeZipMember(
 		return err
 	}
 	// Link publishes the closed file without replacing a destination created mid-copy.
-	err = link(tmp, dst)
+	err = link(tmp, o.name)
 	// Some volumes forbid hard links even when ordinary file creation is allowed.
 	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, os.ErrPermission) ||
 		errors.Is(err, syscall.EXDEV) {
-		err = copyZipStage(tmp, dst, size)
+		err = o.copyStage(tmp, size)
 	}
 	if errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("destination collision: %w", err)
@@ -389,19 +436,19 @@ func writeZipMember(
 	return err
 }
 
-func copyZipStage(tmp, dst string, size int64) error {
-	src, err := os.Open(tmp)
+func (o zipOutput) copyStage(tmp string, size int64) error {
+	src, err := o.root.Open(tmp)
 	if err != nil {
 		return err
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	out, err := o.root.OpenFile(o.name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
 		return errors.Join(err, src.Close())
 	}
-	return finishZipCopy(src, out, size)
+	return o.finishCopy(src, out, size)
 }
 
-func finishZipCopy(src io.ReadCloser, out *os.File, size int64) error {
+func (o zipOutput) finishCopy(src io.ReadCloser, out *os.File, size int64) error {
 	created, err := out.Stat()
 	if err != nil {
 		return errors.Join(err, src.Close(), out.Close())
@@ -415,7 +462,7 @@ func finishZipCopy(src io.ReadCloser, out *os.File, size int64) error {
 	}
 
 	// The name may have been removed or replaced while the output was open.
-	current, statErr := os.Lstat(out.Name())
+	current, statErr := o.root.Lstat(o.name)
 	if errors.Is(statErr, os.ErrNotExist) {
 		return err
 	}
@@ -425,7 +472,7 @@ func finishZipCopy(src io.ReadCloser, out *os.File, size int64) error {
 	if !os.SameFile(created, current) {
 		return err
 	}
-	return errors.Join(err, os.Remove(out.Name()))
+	return errors.Join(err, o.root.Remove(o.name))
 }
 
 func copyZipMember(f *zip.File, dst io.Writer, size int64, bar *mpb.Bar) (err error) {
@@ -456,128 +503,106 @@ func copyZipMember(f *zip.File, dst io.Writer, size int64, bar *mpb.Bar) (err er
 	return nil
 }
 
-// Unzip - https://stackoverflow.com/a/24792688
-func Unzip(src, dest string, filter func(f *zip.File) bool) ([]string, error) {
-
-	var fNames []string
-
+// Unzip extracts the members that filter selects into dest, without their
+// folders, and returns their paths. A file or link that has the name of a member
+// is replaced once the member is complete.
+func Unzip(src, dest string, filter func(f *zip.File) bool) (names []string, err error) {
 	r, err := zip.OpenReader(src)
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if err := r.Close(); err != nil {
-			panic(err)
+	defer func() { err = errors.Join(err, r.Close()) }()
+
+	root, err := OpenFolder(dest, 0o750)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
+
+	for _, f := range r.File {
+		if !filter(f) {
+			continue
 		}
-	}()
+		name := filepath.Base(filepath.Clean(f.Name))
+		if err := unzipMember(root, f, name); err != nil {
+			return nil, fmt.Errorf("failed to extract %q: %w", f.Name, err)
+		}
+		path := filepath.Join(dest, name)
+		Indent(log.Debug, 2)(fmt.Sprintf("Extracted %s from %s", path, filepath.Base(src)))
+		names = append(names, path)
+	}
+	return names, nil
+}
 
-	os.MkdirAll(dest, 0750)
-
-	// Closure to address file descriptors issue with all the deferred .Close() methods
-	extractAndWriteFile := func(f *zip.File) error {
+func unzipMember(root *os.Root, f *zip.File, name string) error {
+	if f.FileInfo().IsDir() {
+		return root.MkdirAll(name, 0o750)
+	}
+	return atomicfile.PublishRoot(root, name, f.Mode().Perm(), func(out *os.File) error {
 		rc, err := f.Open()
 		if err != nil {
 			return err
 		}
-		defer func() {
-			if err := rc.Close(); err != nil {
-				panic(err)
-			}
-		}()
-
-		path := filepath.Join(dest, filepath.Base(filepath.Clean(f.Name)))
-
-		if f.FileInfo().IsDir() {
-			os.MkdirAll(path, 0750)
-		} else {
-			// TODO: add the ability to preserve folder structure if user wants
-			// os.MkdirAll(filepath.Dir(path), 0750)
-			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
-			if err != nil {
-				return err
-			}
-			defer func() {
-				if err := f.Close(); err != nil {
-					panic(err)
-				}
-			}()
-			Indent(log.Debug, 2)(fmt.Sprintf("Extracted %s from %s", path, filepath.Base(src)))
-			_, err = io.Copy(f, rc)
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	for _, f := range r.File {
-		if filter(f) {
-			fNames = append(fNames, filepath.Join(dest, filepath.Base(filepath.Clean(f.Name))))
-			err := extractAndWriteFile(f)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	return fNames, nil
+		_, err = io.Copy(out, rc)
+		return errors.Join(err, rc.Close())
+	})
 }
 
-// UnTarGz - https://stackoverflow.com/a/57640231
-func UnTarGz(tarfile, destPath string) error {
-
+// UnTarGz extracts the files and folders of a gzip-compressed tar archive below
+// destPath. A file or link that has the name of a member is replaced.
+func UnTarGz(tarfile, destPath string) (err error) {
 	r, err := os.Open(tarfile)
 	if err != nil {
 		return err
 	}
-	uncompressedStream, err := gzip.NewReader(r)
+	defer func() { err = errors.Join(err, r.Close()) }()
+	zr, err := gzip.NewReader(r)
 	if err != nil {
 		return err
 	}
+	root, err := OpenFolder(destPath, 0o755)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
 
-	tarReader := tar.NewReader(uncompressedStream)
-
-	for {
-		header, err := tarReader.Next()
-
+	for tr := tar.NewReader(zr); ; {
+		header, err := tr.Next()
 		if err == io.EOF {
-			break
+			return nil
 		}
-
 		if err != nil {
-			return fmt.Errorf("tarReader.Next() failed: %v", err)
+			return fmt.Errorf("failed to read tar header: %w", err)
 		}
-
-		target, err := SanitizeArchivePath(destPath, header.Name)
-		if err != nil {
-			return err
-		}
-
-		switch header.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0755); err != nil {
-				return fmt.Errorf("os.MkdirAll failed: %v", err)
-			}
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-				return fmt.Errorf("os.MkdirAll failed: %v", err)
-			}
-			outFile, err := os.Create(target)
-			if err != nil {
-				return fmt.Errorf("os.Create failed: %v", err)
-			}
-			defer outFile.Close()
-			if _, err := io.Copy(outFile, tarReader); err != nil {
-				return fmt.Errorf("io.Copy failed: %v", err)
-			}
-
-		default:
-			return fmt.Errorf("uknown type: %v in %s",
-				header.Typeflag,
-				header.Name)
+		if err := untarMember(root, header, tr, destPath); err != nil {
+			return fmt.Errorf("failed to extract %q: %w", header.Name, err)
 		}
 	}
-	return nil
+}
+
+func untarMember(root *os.Root, header *tar.Header, in io.Reader, dest string) error {
+	target, err := SanitizeArchivePath(dest, header.Name)
+	if err != nil {
+		return err
+	}
+	name, err := filepath.Rel(dest, target)
+	if err != nil {
+		return err
+	}
+	switch header.Typeflag {
+	case tar.TypeDir:
+		return root.MkdirAll(name, 0o755)
+	case tar.TypeReg:
+		if err := root.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			return err
+		}
+		return atomicfile.PublishRoot(root, name, 0o666, func(out *os.File) error {
+			_, err := io.Copy(out, in)
+			return err
+		})
+	default:
+		return fmt.Errorf("unknown type %v", header.Typeflag)
+	}
 }
 
 func Sha1(in string) (string, error) {

@@ -4,6 +4,7 @@ package yaa
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -84,8 +85,9 @@ type Entry struct {
 	Label string
 	Xat   uint32 // extended attributes
 
-	r          *io.ReadSeeker
+	r          *io.ReadSeeker // nil until the data is known to be in the archive
 	fileOffset int64
+	err        error // why the data is not in the archive
 }
 
 func (e *Entry) String() string {
@@ -165,6 +167,25 @@ func (e *Entry) Read(out []byte) (int, error) {
 		out = out[:e.Size]
 	}
 	return (*e.r).Read(out)
+}
+
+// Err returns the ExtentError of an entry whose data runs past the end of its
+// archive. Such an entry has no Section.
+func (e *Entry) Err() error { return e.err }
+
+// inline reports whether Size bytes of data follow the entry's header. The size
+// in any other entry only describes something that is stored elsewhere.
+func (e *Entry) inline() bool {
+	if e.Type != Metadata {
+		return e.Type == RegularFile
+	}
+	return e.Yop == YOP_MANIFEST || e.Yop == YOP_EXTRACT || e.Yop == YOP_DST_FIXUP
+}
+
+// isPostBOM reports whether e is a BOM that the archive holds, whole or cut.
+func (e *Entry) isPostBOM() bool {
+	return e.Size > 0 && (e.r != nil || e.err != nil) &&
+		strings.EqualFold(filepath.Base(e.Path), "post.bom")
 }
 
 // Section returns the entry's stored bytes for random access, without loading
@@ -310,11 +331,44 @@ func errUnknownField(field string) error {
 	return fmt.Errorf("found unknown %s field: %s", field[:3], field)
 }
 
+const (
+	// DefaultMaxDecoded is 4 GiB. Decoded payloads stay in memory, so 64 times a
+	// real size does not fit. None of the 349 nested payloads in 14 iOS and
+	// watchOS OTAs (26.5 to 27.2) is compressed, so there is no real decoded size
+	// to compare with. The largest of them has 1.5 GB, and is read in place. The
+	// largest post.bom has 48.4 MB, which leaves room for one 88 times as large.
+	DefaultMaxDecoded = 4 << 30
+
+	// maxNesting bounds recursion. The payloads in the same OTAs hold no further
+	// archives, which is one level.
+	maxNesting = 64
+)
+
 type YAA struct {
 	Entries []*Entry
+	// MaxDecoded limits the bytes that the compressed payloads inside one archive
+	// decode to, all together, and the size of its BOM. Zero means DefaultMaxDecoded.
+	MaxDecoded int64
+
 	sr      io.ReadSeeker
 	seen    map[string]int // track seen entries across recursive calls
+	decoded int64          // bytes decoded so far, which the entries keep in memory
 }
+
+// ExtentError reports a record whose data runs past the end of its archive.
+// YAA.Entries holds the records before it, but not Entry.
+type ExtentError struct {
+	Entry *Entry
+	Size  uint64 // bytes that the record declares
+	Left  int64  // bytes from there to the end of the archive
+}
+
+func (e *ExtentError) Error() string {
+	return fmt.Sprintf("YAA.Parse: record '%s' declares %d bytes with %d left in the archive: %v",
+		e.Entry.Path, e.Size, e.Left, io.ErrUnexpectedEOF)
+}
+
+func (e *ExtentError) Unwrap() error { return io.ErrUnexpectedEOF }
 
 func (y *YAA) ReadAt(p []byte, off int64) (n int, err error) {
 	y.sr.Seek(off, io.SeekStart)
@@ -323,10 +377,10 @@ func (y *YAA) ReadAt(p []byte, off int64) (n int, err error) {
 
 func (y *YAA) PostBOM() ([]fs.FileInfo, error) {
 	for _, ent := range y.Entries {
-		if strings.EqualFold(filepath.Base(ent.Path), "post.bom") && ent.Size > 0 {
-			bdata := make([]byte, ent.Size)
-			if _, err := ent.Read(bdata); err != nil {
-				return nil, fmt.Errorf("init: failed to read BOM data: %v", err)
+		if ent.isPostBOM() {
+			bdata, err := y.readAll(ent)
+			if err != nil {
+				return nil, fmt.Errorf("init: failed to read BOM data: %w", err)
 			}
 			bom, err := bom.New(bytes.NewReader(bdata))
 			if err != nil {
@@ -337,6 +391,29 @@ func (y *YAA) PostBOM() ([]fs.FileInfo, error) {
 	}
 	return nil, ErrPostBomNotFound
 }
+
+// readAll returns ent's data. Memory grows with the bytes that are there, since
+// the size is only what the record declares.
+func (y *YAA) readAll(ent *Entry) ([]byte, error) {
+	if ent.err != nil { // a cut BOM counts as missing, so that other entries stay usable
+		return nil, fmt.Errorf("%w: %w", ErrPostBomNotFound, ent.err)
+	}
+	section, ok := ent.Section()
+	if !ok {
+		return nil, fmt.Errorf("no data for %s", ent.Path)
+	}
+	if limit := y.maxDecoded(); section.Size() > limit {
+		return nil, fmt.Errorf("%s of %d bytes exceeds the limit of %d",
+			ent.Path, section.Size(), limit)
+	}
+	data, err := io.ReadAll(section)
+	if err == nil && uint64(len(data)) != ent.Size {
+		err = fmt.Errorf("read %d of %d bytes: %w", len(data), ent.Size, io.ErrUnexpectedEOF)
+	}
+	return data, err
+}
+
+func (y *YAA) maxDecoded() int64 { return cmp.Or(y.MaxDecoded, DefaultMaxDecoded) }
 
 func (y *YAA) FileSize() uint64 {
 	var total uint64
@@ -366,6 +443,7 @@ func (s seekReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return io.ReadFull(s.rs, p)
 }
 
+// Parse adds the entries of the archive from the current position of r to its end.
 func (y *YAA) Parse(r io.ReadSeeker) error {
 	if y.sr == nil {
 		y.sr = r
@@ -373,132 +451,200 @@ func (y *YAA) Parse(r io.ReadSeeker) error {
 	if y.seen == nil {
 		y.seen = make(map[string]int)
 	}
+	return y.parse(r, 0)
+}
 
-	var magic uint32
-	var headerSize uint16
-
-	for {
-		var ent *Entry
-		offset, err := r.Seek(0, io.SeekCurrent)
+func (y *YAA) parse(r io.ReadSeeker, depth int) error {
+	a, err := newArchive(r)
+	if err != nil {
+		return err
+	}
+	for a.pos < a.end {
+		ent, err := a.next()
 		if err != nil {
-			return fmt.Errorf("YAA.Parse: failed to get record offset: %w", err)
+			return err
 		}
-		err = binary.Read(r, binary.LittleEndian, &magic)
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return fmt.Errorf("YAA.Parse: failed to read magic: %w", err)
+		if err := y.parseData(a, ent, depth); err != nil {
+			return err
 		}
+		if err := a.skip(ent, uint64(ent.Xat)); err != nil {
+			return err
+		}
+		y.add(ent)
+	}
+	return nil
+}
 
-		if magic != MagicYAA1 && magic != MagicAA01 {
-			return fmt.Errorf("YAA.Parse: %w at offset %#x: got %#08x, expected YAA1 or AA01", ErrInvalidMagic, offset, magic)
-		}
-		if err := binary.Read(r, binary.LittleEndian, &headerSize); err != nil {
-			return fmt.Errorf("YAA.Parse: failed to read header size: %w", err)
-		}
-		if headerSize <= 5 {
-			return fmt.Errorf("YAA.Parse: invalid header size: %d", headerSize)
-		}
+// archive is a position in the records of an archive. pos never passes end.
+type archive struct {
+	r        io.ReadSeeker
+	at       io.ReaderAt // the same bytes as r
+	pos, end int64
+}
 
-		header := make([]byte, headerSize-uint16(binary.Size(magic))-uint16(binary.Size(headerSize)))
-		if err := binary.Read(r, binary.LittleEndian, &header); err != nil {
-			return fmt.Errorf("YAA.Parse: failed to read header: %w", err)
-		}
+func newArchive(r io.ReadSeeker) (*archive, error) {
+	pos, err := r.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, fmt.Errorf("YAA.Parse: failed to get record offset: %w", err)
+	}
+	end, err := r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, fmt.Errorf("YAA.Parse: failed to find the end of the archive: %w", err)
+	}
+	return &archive{r: r, at: readerAt(r), pos: pos, end: end}, nil
+}
 
-		ent, err = DecodeEntry(bytes.NewReader(header))
-		if err != nil {
-			return fmt.Errorf("YAA.Parse: failed to decode AA entry at offset %#x: %w", offset, err)
-		}
-		log.Debug(ent.String())
+// next reads the header of the next record, up to its data.
+func (a *archive) next() (*Entry, error) {
+	offset := a.pos
+	var fixed struct {
+		Magic uint32
+		Size  uint16 // of the whole header
+	}
+	in := io.NewSectionReader(a.at, a.pos, a.end-a.pos)
+	if err := binary.Read(in, binary.LittleEndian, &fixed.Magic); err != nil {
+		return nil, fmt.Errorf("YAA.Parse: failed to read magic: %w", err)
+	}
+	if fixed.Magic != MagicYAA1 && fixed.Magic != MagicAA01 {
+		return nil, fmt.Errorf("YAA.Parse: %w at offset %#x: got %#08x, expected YAA1 or AA01",
+			ErrInvalidMagic, offset, fixed.Magic)
+	}
+	if err := binary.Read(in, binary.LittleEndian, &fixed.Size); err != nil {
+		return nil, fmt.Errorf("YAA.Parse: failed to read header size: %w", err)
+	}
+	if int(fixed.Size) < binary.Size(fixed) {
+		return nil, fmt.Errorf("YAA.Parse: invalid header size: %d", fixed.Size)
+	}
+	header := make([]byte, int(fixed.Size)-binary.Size(fixed))
+	if _, err := io.ReadFull(in, header); err != nil {
+		return nil, fmt.Errorf("YAA.Parse: failed to read header: %w", err)
+	}
+	ent, err := DecodeEntry(bytes.NewReader(header))
+	if err != nil {
+		return nil, fmt.Errorf("YAA.Parse: failed to decode AA entry at offset %#x: %w",
+			offset, err)
+	}
+	log.Debug(ent.String())
+	a.pos += int64(fixed.Size)
+	return ent, nil
+}
 
+// skip moves past size bytes of ent's data, which must all be in the archive.
+func (a *archive) skip(ent *Entry, size uint64) error {
+	if left := a.end - a.pos; size > uint64(left) {
+		return &ExtentError{Entry: ent, Size: size, Left: left}
+	}
+	a.pos += int64(size)
+	return nil
+}
+
+// parseData moves past the data of ent, and past its ECC data.
+func (y *YAA) parseData(a *archive, ent *Entry, depth int) error {
+	if !ent.inline() {
 		if ent.Type == Metadata {
-			ent.fileOffset, _ = r.Seek(0, io.SeekCurrent)
-			ent.r = &r
-			switch ent.Yop {
-			case YOP_MANIFEST:
-				if _, err := r.Seek(int64(ent.Size), io.SeekCurrent); err != nil {
-					return fmt.Errorf("YAA.Parse: failed to seek to next entry: %w", err)
-				}
-			case YOP_EXTRACT, YOP_DST_FIXUP:
-				// The payload is a nested archive. Parse it in place so its entries
-				// read from r; a copy would stay referenced by every nested entry,
-				// keeping the whole payload in memory for the life of the archive.
-				end, err := r.Seek(0, io.SeekEnd)
-				if err != nil {
-					return fmt.Errorf("YAA.Parse: failed to find the end of the archive: %w", err)
-				}
-				if ent.Size > uint64(end-ent.fileOffset) {
-					return fmt.Errorf("YAA.Parse: failed to read aa pbzx patch data: %w", io.ErrUnexpectedEOF)
-				}
-				payload := io.NewSectionReader(readerAt(r), ent.fileOffset, int64(ent.Size))
-				isPBZX, err := util.IsPBZXData(payload)
-				if err != nil {
-					return fmt.Errorf("YAA.Parse: failed to check if data is pbzx: %w", err)
-				}
-				if _, err := payload.Seek(0, io.SeekStart); err != nil {
-					return fmt.Errorf("YAA.Parse: failed to rewind aa patch data: %w", err)
-				}
-				var nested io.ReadSeeker = payload
-				if isPBZX {
-					var pbuf bytes.Buffer
-					if err := pbzx.Extract(context.Background(), payload, &pbuf, runtime.NumCPU()); err != nil {
-						return fmt.Errorf("YAA.Parse: failed to extract aa pbzx patch data: %w", err)
-					}
-					nested = bytes.NewReader(pbuf.Bytes())
-				}
-				if err := y.Parse(nested); err != nil {
-					return fmt.Errorf("YAA.Parse: failed to parse aa patch: %w", err)
-				}
-				if _, err := r.Seek(ent.fileOffset+int64(ent.Size), io.SeekStart); err != nil {
-					return fmt.Errorf("YAA.Parse: failed to seek to next entry: %w", err)
-				}
-			default:
-				log.Warnf("YAA.Parse: unsupported YOP operation: %s (let author know)", ent.Yop)
-			}
+			log.Warnf("YAA.Parse: unsupported YOP operation: %s (let author know)", ent.Yop)
 		}
+		return nil
+	}
+	start := a.pos
+	if err := a.skip(ent, ent.Size); err != nil {
+		ent.err = err
+		return err
+	}
+	ent.fileOffset, ent.r = start, &a.r
+	switch {
+	case ent.Type == RegularFile:
+		return a.skip(ent, uint64(ent.Yec))
+	case ent.Yop == YOP_MANIFEST:
+		return nil
+	default:
+		return y.parseNested(io.NewSectionReader(a.at, start, int64(ent.Size)), depth+1)
+	}
+}
 
-		if ent.Type == RegularFile {
-			ent.fileOffset, _ = r.Seek(0, io.SeekCurrent)
-			ent.r = &r
-			// skip file data
-			if _, err := r.Seek(int64(ent.Size), io.SeekCurrent); err != nil {
-				return fmt.Errorf("YAA.Parse: failed to seek to next entry: %w", err)
-			}
-			if ent.Yec > 0 {
-				// skip ECC data
-				if _, err := r.Seek(int64(ent.Yec), io.SeekCurrent); err != nil {
-					return fmt.Errorf("YAA.Parse: failed to seek to next entry: %w", err)
-				}
-			}
-		}
-
-		if ent.Xat > 0 {
-			// skip extended attributes
-			if _, err := r.Seek(int64(ent.Xat), io.SeekCurrent); err != nil {
-				return fmt.Errorf("YAA.Parse: failed to seek to next entry: %w", err)
-			}
-		}
-
-		if idx, ok := y.seen[ent.Path]; ok {
-			y.Entries[idx-1].Uid = ent.Uid
-			y.Entries[idx-1].Gid = ent.Gid
-			y.Entries[idx-1].Mod = ent.Mod
-			y.Entries[idx-1].Flag = ent.Flag
-			y.Entries[idx-1].Mtm = ent.Mtm
-			y.Entries[idx-1].Btm = ent.Btm
-			y.Entries[idx-1].Ctm = ent.Ctm
-			copy(y.Entries[idx-1].Sh2[:], ent.Sh2[:])
-		} else {
-			y.Entries = append(y.Entries, ent)
-			// add to seen
-			if len(ent.Path) > 0 {
-				y.seen[ent.Path] = len(y.Entries)
-			}
+// parseNested parses a payload that is itself an archive. An uncompressed one is
+// parsed in place: a copy would stay referenced by every nested entry, keeping
+// the whole payload in memory for the life of the archive.
+func (y *YAA) parseNested(payload *io.SectionReader, depth int) error {
+	if depth > maxNesting {
+		return fmt.Errorf("YAA.Parse: archives are nested more than %d levels deep", maxNesting)
+	}
+	isPBZX, err := util.IsPBZXData(payload)
+	if err != nil {
+		return fmt.Errorf("YAA.Parse: failed to check if data is pbzx: %w", err)
+	}
+	if _, err := payload.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("YAA.Parse: failed to rewind aa patch data: %w", err)
+	}
+	nested := io.ReadSeeker(payload)
+	if isPBZX {
+		if nested, err = y.decode(payload); err != nil {
+			return fmt.Errorf("YAA.Parse: failed to extract aa pbzx patch data: %w", err)
 		}
 	}
-
+	if err := y.parse(nested, depth); err != nil {
+		return fmt.Errorf("YAA.Parse: failed to parse aa patch: %w", err)
+	}
 	return nil
+}
+
+// decode inflates a PBZX payload into memory, and charges it to MaxDecoded.
+func (y *YAA) decode(payload *io.SectionReader) (*bytes.Reader, error) {
+	limit := y.maxDecoded()
+	size, err := pbzx.DecodedSize(payload)
+	if err != nil {
+		return nil, err
+	}
+	if size > limit-y.decoded {
+		return nil, fmt.Errorf("payload of %d bytes after %d decoded bytes exceeds the limit of %d",
+			size, y.decoded, limit)
+	}
+	if _, err := payload.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	out := limitedBuffer{left: size}
+	if err := pbzx.Extract(context.Background(), payload, &out, runtime.NumCPU()); err != nil {
+		return nil, err
+	}
+	y.decoded += size
+	return bytes.NewReader(out.buf.Bytes()), nil
+}
+
+// limitedBuffer refuses more bytes than the stream declares, whichever decoder
+// writes them. The buffer is not embedded: io.Copy would use its ReadFrom, which
+// skips the check.
+type limitedBuffer struct {
+	buf  bytes.Buffer
+	left int64
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if int64(len(p)) > b.left {
+		return 0, fmt.Errorf("the stream decodes to more than its declared size")
+	}
+	b.left -= int64(len(p))
+	return b.buf.Write(p)
+}
+
+// add keeps ent, or updates the entry that already has its path.
+func (y *YAA) add(ent *Entry) {
+	idx, ok := y.seen[ent.Path]
+	if !ok {
+		y.Entries = append(y.Entries, ent)
+		if len(ent.Path) > 0 {
+			y.seen[ent.Path] = len(y.Entries)
+		}
+		return
+	}
+	old := y.Entries[idx-1]
+	old.Uid = ent.Uid
+	old.Gid = ent.Gid
+	old.Mod = ent.Mod
+	old.Flag = ent.Flag
+	old.Mtm = ent.Mtm
+	old.Btm = ent.Btm
+	old.Ctm = ent.Ctm
+	old.Sh2 = ent.Sh2
 }
 
 const (

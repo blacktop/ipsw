@@ -865,3 +865,42 @@ func TestPublishDanglingParent(t *testing.T) {
 		}
 	}
 }
+
+// racedFolder locates a name in out/dir, then swaps that folder for a link to
+// base/outside, as another process could between the check and the move.
+func racedFolder(t *testing.T) (base, name string, out *outputFolder) {
+	t.Helper()
+	base = realTempDir(t)
+	for _, dir := range []string{"out/dir", "out/stage", "outside"} {
+		mustDo(t, os.MkdirAll(filepath.Join(base, dir), 0o750))
+	}
+	mustDo(t, os.WriteFile(filepath.Join(base, "out/stage/file"), []byte("new"), 0o600))
+	mustDo(t, os.WriteFile(filepath.Join(base, "outside/kept"), []byte("old"), 0o600))
+	out, err := openOutput(filepath.Join(base, "out"))
+	mustDo(t, err)
+	t.Cleanup(func() { _ = out.Close() })
+	name, err = out.locate("dir/kept")
+	mustDo(t, err)
+	mustDo(t, os.Remove(filepath.Join(base, "out/dir")))
+	mustDo(t, os.Symlink("../outside", filepath.Join(base, "out/dir")))
+	return base, name, out
+}
+
+func TestOutputFolderRefusesRacedLink(t *testing.T) {
+	base, name, out := racedFolder(t)
+	dest := filepath.Join(base, "out", name)
+	staged := filepath.Join(base, "out/stage/file")
+	for op, err := range map[string]error{
+		"rename": out.rename(staged, name, dest),
+		"mkdir":  out.mkdirParent("dir/a/new", filepath.Join(base, "out/dir/a/new")),
+		"link":   out.root.Link("stage/file", "dir/new"),
+		"tree":   movePayloadTree(out.root, "stage", "dir", func(string) {}),
+	} {
+		if err == nil {
+			t.Errorf("%s went through a link that leads outside", op)
+		}
+	}
+	checkTree(t, filepath.Join(base, "outside"), "kept")
+	checkBytes(t, filepath.Join(base, "outside/kept"), []byte("old"))
+	checkBytes(t, staged, []byte("new"))
+}

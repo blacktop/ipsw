@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -249,10 +251,16 @@ func (r *Reader) init(rdr io.ReaderAt, size int64) (err error) {
 	r.r = rdr
 	r.yaa = &yaa.YAA{}
 	rs := io.NewSectionReader(rdr, 0, size)
-	if err := r.yaa.Parse(rs); err != nil {
-		return err
+	err = r.yaa.Parse(rs)
+	// An OTA that was cut short still lists the file the cut is in, and opening
+	// that file fails. A cut in ECC data or attributes is refused, and so is one
+	// inside a nested archive, which comes wrapped.
+	if cut, ok := err.(*yaa.ExtentError); ok && cut.Entry.Err() != nil &&
+		cut.Entry.Type == yaa.RegularFile && cut.Entry.Size <= math.MaxInt64 {
+		r.yaa.Entries = append(r.yaa.Entries, cut.Entry)
+		return nil
 	}
-	return nil
+	return err
 }
 
 // toValidName coerces name to be a valid name for fs.FS.Open.
@@ -403,59 +411,74 @@ func (r *Reader) initPayloadMap() (perr error) {
 	r.payloadMapOnce.Do(func() {
 		pre := regexp.MustCompile(`^payload.\d+$`)
 		r.payloadMap = make(map[string]string)
-		hdr := make([]byte, binary.Size(pbzx.Header{}))
-		var pbuf bytes.Buffer
 		for _, file := range r.Files() {
-			if file.isDir {
+			if file.isDir || !pre.MatchString(file.Base()) {
 				continue
 			}
-			if pre.MatchString(file.Base()) {
-				f, err := r.Open(file.Name(), false)
-				if err != nil {
-					perr = err
-					return
-				}
-				defer f.Close()
-				var header pbzx.Header
-				if err := binary.Read(f, binary.BigEndian, &header); err != nil {
-					perr = fmt.Errorf("failed to read pbzx header: %v", err)
-					return
-				}
-				if err := binary.Write(bytes.NewBuffer(hdr[:0]), binary.BigEndian, &header); err != nil {
-					perr = fmt.Errorf("failed to write pbzx header: %v", err)
-					return
-				}
-				cache := make([]byte, header.DeflateSize)
-				if _, err := f.Read(cache); err != nil {
-					perr = fmt.Errorf("failed to read pbzx block: %v", err)
-					return
-				}
-				block := make([]byte, len(hdr)+int(header.DeflateSize))
-				copy(block, hdr)
-				copy(block[len(hdr):], cache)
-				if err := pbzx.Extract(context.Background(), bytes.NewReader(block), &pbuf, runtime.NumCPU()); err != nil {
-					perr = err
-					return
-				}
-				aa := &yaa.YAA{}
-				if err := aa.Parse(bytes.NewReader(pbuf.Bytes())); err != nil {
-					if !errors.Is(err, io.ErrUnexpectedEOF) {
-						perr = fmt.Errorf("failed to parse payload: %v", err)
-						return
-					}
-				}
-				for _, entry := range aa.Entries {
-					if entry.Type == yaa.RegularFile && entry.Path != "" && entry.Size > 0 {
-						r.payloadMap[file.Name()] = entry.Path
-						pbuf.Reset()
-						break
-					}
-				}
+			first, err := r.firstPayloadPath(file)
+			if err != nil {
+				perr = err
+				return
+			}
+			if first != "" {
+				r.payloadMap[file.Name()] = first
 			}
 		}
 	})
 
 	return
+}
+
+// firstPayloadPath decodes the first block of a payload, and returns the path of
+// the first file that starts in it, or "" when there is none.
+func (r *Reader) firstPayloadPath(file *File) (string, error) {
+	f, err := r.Open(file.Name(), false)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	block, err := decodeFirstBlock(f)
+	if err != nil {
+		return "", err
+	}
+	aa := &yaa.YAA{}
+	err = aa.Parse(bytes.NewReader(block))
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return "", fmt.Errorf("failed to parse payload: %v", err)
+	}
+	if cut, ok := errors.AsType[*yaa.ExtentError](err); ok { // it goes on in the next block
+		aa.Entries = append(aa.Entries, cut.Entry)
+	}
+	for _, entry := range aa.Entries {
+		if hasData(entry) {
+			return entry.Path, nil
+		}
+	}
+	return "", nil
+}
+
+func hasData(entry *yaa.Entry) bool {
+	return entry.Type == yaa.RegularFile && entry.Path != "" && entry.Size > 0
+}
+
+// decodeFirstBlock decodes the first block of a pbzx stream.
+func decodeFirstBlock(r io.Reader) ([]byte, error) {
+	var header pbzx.Header
+	if err := binary.Read(r, binary.BigEndian, &header); err != nil {
+		return nil, fmt.Errorf("failed to read pbzx header: %v", err)
+	}
+	if header.DeflateSize > math.MaxInt64 {
+		return nil, fmt.Errorf("invalid pbzx block size: %d", header.DeflateSize)
+	}
+	var block, decoded bytes.Buffer
+	if err := binary.Write(&block, binary.BigEndian, &header); err != nil {
+		return nil, fmt.Errorf("failed to write pbzx header: %v", err)
+	}
+	if _, err := io.CopyN(&block, r, int64(header.DeflateSize)); err != nil {
+		return nil, fmt.Errorf("failed to read pbzx block: %v", err)
+	}
+	err := pbzx.Extract(context.Background(), &block, &decoded, runtime.NumCPU())
+	return decoded.Bytes(), err
 }
 
 func fileEntryLess(x, y string) bool {
@@ -492,27 +515,19 @@ func (r *Reader) GetPayloadFiles(pattern, payloadRange, output string) error {
 // string per OTA member.
 func (r *Reader) GetPayloadFilesWithCallback(pattern, payloadRange, output string, onFile func(dst string)) error {
 	r.initFileList()
-	pre := regexp.MustCompile(`^payload.\d+$`)
-	if payloadRange != "" {
-		// payloadRange comes straight from --range, so it must never panic.
-		var err error
-		if pre, err = regexp.Compile(payloadRange); err != nil {
-			return wrapPhase(PhasePayloadExtract, "",
-				fmt.Errorf("failed to compile payload range regex '%s': %w", payloadRange, err))
+	// The reported paths are clean, and "link/.." is not the link's parent.
+	output = filepath.Clean(output)
+	payloads, err := r.payloadsInRange(payloadRange)
+	if err != nil {
+		return wrapPhase(PhasePayloadExtract, "", err)
+	}
+	if len(payloads) > 0 {
+		if err := r.checkPayloadCodec(payloads[0]); err != nil {
+			return wrapPhase(PhasePayloadExtract, payloads[0].Base(), err)
 		}
 	}
 	var errs []error
-	checked := false
-	for _, file := range r.Files() {
-		if file.isDir || !pre.MatchString(file.Base()) {
-			continue
-		}
-		if !checked {
-			checked = true
-			if err := r.checkPayloadCodec(file); err != nil {
-				return wrapPhase(PhasePayloadExtract, file.Base(), err)
-			}
-		}
+	for _, file := range payloads {
 		if err := r.getPayloadFile(file, pattern, output, onFile); err != nil {
 			errs = append(errs, wrapPhase(PhasePayloadExtract, file.Base(), err))
 		}
@@ -521,6 +536,23 @@ func (r *Reader) GetPayloadFilesWithCallback(pattern, payloadRange, output strin
 		errs = append(errs, wrapPhase(PhasePayloadExtract, payloadLinksName, err))
 	}
 	return errors.Join(errs...)
+}
+
+// payloadsInRange returns the members whose base name matches the regex
+// payloadRange, or every payload when it is empty.
+func (r *Reader) payloadsInRange(payloadRange string) ([]*File, error) {
+	// payloadRange comes straight from --range, so it must never panic.
+	pre, err := regexp.Compile(cmp.Or(payloadRange, `^payload.\d+$`))
+	if err != nil {
+		return nil, fmt.Errorf("failed to compile payload range regex '%s': %w", payloadRange, err)
+	}
+	var payloads []*File
+	for _, file := range r.Files() {
+		if !file.isDir && pre.MatchString(file.Base()) {
+			payloads = append(payloads, file)
+		}
+	}
+	return payloads, nil
 }
 
 // payloadLinksName is the payloadv2 manifest of hardlink groups. Each "=path"
@@ -567,49 +599,76 @@ func (r *Reader) linkPayloadNames(pattern, output string, onFile func(dst string
 // returns how many names it linked and how many it skipped for lack of an
 // extracted carrier. A name the tree already holds is left as extracted.
 func linkPayloadNames(links io.Reader, match *regexp.Regexp, output string, onFile func(dst string)) (linked, skipped int, err error) {
+	out, err := openOutput(output)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, 0, nil // Nothing was extracted, so there is nothing to link.
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { err = errors.Join(err, out.Close()) }()
+
+	linker := payloadLinker{match: match, onFile: onFile}
+	linker.carrier = payloadCarrier{out: out, output: output}
 	sc := bufio.NewScanner(links)
 	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	carrier := payloadCarrier{output: output}
 	for n := 1; sc.Scan(); n++ {
-		line := sc.Text()
-		switch {
-		case line == "":
-			continue
-		case line[0] == '=':
-			carrier = payloadCarrier{output: output, name: line[1:]}
-		case line[0] == '+':
-			if carrier.name == "" {
-				return linked, skipped, fmt.Errorf("line %d: %q has no preceding \"=\" carrier", n, line)
-			}
-			name := line[1:]
-			if !match.MatchString(name) {
-				continue
-			}
-			dst, missing, err := carrier.link(name)
-			if err != nil {
-				return linked, skipped, err
-			}
-			if missing {
-				skipped++
-			}
-			if dst == "" {
-				continue
-			}
-			linked++
-			if onFile != nil {
-				onFile(dst)
-			}
-		default:
-			return linked, skipped, fmt.Errorf("line %d: unexpected prefix in %q", n, line)
+		if err := linker.line(sc.Text()); err != nil {
+			return linker.linked, linker.skipped, fmt.Errorf("line %d: %w", n, err)
 		}
 	}
-	return linked, skipped, sc.Err()
+	return linker.linked, linker.skipped, sc.Err()
+}
+
+// payloadLinker applies the lines of links.txt in order.
+type payloadLinker struct {
+	match           *regexp.Regexp
+	onFile          func(dst string)
+	carrier         payloadCarrier
+	linked, skipped int
+}
+
+func (l *payloadLinker) line(line string) error {
+	switch {
+	case line == "":
+		return nil
+	case line[0] == '=':
+		l.carrier = payloadCarrier{out: l.carrier.out, output: l.carrier.output, name: line[1:]}
+		return nil
+	case line[0] != '+':
+		return fmt.Errorf("unexpected prefix in %q", line)
+	case l.carrier.name == "":
+		return fmt.Errorf("%q has no preceding \"=\" carrier", line)
+	case l.match.MatchString(line[1:]):
+		return l.link(line[1:])
+	}
+	return nil
+}
+
+func (l *payloadLinker) link(name string) error {
+	dst, missing, err := l.carrier.link(name)
+	if err != nil {
+		return err
+	}
+	if missing {
+		l.skipped++
+	}
+	if dst == "" {
+		return nil
+	}
+	l.linked++
+	if l.onFile != nil {
+		l.onFile(dst)
+	}
+	return nil
 }
 
 // payloadCarrier is one "=" file of links.txt, below the folder output.
 type payloadCarrier struct {
+	out          *outputFolder
 	output, name string
-	checked      bool // check accepted the file, which nothing later replaces.
+	source       string      // the file's name in out, once check accepted it
+	info         fs.FileInfo // the regular file that source named then
 }
 
 // link gives the carrier the name below output and returns its path, or "" when
@@ -623,22 +682,72 @@ func (c *payloadCarrier) link(name string) (dst string, missing bool, err error)
 	if info == nil {
 		return "", err == nil, err
 	}
-	if err := utils.CheckPathParent(c.output, dst); err != nil {
+	target, err := c.locate(dst)
+	if err != nil {
 		return "", false, err
 	}
-	if _, err := os.Lstat(dst); err == nil {
+	if _, err := c.out.root.Lstat(target); err == nil {
 		return "", false, nil // A taken name needs no usable carrier.
 	}
 	if err := c.check(src, info); err != nil {
 		return "", false, err
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-		return "", false, fmt.Errorf("failed to create dir for %s: %w", name, err)
+	if err := c.out.mkdirParent(target, dst); err != nil {
+		return "", false, err
 	}
-	if err := os.Link(src, dst); err != nil {
+	if err := c.publish(target); err != nil {
 		return "", false, fmt.Errorf("failed to link %s to %s: %w", name, c.name, err)
 	}
 	return dst, false, nil
+}
+
+// publish gives the file that check accepted the free name target. Link does not
+// follow a symlink that has replaced the file since, but links the symlink
+// itself, so the link is made under a private name and looked at first.
+func (c *payloadCarrier) publish(target string) (err error) {
+	root := c.out.root
+	staged := filepath.Join(filepath.Dir(target), ".ota_payload_link"+rand.Text())
+	if err := root.Link(c.source, staged); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, root.Remove(staged)) }()
+	if err := c.verify(staged); err != nil {
+		return err
+	}
+	if err := root.Link(staged, target); err != nil {
+		return err
+	}
+	return c.verify(target)
+}
+
+// verify refuses name unless it is a link to the file that check accepted.
+func (c *payloadCarrier) verify(name string) error {
+	info, err := c.out.root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(info, c.info) {
+		return fmt.Errorf("refusing to use %s, which was replaced (mode %v)",
+			c.source, info.Mode())
+	}
+	return nil
+}
+
+// locate is outputFolder.locate for a path that was joined to output. Joining to
+// "" keeps an absolute path.
+func (c *payloadCarrier) locate(path string) (string, error) {
+	folder := c.out.path
+	if filepath.IsAbs(path) && !filepath.IsAbs(folder) {
+		var err error
+		if folder, err = filepath.Abs(folder); err != nil {
+			return "", err
+		}
+	}
+	rel, err := filepath.Rel(folder, path)
+	if err != nil {
+		return "", err
+	}
+	return c.out.locate(rel)
 }
 
 // find returns the path of the carrier and its info, which is nil when the
@@ -655,21 +764,33 @@ func (c *payloadCarrier) find() (src string, info fs.FileInfo, err error) {
 	return src, info, err
 }
 
-// check refuses a carrier that is not in output, and a link to such a file:
-// link(2) on macOS follows it.
+// check refuses a carrier that is not in output, or is a link to such a file.
+// A link is replaced by the file it leads to: link(2) follows it on macOS only.
+// The first call settles which file the carrier is, and publish holds to it.
 func (c *payloadCarrier) check(src string, info fs.FileInfo) error {
-	if c.checked {
+	if c.source != "" {
 		return nil
 	}
-	if err := utils.CheckPathParent(c.output, src); err != nil {
+	source, err := c.locate(src)
+	if err != nil {
 		return err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		if err := utils.CheckLinkTarget(c.output, src); err != nil {
 			return err
 		}
+		if source, err = c.out.resolve(source); err != nil {
+			return err
+		}
 	}
-	c.checked = true
+	if info, err = c.out.root.Lstat(source); err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to use %s, which is not a regular file (mode %v)",
+			src, info.Mode())
+	}
+	c.source, c.info = source, info
 	return nil
 }
 
@@ -787,7 +908,14 @@ func (r *Reader) getPayloadFile(file *File, pattern, output string, onFile func(
 	// The debug line costs a stat per file, so skip it when nobody sees it.
 	logger, ok := log.Log.(*log.Logger)
 	debug := !ok || logger.Level <= log.DebugLevel
-	if err := movePayloadTree(tmpdir, output, func(fname string) {
+	out, err := openOutput(output)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, out.Close()) }()
+	staged := filepath.Base(tmpdir)
+	if err := movePayloadTree(out.root, staged, ".", func(name string) {
+		fname := filepath.Join(output, name)
 		if debug {
 			if fi, err := os.Lstat(fname); err == nil {
 				utils.Indent(log.Debug, 2)(fmt.Sprintf("Extracting from '%s' -> %s\t%s", file.Base(), humanize.Bytes(uint64(fi.Size())), fname))
@@ -802,21 +930,20 @@ func (r *Reader) getPayloadFile(file *File, pattern, output string, onFile func(
 	return nil
 }
 
-// movePayloadTree moves everything staged in src into dst, which is on the
-// same file system, and calls moved for each file and link in name order. A
-// folder dst lacks is moved whole, with one rename; a folder both hold is
-// merged entry by entry. A folder moved in keeps no more than the mode bits a
-// folder made here has.
-func movePayloadTree(src, dst string, moved func(fname string)) error {
-	entries, err := os.ReadDir(src)
+// movePayloadTree moves everything staged in src into dst, both folders in root,
+// and calls moved for each file and link in name order. A folder dst lacks is
+// moved whole, with one rename; a folder both hold is merged entry by entry. A
+// folder moved in keeps no more than the mode bits a folder made here has.
+func movePayloadTree(root *os.Root, src, dst string, moved func(name string)) error {
+	entries, err := readDir(root, src)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
 		from, to := filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())
 		if e.IsDir() {
-			err = movePayloadDir(from, to, moved)
-		} else if err = os.Rename(from, to); err == nil {
+			err = movePayloadDir(root, from, to, moved)
+		} else if err = root.Rename(from, to); err == nil {
 			moved(to)
 		}
 		if err != nil {
@@ -826,30 +953,53 @@ func movePayloadTree(src, dst string, moved func(fname string)) error {
 	return nil
 }
 
+// readDir returns the entries of the folder name in root, sorted by name.
+func readDir(root *os.Root, name string) ([]fs.DirEntry, error) {
+	dir, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := dir.ReadDir(-1)
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return cmp.Compare(a.Name(), b.Name()) })
+	return entries, errors.Join(err, dir.Close())
+}
+
 // movePayloadDir moves a staged folder into place with one rename, or merges
 // it into a folder already there.
-func movePayloadDir(from, to string, moved func(fname string)) error {
-	err := os.Rename(from, to)
+func movePayloadDir(root *os.Root, from, to string, moved func(name string)) error {
+	err := root.Rename(from, to)
 	if errors.Is(err, fs.ErrExist) {
-		return movePayloadTree(from, to, moved)
+		return movePayloadTree(root, from, to, moved)
 	}
 	if err != nil {
 		return err
 	}
-	return filepath.WalkDir(to, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
+	return finishPayloadDir(root, to, moved)
+}
+
+// finishPayloadDir reports the files of a folder that was moved whole, and
+// limits the modes of the folders in it.
+func finishPayloadDir(root *os.Root, dir string, moved func(name string)) error {
+	info, err := root.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if err := root.Chmod(dir, info.Mode().Perm()&0o750); err != nil {
+		return err
+	}
+	entries, err := readDir(root, dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		name := filepath.Join(dir, e.Name())
+		if !e.IsDir() {
+			moved(name)
+		} else if err := finishPayloadDir(root, name, moved); err != nil {
 			return err
 		}
-		if !d.IsDir() {
-			moved(path)
-			return nil
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		return os.Chmod(path, fi.Mode().Perm()&0o750)
-	})
+	}
+	return nil
 }
 
 // extractPayloadToTemp unpacks the parts of a payloadv2 member matching
@@ -1545,7 +1695,7 @@ func (r *otaReader) Close() error { return r.rc.Close() }
 
 // Section returns the member's stored bytes for random access, without
 // loading them. ok is false for a member that has to be read from the start,
-// as in a ZIP OTA.
+// as in a ZIP OTA, and for one that the OTA was cut short in.
 func (f *File) Section() (section *io.SectionReader, ok bool) {
 	if f.entry == nil {
 		return nil, false
@@ -1571,12 +1721,9 @@ func (f *File) Open(decomp bool) (io.ReadCloser, error) {
 	if f.zfile != nil {
 		return f.openZip(decomp)
 	}
-	section, ok := f.Section()
-	if !ok {
-		return nil, fmt.Errorf("no data for %s", f.name)
-	}
-	if err := checkExtent(section); err != nil {
-		return nil, fmt.Errorf("failed to read the end of %s: %w", f.name, err)
+	section, err := f.data()
+	if err != nil {
+		return nil, err
 	}
 	var head [4]byte
 	if _, err := section.ReadAt(head[:], 0); err != nil && err != io.EOF {
@@ -1586,6 +1733,22 @@ func (f *File) Open(decomp bool) (io.ReadCloser, error) {
 		return &otaReader{rc: decodePBZX(section, func() error { return nil }), f: f}, nil
 	}
 	return &otaReader{rc: io.NopCloser(section), f: f}, nil
+}
+
+// data returns the Section of a member that is not in a ZIP OTA. It fails when
+// the OTA was cut short inside the member.
+func (f *File) data() (*io.SectionReader, error) {
+	section, ok := f.Section()
+	if !ok {
+		if f.entry != nil && f.entry.Err() != nil {
+			return nil, fmt.Errorf("failed to read %s: %w", f.name, f.entry.Err())
+		}
+		return nil, fmt.Errorf("no data for %s", f.name)
+	}
+	if err := checkExtent(section); err != nil {
+		return nil, fmt.Errorf("failed to read the end of %s: %w", f.name, err)
+	}
+	return section, nil
 }
 
 // checkExtent fails with io.ErrUnexpectedEOF when the archive ends before the

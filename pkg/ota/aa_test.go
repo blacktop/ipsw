@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path"
@@ -1633,6 +1634,61 @@ func TestLinkPayloadNamesRefusesDanglingCarrier(t *testing.T) {
 	checkTree(t, base, "out/", "out/alias", "out/carrier", "outside/", "outside/kept")
 }
 
+// swapCarrier moves base/out/carrier aside and puts replacement at its name.
+func swapCarrier(t *testing.T, base, replacement string) {
+	t.Helper()
+	carrier := filepath.Join(base, "out/carrier")
+	mustDo(t, os.Rename(carrier, filepath.Join(base, "out/moved")))
+	if replacement == "link" {
+		mustDo(t, os.Symlink("../outside/kept", carrier))
+	} else {
+		mustDo(t, os.WriteFile(carrier, []byte(replacement), 0o600))
+	}
+}
+
+func TestLinkPayloadNamesRefusesSwappedCarrier(t *testing.T) {
+	for _, replacement := range []string{"link", "another file"} {
+		t.Run(replacement, func(t *testing.T) {
+			base := linkFixture(t)
+			var calls []string
+			linked, _, err := linkPayloadNames(strings.NewReader("=carrier\n+first\n+second\n"),
+				regexp.MustCompile("."), filepath.Join(base, "out"), func(dst string) {
+					calls = append(calls, filepath.Base(dst))
+					swapCarrier(t, base, replacement)
+				})
+			if linked != 1 || !slices.Equal(calls, []string{"first"}) {
+				t.Errorf("linked %d names, calls %q, want only first", linked, calls)
+			}
+			if err == nil || !strings.Contains(err.Error(), "failed to link second to carrier") ||
+				!strings.Contains(err.Error(), "refusing to use carrier") {
+				t.Errorf("error = %v, want a refusal of second", err)
+			}
+			checkTree(t, base, "out/", "out/carrier", "out/first", "out/moved",
+				"outside/", "outside/kept")
+			checkBytes(t, filepath.Join(base, "out/first"), []byte("out/carrier"))
+		})
+	}
+}
+
+// A name that another process takes after the check for it must keep its file.
+func TestPublishKeepsTakenName(t *testing.T) {
+	base := linkFixture(t)
+	out, err := openOutput(filepath.Join(base, "out"))
+	mustDo(t, err)
+	defer func() { mustDo(t, out.Close()) }()
+	c := payloadCarrier{out: out, output: out.path, name: "carrier"}
+	src, info, err := c.find()
+	mustDo(t, err)
+	mustDo(t, c.check(src, info))
+	taken := filepath.Join(base, "out/taken")
+	mustDo(t, os.WriteFile(taken, []byte("taken"), 0o600))
+	if err := c.publish("taken"); !errors.Is(err, fs.ErrExist) {
+		t.Errorf("error = %v, want fs.ErrExist", err)
+	}
+	checkTree(t, filepath.Join(base, "out"), "carrier", "taken")
+	checkBytes(t, taken, []byte("taken"))
+}
+
 // outputSpellings are the ways a test names the folder base/out.
 var outputSpellings = []struct{ name, cwd, output string }{
 	{"plain", ".", "out"},
@@ -1927,6 +1983,90 @@ func TestOpenRefusesMemberPastArchiveEnd(t *testing.T) {
 	}
 }
 
+// openers open archive with NewOTA and, from a file, with Open.
+func openers(t *testing.T, archive []byte) map[string]func() (*AA, error) {
+	t.Helper()
+	name := filepath.Join(t.TempDir(), "ota")
+	mustDo(t, os.WriteFile(name, archive, 0o600))
+	return map[string]func() (*AA, error){
+		"NewOTA": func() (*AA, error) {
+			return NewOTA(bytes.NewReader(archive), int64(len(archive)))
+		},
+		"Open": func() (*AA, error) {
+			a, err := Open(name, nil)
+			if err == nil {
+				t.Cleanup(func() { _ = a.Close() })
+			}
+			return a, err
+		},
+	}
+}
+
+func TestCutMemberHasNoSection(t *testing.T) {
+	archive := appleArchive([]archiveMember{{"first", []byte("whole")}, {"member", []byte("data")}})
+	for name, open := range openers(t, archive[:len(archive)-1]) {
+		t.Run(name, func(t *testing.T) {
+			a, err := open()
+			mustDo(t, err)
+			files := a.Files()
+			if len(files) != 2 || files[1].Name() != "member" || files[1].Size() != 4 {
+				t.Fatalf("files = %v, want first and member", files)
+			}
+			if section, ok := files[1].Section(); ok {
+				t.Errorf("the cut member has a section of %d bytes", section.Size())
+			}
+			if _, err := files[1].Open(false); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("open = %v, want io.ErrUnexpectedEOF", err)
+			}
+			if _, ok := files[0].Section(); !ok {
+				t.Error("the whole member has no section")
+			}
+		})
+	}
+}
+
+// A cut in post.bom must not keep the other members from being found.
+func TestCutBOMKeepsOtherMembers(t *testing.T) {
+	archive := appleArchive([]archiveMember{
+		{"second", []byte("2")}, {"first", []byte("1")}, {"post.bom", []byte("data")}})
+	for name, open := range openers(t, archive[:len(archive)-1]) {
+		t.Run(name, func(t *testing.T) {
+			a, err := open()
+			mustDo(t, err)
+			for member, want := range map[string]string{"first": "1", "second": "2"} {
+				f, err := a.Open(member, false)
+				mustDo(t, err)
+				got, err := io.ReadAll(f)
+				if err != nil || string(got) != want {
+					t.Errorf("%s = %q, %v, want %q", member, got, err, want)
+				}
+			}
+			if _, err := a.Open("post.bom", false); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("open post.bom = %v, want io.ErrUnexpectedEOF", err)
+			}
+		})
+	}
+}
+
+// Only a cut in the contents of a file leaves an OTA that can be listed.
+func TestOpenRefusesCutECCAndAttributes(t *testing.T) {
+	for _, field := range []string{"YECA", "XATA"} {
+		fields := "TYP1FPATP\x06\x00memberDATA\x04\x00" + field + "\x01\x00"
+		archive := binary.LittleEndian.AppendUint16([]byte("AA01"), uint16(6+len(fields)))
+		archive = append(archive, fields+"data"...)
+		for name, open := range openers(t, archive) {
+			if _, err := open(); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("%s: %s = %v, want io.ErrUnexpectedEOF", field, name, err)
+			}
+		}
+		for name, open := range openers(t, append(archive, 'x')) {
+			if _, err := open(); err != nil {
+				t.Errorf("%s: %s of the whole archive = %v", field, name, err)
+			}
+		}
+	}
+}
+
 // Closing early must stop the decoder before the caller closes the OTA.
 func TestClosePBZXBeforeEnd(t *testing.T) {
 	packed := pbzxStream(t, bytes.Repeat([]byte("synthetic "), 500), true)
@@ -1964,5 +2104,115 @@ func TestOpenPBZXUsesRegisteredDecoder(t *testing.T) {
 	}
 	if string(got) != "registered" {
 		t.Errorf("member = %q, want the output of the registered decoder", got)
+	}
+}
+
+// The files of a payload must not reach a folder that a link in the output leads to.
+func TestGetPayloadFilesRefusesLinkedFolder(t *testing.T) {
+	payloadExtractors(t, func(t *testing.T, archived bool) {
+		base := linkFixture(t)
+		out := filepath.Join(base, "out")
+		mustDo(t, os.Symlink("../outside", filepath.Join(out, "alias")))
+		payload := []byte("alias/kept")
+		if archived {
+			payload = appleArchive([]archiveMember{{"alias/kept", payload}})
+		}
+		ota := memberOTA(t, archiveMember{"AssetData/payloadv2/payload.000", payload})
+		if err := ota.GetPayloadFiles(".", "", out); err == nil {
+			t.Error("extracted through a link that leads outside")
+		}
+		checkTree(t, base, "out/", "out/alias", "out/carrier", "outside/", "outside/kept")
+		checkBytes(t, filepath.Join(base, "outside/kept"), []byte("outside/kept"))
+	})
+}
+
+// The reported paths are clean, so the files must be where the clean name leads.
+func TestGetPayloadFilesCleansOutput(t *testing.T) {
+	payloadExtractors(t, func(t *testing.T, archived bool) {
+		base := linkFixture(t)
+		out := filepath.Join(base, "out")
+		mustDo(t, os.Symlink("../outside", filepath.Join(out, "alias")))
+		payload := []byte("new")
+		if archived {
+			payload = appleArchive([]archiveMember{{"new", payload}})
+		}
+		ota := memberOTA(t,
+			archiveMember{"AssetData/payloadv2/payload.000", payload},
+			archiveMember{payloadLinksName, []byte("=new\n+second\n")})
+		var calls []string
+		mustDo(t, ota.GetPayloadFilesWithCallback(".", "",
+			filepath.Join(out, "alias")+string(filepath.Separator)+"..",
+			func(dst string) { calls = append(calls, dst) }))
+		want := []string{filepath.Join(out, "new"), filepath.Join(out, "second")}
+		if !slices.Equal(calls, want) {
+			t.Errorf("calls = %q, want %q", calls, want)
+		}
+		checkTree(t, base, "out/", "out/alias", "out/carrier", "out/new", "out/second",
+			"outside/", "outside/kept")
+	})
+}
+
+func TestGetPayloadFilesMergesFolders(t *testing.T) {
+	payloadExtractors(t, func(t *testing.T, archived bool) {
+		var members []archiveMember
+		for n, name := range []string{"a/b/one", "a/b/two", "a/three"} {
+			payload := []byte(name)
+			if archived {
+				payload = appleArchive([]archiveMember{{name, payload}})
+			}
+			members = append(members,
+				archiveMember{fmt.Sprintf("AssetData/payloadv2/payload.%03d", n), payload})
+		}
+		t.Chdir(t.TempDir())
+		var calls []string
+		mustDo(t, memberOTA(t, members...).GetPayloadFilesWithCallback(".", "", "out",
+			func(dst string) { calls = append(calls, filepath.ToSlash(dst)) }))
+		want := []string{"out/a/b/one", "out/a/b/two", "out/a/three"}
+		if !slices.Equal(calls, want) {
+			t.Errorf("calls = %q, want %q", calls, want)
+		}
+		checkTree(t, "out", "a/", "a/b/", "a/b/one", "a/b/two", "a/three")
+		info, err := os.Stat("out/a/b")
+		mustDo(t, err)
+		if info.Mode().Perm()&^0o750 != 0 {
+			t.Errorf("folder has mode %v, want at most 0750", info.Mode())
+		}
+	})
+}
+
+// The first file of a payload is usually longer than the block that it starts in.
+func TestOpenInPayloadFirstFileContinues(t *testing.T) {
+	archive := appleArchive([]archiveMember{{"System/first", bytes.Repeat([]byte("x"), 100)}})
+	ota := memberOTA(t, archiveMember{
+		"AssetData/payloadv2/payload.000", pbzxStream(t, archive[:len(archive)-50], false),
+	})
+	mustDo(t, ota.initPayloadMap())
+	if got := ota.payloadMap["AssetData/payloadv2/payload.000"]; got != "System/first" {
+		t.Errorf("payload starts with %q, want System/first", got)
+	}
+}
+
+// The size of a block is checked against the payload before it is allocated.
+func TestOpenInPayloadRefusesBlockSize(t *testing.T) {
+	for _, size := range []uint64{1 << 50, math.MaxUint64} {
+		stream := pbzxStream(t, []byte("synthetic"), false)
+		binary.BigEndian.PutUint64(stream[20:], size)
+		ota := memberOTA(t, archiveMember{"AssetData/payloadv2/payload.000", stream})
+		if err := ota.initPayloadMap(); err == nil || !strings.Contains(err.Error(), "pbzx block") {
+			t.Errorf("block of %d bytes: error = %v", size, err)
+		}
+	}
+}
+
+// Only a file at the top level of an OTA that was cut short may be incomplete.
+func TestNewOTARefusesCutNestedArchive(t *testing.T) {
+	nested := appleArchive([]archiveMember{{"member", []byte("contents")}})
+	nested = nested[:len(nested)-1]
+	fields := binary.LittleEndian.AppendUint16([]byte("TYP1MYOP1EDATA"), uint16(len(nested)))
+	archive := binary.LittleEndian.AppendUint16([]byte("AA01"), uint16(6+len(fields)))
+	archive = append(append(archive, fields...), nested...)
+	_, err := NewOTA(bytes.NewReader(archive), int64(len(archive)))
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("error = %v, want io.ErrUnexpectedEOF", err)
 	}
 }

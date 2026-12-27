@@ -1,8 +1,10 @@
 package utils
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"io"
 	"os"
@@ -520,6 +522,16 @@ func TestSearchZipSymlinkDestination(t *testing.T) {
 	checkZipFile(t, target, "original")
 }
 
+func zipOut(t *testing.T, dst string) zipOutput {
+	t.Helper()
+	root, err := os.OpenRoot(filepath.Dir(dst))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	return zipOutput{root, filepath.Base(dst)}
+}
+
 func TestWriteZipMemberUnsupportedLink(t *testing.T) {
 	const body = "example contents"
 	for _, tc := range []struct {
@@ -537,10 +549,10 @@ func TestWriteZipMemberUnsupportedLink(t *testing.T) {
 			dir := t.TempDir()
 			dst := filepath.Join(dir, "file")
 			link := func(tmp, path string) error {
-				checkZipFile(t, tmp, tc.want)
+				checkZipFile(t, filepath.Join(dir, tmp), tc.want)
 				return &os.LinkError{Op: "link", Old: tmp, New: path, Err: tc.err}
 			}
-			if err := writeZipMember(zr.File[0], dst, int64(len(tc.want)), nil, link); err != nil {
+			if err := zipOut(t, dst).write(zr.File[0], int64(len(tc.want)), nil, link); err != nil {
 				t.Fatal(err)
 			}
 			checkZipFile(t, dst, tc.want)
@@ -557,10 +569,10 @@ func TestWriteZipMemberFallbackCollision(t *testing.T) {
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "file")
 	link := func(_, path string) error {
-		createZipDestination(t, path, "new owner")
+		createZipDestination(t, filepath.Join(dir, path), "new owner")
 		return errors.ErrUnsupported
 	}
-	err := writeZipMember(zr.File[0], dst, int64(len(body)), nil, link)
+	err := zipOut(t, dst).write(zr.File[0], int64(len(body)), nil, link)
 	if !errors.Is(err, os.ErrExist) || !strings.Contains(err.Error(), "collision") {
 		t.Errorf("expected a destination collision, got %v", err)
 	}
@@ -578,7 +590,7 @@ func TestWriteZipMemberLinkFailure(t *testing.T) {
 			dir := t.TempDir()
 			dst := filepath.Join(dir, "file")
 			link := func(_, _ string) error { return cause }
-			err := writeZipMember(zr.File[0], dst, int64(len(body)), nil, link)
+			err := zipOut(t, dst).write(zr.File[0], int64(len(body)), nil, link)
 			checkZipFailure(t, dir, nil, err, cause)
 		})
 	}
@@ -590,12 +602,12 @@ func TestWriteZipMemberShortStage(t *testing.T) {
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "file")
 	link := func(tmp, _ string) error {
-		if err := os.Truncate(tmp, 2); err != nil {
+		if err := os.Truncate(filepath.Join(dir, tmp), 2); err != nil {
 			t.Fatal(err)
 		}
 		return errors.ErrUnsupported
 	}
-	err := writeZipMember(zr.File[0], dst, int64(len(body)), nil, link)
+	err := zipOut(t, dst).write(zr.File[0], int64(len(body)), nil, link)
 	checkZipFailure(t, dir, nil, err, io.ErrUnexpectedEOF)
 }
 
@@ -633,7 +645,7 @@ func TestFinishZipCopyFailures(t *testing.T) {
 					io.Closer
 				}{src, out}
 			}
-			err = finishZipCopy(src, out, int64(len(body)))
+			err = zipOut(t, dst).finishCopy(src, out, int64(len(body)))
 			checkZipFailure(t, dir, nil, err, tc.want)
 		})
 	}
@@ -653,9 +665,215 @@ func TestFinishZipCopyKeepsReplacement(t *testing.T) {
 		t.Fatal(errors.Join(err, out.Close()))
 	}
 	createZipDestination(t, dst, "new owner")
-	err = finishZipCopy(io.NopCloser(strings.NewReader("short")), out, 10)
+	err = zipOut(t, dst).finishCopy(io.NopCloser(strings.NewReader("short")), out, 10)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("expected short copy, got %v", err)
 	}
 	checkZipFile(t, dst, "new owner")
+}
+
+// linkedFolder makes base/out/alias, a link to base/outside, which holds "kept".
+func linkedFolder(t *testing.T) (out, outside string) {
+	t.Helper()
+	base := t.TempDir()
+	out, outside = filepath.Join(base, "out"), filepath.Join(base, "outside")
+	for _, dir := range []string{out, outside} {
+		if err := os.Mkdir(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	createZipDestination(t, filepath.Join(outside, "kept"), "old")
+	for link, target := range map[string]string{"alias": "", "link": "kept"} {
+		if err := os.Symlink(filepath.Join(outside, target), filepath.Join(out, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out, outside
+}
+
+func checkOutside(t *testing.T, outside string) {
+	t.Helper()
+	checkZipFile(t, filepath.Join(outside, "kept"), "old")
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 1 {
+		t.Errorf("outside holds %v, %v, want only its own file", entries, err)
+	}
+}
+
+func TestSearchZipRefusesLinkedFolder(t *testing.T) {
+	for _, name := range []string{"alias/new", "alias/a/b/new", "alias/kept", "link"} {
+		t.Run(name, func(t *testing.T) {
+			out, outside := linkedFolder(t)
+			zr, _ := storedZip(t, zipTestMember{name, "new"})
+			paths, err := SearchZip(zr.File, regexp.MustCompile("."), out, false, false)
+			if err == nil || len(paths) != 0 {
+				t.Errorf("got (%v, %v), want a refusal", paths, err)
+			}
+			checkOutside(t, outside)
+		})
+	}
+}
+
+// The folder is swapped for a link after it was created, while the member is read.
+func TestSearchZipRefusesRacedFolder(t *testing.T) {
+	out, outside := linkedFolder(t)
+	zr, _ := storedZip(t, zipTestMember{"dir/file", "new"})
+	dir := filepath.Join(out, "dir")
+	zr.RegisterDecompressor(zip.Store, func(r io.Reader) io.ReadCloser {
+		if err := os.Rename(dir, filepath.Join(out, "moved")); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink(outside, dir); err != nil {
+			t.Error(err)
+		}
+		return io.NopCloser(r)
+	})
+	if _, err := SearchZip(zr.File, regexp.MustCompile("."), out, false, false); err == nil {
+		t.Error("published through a link that leads outside")
+	}
+	checkOutside(t, outside)
+}
+
+func zipOnDisk(t *testing.T, members ...zipTestMember) string {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, m := range members {
+		w, err := zw.Create(m.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, m.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(t.TempDir(), "test.zip")
+	if err := os.WriteFile(name, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+func TestUnzip(t *testing.T) {
+	src := zipOnDisk(t, zipTestMember{"a/new", "one"}, zipTestMember{"../../link", "two"},
+		zipTestMember{"skipped", "three"})
+	out, outside := linkedFolder(t)
+	names, err := Unzip(src, out, func(f *zip.File) bool { return f.Name != "skipped" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(out, "new"), filepath.Join(out, "link")}
+	if !slices.Equal(names, want) {
+		t.Fatalf("names = %q, want %q", names, want)
+	}
+	checkZipFile(t, want[0], "one")
+	checkZipFile(t, want[1], "two")
+	checkOutside(t, outside)
+
+	// An empty destination is the current folder, and names stay relative to it.
+	t.Chdir(t.TempDir())
+	names, err = Unzip(src, "", func(f *zip.File) bool { return f.Name == "a/new" })
+	if err != nil || !slices.Equal(names, []string{"new"}) {
+		t.Fatalf("got (%q, %v), want [new]", names, err)
+	}
+	checkZipFile(t, "new", "one")
+}
+
+// The returned paths are clean, so the folder must be the one its clean name is.
+func TestOpenFolderCleansName(t *testing.T) {
+	src := zipOnDisk(t, zipTestMember{"file", "body"})
+	out, outside := linkedFolder(t)
+	folder := filepath.Join(out, "alias") + string(filepath.Separator) + ".."
+	names, err := Unzip(src, folder, func(*zip.File) bool { return true })
+	if err != nil || !slices.Equal(names, []string{filepath.Join(out, "file")}) {
+		t.Fatalf("got (%q, %v), want the file in %s", names, err, out)
+	}
+	checkZipFile(t, names[0], "body")
+	checkOutside(t, outside)
+}
+
+func TestUnzipKeepsFileOnFailure(t *testing.T) {
+	src := zipOnDisk(t, zipTestMember{"file", "replacement"})
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Damage the compressed contents, which follow the local header and the name.
+	data[30+len("file")] ^= 0xff
+	if err := os.WriteFile(src, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	createZipDestination(t, filepath.Join(dir, "file"), "previous")
+	if _, err := Unzip(src, dir, func(*zip.File) bool { return true }); err == nil {
+		t.Fatal("extracted a damaged member")
+	}
+	checkZipFile(t, filepath.Join(dir, "file"), "previous")
+}
+
+// tarOnDisk writes an archive in which each file contains its own name.
+func tarOnDisk(t *testing.T, headers ...tar.Header) string {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+	for _, h := range headers {
+		var body string
+		if h.Typeflag == tar.TypeReg {
+			body = h.Name
+		}
+		h.Mode, h.Size = 0o644, int64(len(body))
+		if err := tw.WriteHeader(&h); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(tw, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(tw.Close(), zw.Close()); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(t.TempDir(), "test.tar.gz")
+	if err := os.WriteFile(name, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+func TestUnTarGz(t *testing.T) {
+	out, outside := linkedFolder(t)
+	src := tarOnDisk(t,
+		tar.Header{Name: "./", Typeflag: tar.TypeDir},
+		tar.Header{Name: "dir/", Typeflag: tar.TypeDir},
+		tar.Header{Name: "dir/file", Typeflag: tar.TypeReg},
+		tar.Header{Name: "new/deep/file", Typeflag: tar.TypeReg},
+		tar.Header{Name: "link", Typeflag: tar.TypeReg})
+	if err := UnTarGz(src, out); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"dir/file", "new/deep/file", "link"} {
+		checkZipFile(t, filepath.Join(out, name), name)
+	}
+	checkOutside(t, outside)
+}
+
+func TestUnTarGzRefuses(t *testing.T) {
+	for _, h := range []tar.Header{
+		{Name: "alias/new", Typeflag: tar.TypeReg},
+		{Name: "alias/kept", Typeflag: tar.TypeReg},
+		{Name: "alias/dir", Typeflag: tar.TypeDir},
+		{Name: "../outside/new", Typeflag: tar.TypeReg},
+		{Name: "new", Linkname: "alias/kept", Typeflag: tar.TypeSymlink},
+	} {
+		t.Run(h.Name, func(t *testing.T) {
+			out, outside := linkedFolder(t)
+			err := UnTarGz(tarOnDisk(t, h), out)
+			if err == nil || !strings.Contains(err.Error(), h.Name) {
+				t.Errorf("error = %v, want a refusal of %s", err, h.Name)
+			}
+			checkOutside(t, outside)
+		})
+	}
 }

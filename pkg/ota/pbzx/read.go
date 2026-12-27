@@ -88,3 +88,27 @@ func readChunkHeader(src io.Reader) (size, stored int, err error) {
 	}
 	return int(inflated), int(deflated), nil
 }
+
+// DecodedSize returns how many bytes the chunk headers of r declare, without
+// decoding any. It reads r to its end and does not verify the chunks.
+func DecodedSize(r io.ReadSeeker) (total int64, err error) {
+	if err := readHeader(r); err != nil {
+		return 0, err
+	}
+	for {
+		size, stored, err := readChunkHeader(r)
+		if err == io.EOF {
+			return total, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		if int64(size) > math.MaxInt64-total {
+			return 0, fmt.Errorf("bad chunk header: %d bytes after %d", size, total)
+		}
+		total += int64(size)
+		if _, err := r.Seek(int64(stored), io.SeekCurrent); err != nil {
+			return 0, fmt.Errorf("failed to skip a chunk of %d bytes: %w", stored, err)
+		}
+	}
+}

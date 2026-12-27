@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 
 	"github.com/blacktop/ipsw/api/types"
 	"github.com/blacktop/ipsw/internal/download"
@@ -43,6 +44,27 @@ func validatePublicURL(rawURL string) error {
 	return nil
 }
 
+// publicClient is shared so that requests reuse connections.
+var publicClient = sync.OnceValue(newPublicClient)
+
+// newPublicClient returns a client that applies validatePublicURL to each
+// redirect. The base policy bounds their number, and the ZIP reader sets a
+// timeout for each request.
+func newPublicClient() *http.Client {
+	client := download.NewRemoteHTTPClient("", false)
+	limit := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := limit(req, via); err != nil {
+			return err
+		}
+		if err := validatePublicURL(req.URL.String()); err != nil {
+			return fmt.Errorf("refusing redirect: %w", err)
+		}
+		return nil
+	}
+	return client
+}
+
 // swagger:response
 type infoResponse struct {
 	Path string     `json:"path"`
@@ -77,7 +99,8 @@ func getRemoteInfo(c *gin.Context) {
 
 	// proxy and insecure query params removed: attacker-controlled HTTP
 	// transport knobs are an SSRF amplifier and have no legitimate per-request use
-	zr, err := download.NewRemoteZipReader(remoteURL, &download.RemoteConfig{})
+	zr, err := download.NewRemoteZipReader(
+		remoteURL, &download.RemoteConfig{Client: publicClient()})
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, types.GenericError{Error: err.Error()})
 		return

@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"cmp"
 	stderrors "errors"
 	"fmt"
 	"io"
@@ -200,7 +201,15 @@ func stageMember(rc io.Reader, payload *zip.File, pattern, aaPath, dir string) e
 	return nil
 }
 
-func publishStagedFiles(dir, folder string, published func(string) bool) error {
+// publishStagedFiles moves the files of dir, a folder inside folder, to the same
+// names below folder.
+func publishStagedFiles(dir, folder string, published func(string) bool) (err error) {
+	out, err := openOutput(folder)
+	if err != nil {
+		return err
+	}
+	defer func() { err = stderrors.Join(err, out.Close()) }()
+
 	return filepath.Walk(dir, func(path string, f os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -213,22 +222,134 @@ func publishStagedFiles(dir, folder string, published func(string) bool) error {
 			return fmt.Errorf("failed to locate %s under %s: %w", path, dir, err)
 		}
 		dest := filepath.Join(folder, rel)
-		if err := utils.CheckParent(folder, rel); err != nil {
+		if err := out.publish(path, rel, dest, f); err != nil {
 			return err
-		}
-		if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
-			return fmt.Errorf("failed to create dir %s: %w", filepath.Dir(dest), err)
-		}
-		utils.Indent(log.Info, 2)(fmt.Sprintf("Extracting %s\t%s\t%s",
-			f.Mode(), humanize.Bytes(uint64(f.Size())), dest))
-		if err := os.Rename(path, dest); err != nil {
-			return fmt.Errorf("failed to mv file %s to %s: %w", rel, dest, err)
 		}
 		if published(dest) {
 			return filepath.SkipAll
 		}
 		return nil
 	})
+}
+
+// outputFolder is an open output folder. Names are looked up by path first, which
+// gives clear errors and follows links that stay inside the folder. All changes
+// then go through root, so a link put there in between cannot lead them outside.
+type outputFolder struct {
+	path string
+	root *os.Root
+}
+
+func openOutput(folder string) (*outputFolder, error) {
+	folder = cmp.Or(folder, ".")
+	root, err := os.OpenRoot(folder)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open output folder: %w", err)
+	}
+	return &outputFolder{path: folder, root: root}, nil
+}
+
+func (o *outputFolder) Close() error { return o.root.Close() }
+
+// locate returns the name to use in root for rel, a path below the folder. It
+// refuses rel when links place its parent outside the folder.
+func (o *outputFolder) locate(rel string) (string, error) {
+	if err := utils.CheckParent(o.path, rel); err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(rel)
+	if _, err := o.root.Stat(dir); err == nil || errors.Is(err, os.ErrNotExist) {
+		return rel, nil
+	}
+	// The root refuses every absolute link, and one that leaves the folder on its
+	// way back into it.
+	dir, err := o.resolve(dir)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, filepath.Base(rel)), nil
+}
+
+// publish moves the staged file at path to rel. Messages use the path dest instead.
+func (o *outputFolder) publish(path, rel, dest string, info os.FileInfo) error {
+	name, err := o.locate(rel)
+	if err != nil {
+		return err
+	}
+	if err := o.mkdirParent(name, dest); err != nil {
+		return err
+	}
+	utils.Indent(log.Info, 2)(fmt.Sprintf("Extracting %s\t%s\t%s",
+		info.Mode(), humanize.Bytes(uint64(info.Size())), dest))
+	if err := o.rename(path, name, dest); err != nil {
+		return fmt.Errorf("failed to mv file %s to %s: %w", rel, dest, err)
+	}
+	return nil
+}
+
+// resolve returns the name in root, without links, of a path below the folder
+// whose last components may be missing.
+func (o *outputFolder) resolve(rel string) (string, error) {
+	target, err := filepath.EvalSymlinks(filepath.Join(o.path, rel))
+	if errors.Is(err, os.ErrNotExist) && rel != "." {
+		dir, err := o.resolve(filepath.Dir(rel))
+		return filepath.Join(dir, filepath.Base(rel)), err
+	}
+	if err != nil {
+		return "", err
+	}
+	return o.nameOf(target)
+}
+
+// nameOf returns the name in root of target, an existing path without links.
+func (o *outputFolder) nameOf(target string) (string, error) {
+	folder, err := o.root.Stat(".")
+	if err != nil {
+		return "", err
+	}
+	// A link can spell the folder in another letter case, so names do not tell.
+	name := "."
+	for dir := target; ; dir = filepath.Dir(dir) {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return "", err
+		}
+		if os.SameFile(folder, info) {
+			return name, nil
+		}
+		if dir == filepath.Dir(dir) {
+			return "", fmt.Errorf("refusing to use %s, outside the output folder %s",
+				target, o.path)
+		}
+		name = filepath.Join(filepath.Base(dir), name)
+	}
+}
+
+// mkdirParent makes the folders above name. Errors use the path dest instead.
+func (o *outputFolder) mkdirParent(name, dest string) error {
+	err := o.root.MkdirAll(filepath.Dir(name), 0o750)
+	if err == nil {
+		return nil
+	}
+	dir := filepath.Dir(dest)
+	if pathErr, ok := stderrors.AsType[*os.PathError](err); ok {
+		err = &os.PathError{Op: "mkdir", Path: dir, Err: pathErr.Err}
+	}
+	return fmt.Errorf("failed to create dir %s: %w", dir, err)
+}
+
+// rename moves path, which is inside the folder, to name. Errors use the path
+// dest instead of name.
+func (o *outputFolder) rename(path, name, dest string) error {
+	from, err := filepath.Rel(o.path, path)
+	if err != nil {
+		return err
+	}
+	err = o.root.Rename(from, name)
+	if linkErr, ok := stderrors.AsType[*os.LinkError](err); ok {
+		return &os.LinkError{Op: "rename", Old: path, New: dest, Err: linkErr.Err}
+	}
+	return err
 }
 
 // Parse extracts matching files from a ZIP payload and reports the last path.

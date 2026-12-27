@@ -22,16 +22,20 @@ THE SOFTWARE.
 package disk
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/apex/log"
 	"github.com/blacktop/go-apfs/pkg/disk/hfsplus"
+	"github.com/blacktop/ipsw/internal/atomicfile"
 	"github.com/blacktop/ipsw/internal/magic"
+	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
@@ -54,70 +58,113 @@ var diskHfsCmd = &cobra.Command{
 	Short:         "🚧 List/Extract HFS+ files",
 	Args:          cobra.ExactArgs(1),
 	SilenceErrors: true,
-	RunE: func(cmd *cobra.Command, args []string) (err error) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 
 		// flags
 		pattern := viper.GetString("disk.hfs.pattern")
 		flat := viper.GetBool("disk.hfs.flat")
 		output := viper.GetString("disk.hfs.output")
 
-		var cwd string
-		if len(output) == 0 {
-			cwd, err = os.Getwd()
-			if err != nil {
-				return fmt.Errorf("failed to get current working directory: %w", err)
-			}
-			output = cwd
-		}
-
-		infile := filepath.Clean(args[0])
-
-		if isHFS, err := magic.IsHFSPlus(infile); err != nil {
-			return fmt.Errorf("failed to read HFS+ magic: %w", err)
-		} else if !isHFS {
-			return fmt.Errorf("file is not a HFS+ file")
-		}
-
-		hfs, err := hfsplus.Open(infile)
+		re, err := regexp.Compile(pattern)
 		if err != nil {
-			return fmt.Errorf("failed to open HFS+: %w", err)
+			return fmt.Errorf("failed to compile regex: %w", err)
 		}
-		defer hfs.Close()
 
-		files, err := hfs.Files()
+		files, closeImage, err := openHFS(filepath.Clean(args[0]))
 		if err != nil {
-			return fmt.Errorf("failed to get files: %w", err)
+			return err
 		}
+		defer closeImage()
 
-		for _, hf := range files {
-			if len(pattern) > 0 {
-				re, err := regexp.Compile(pattern)
-				if err != nil {
-					return fmt.Errorf("failed to compile regex: %w", err)
-				}
-				if re.MatchString(hf.Path()) {
-					fname := filepath.Join(output, hf.Path())
-					if flat {
-						fname = filepath.Join(output, filepath.Base(hf.Path()))
-					}
-					if err := os.MkdirAll(filepath.Dir(fname), 0o755); err != nil {
-						return fmt.Errorf("failed to create directory: %w", err)
-					}
-					ff, err := os.Create(fname)
-					if err != nil {
-						return fmt.Errorf("failed to create file: %w", err)
-					}
-					defer ff.Close()
-					if _, err := io.Copy(ff, hf.Reader()); err != nil {
-						return fmt.Errorf("failed to copy file: %w", err)
-					}
-					log.Infof("Extracted %s", strings.TrimPrefix(fname, cwd+"/"))
-				}
-			} else {
+		if len(pattern) == 0 {
+			for _, hf := range files {
 				fmt.Println(hf.Path())
 			}
+			return nil
 		}
-
-		return nil
+		matches := slices.DeleteFunc(files, func(hf *hfsplus.FileRecord) bool {
+			return !re.MatchString(hf.Path())
+		})
+		return extractHFS(matches, output, flat)
 	},
+}
+
+func openHFS(infile string) (files []*hfsplus.FileRecord, closeImage func() error, err error) {
+	if isHFS, err := magic.IsHFSPlus(infile); err != nil {
+		return nil, nil, fmt.Errorf("failed to read HFS+ magic: %w", err)
+	} else if !isHFS {
+		return nil, nil, fmt.Errorf("file is not a HFS+ file")
+	}
+	hfs, err := hfsplus.Open(infile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to open HFS+: %w", err)
+	}
+	files, err = hfs.Files()
+	if err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("failed to get files: %w", err), hfs.Close())
+	}
+	return files, hfs.Close, nil
+}
+
+// extractHFS writes files below output, or directly in it when flat is set. An
+// empty output is the current folder. A file that fails does not stop the others.
+func extractHFS(files []*hfsplus.FileRecord, output string, flat bool) (err error) {
+	if len(files) == 0 {
+		return nil
+	}
+	root, err := utils.OpenFolder(output, 0o755)
+	if err != nil {
+		return fmt.Errorf("failed to open output folder: %w", err)
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
+
+	var failures []error
+	for _, hf := range files {
+		name, err := hfsOutputName(hf.Path(), hf.Key.NodeName.String(), flat)
+		if err == nil {
+			err = writeHFSFile(root, name, hf)
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("failed to extract %q: %w", hf.Path(), err))
+			continue
+		}
+		log.Infof("Extracted %s", filepath.Join(output, name))
+	}
+	return errors.Join(failures...)
+}
+
+// hfsOutputName turns the path of a catalog file into a name below the output
+// folder. node is the file's own name in the catalog, where HFS+ stores the ':'
+// of a POSIX name as '/'. The library joins names into a path of the host
+// without checking them, so such a name adds components, which are replaced.
+func hfsOutputName(path, node string, flat bool) (string, error) {
+	isSlash := func(r rune) bool { return r == '/' }
+	parts := strings.FieldsFunc(filepath.ToSlash(path), isSlash)
+	own := strings.FieldsFunc(node, isSlash)
+	name := strings.ReplaceAll(node, "/", ":")
+	for _, part := range slices.Concat(parts, own, []string{name}) {
+		if part == "." || strings.ContainsRune(part, 0) ||
+			!filepath.IsLocal(part) || filepath.Base(part) != part {
+			return "", fmt.Errorf("invalid name %q in HFS+ path %q", part, path)
+		}
+	}
+	if flat {
+		return name, nil
+	}
+	folder := parts[:max(0, len(parts)-len(own))]
+	return filepath.Join(append(folder, name)...), nil
+}
+
+// writeHFSFile puts the file in place once all of its data is written.
+func writeHFSFile(root *os.Root, name string, hf *hfsplus.FileRecord) error {
+	if err := root.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		return err
+	}
+	return atomicfile.PublishRoot(root, name, 0o666, func(out *os.File) error {
+		n, err := io.Copy(out, hf.Reader())
+		if size := hf.FileInfo.DataFork.LogicalSize; err == nil && uint64(n) != size {
+			err = fmt.Errorf("read %d of %d bytes: %w", n, size, io.ErrUnexpectedEOF)
+		}
+		return err
+	})
 }

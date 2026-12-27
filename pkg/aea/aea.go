@@ -21,7 +21,9 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/apex/log"
 	"github.com/blacktop/ipsw/internal/download"
@@ -94,11 +96,8 @@ func (k PrivateKey) UnmarshalBinaryPrivateKey() ([]byte, error) {
 type Metadata map[string][]byte
 
 func (md Metadata) GetPrivateKey(data []byte, pemDB string, skipEmbedded bool, proxy string, insecure bool) (map[string]PrivateKey, error) {
-	out := make(map[string]PrivateKey)
-
 	if len(data) > 0 {
-		out["com.apple.wkms.fcs-key-url"] = PrivateKey(data)
-		return out, nil
+		return map[string]PrivateKey{"com.apple.wkms.fcs-key-url": data}, nil
 	}
 
 	privKeyURL, ok := md["com.apple.wkms.fcs-key-url"]
@@ -110,71 +109,139 @@ func (md Metadata) GetPrivateKey(data []byte, pemDB string, skipEmbedded bool, p
 		return nil, err
 	}
 
+	if name, pk, found := lookupSavedKey(keyName, pemDB, skipEmbedded); found {
+		return map[string]PrivateKey{name: pk}, nil
+	}
+
+	pk, err := fetchPrivateKey(newKeyClient(proxy, insecure), string(privKeyURL))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]PrivateKey{keyName: pk}, nil
+}
+
+// lookupSavedKey looks in the built-in keys, then in the JSON file pemDB.
+func lookupSavedKey(keyName, pemDB string, skipEmbedded bool) (string, PrivateKey, bool) {
 	if !skipEmbedded {
-		// check if keys are already loaded
-		if keys, err := getKeys(); err == nil {
-			if len(keys) == 0 {
-				log.Warn("embedded FCS keys DB is empty; falling back to PEM DB/online lookup")
-			} else {
-				if matchedKey, pk, found := lookupPrivateKey(keys, keyName); found {
-					out[matchedKey] = pk
-					return out, nil
-				}
-			}
-		} else {
-			log.WithError(err).Warn("failed to parse embedded FCS keys DB; falling back to PEM DB/online lookup")
+		if name, pk, found := lookupPrivateKey(embeddedKeys(), keyName); found {
+			return name, pk, true
 		}
 	}
-
-	if pemDB != "" {
-		pemData, err := os.ReadFile(pemDB)
-		if err != nil {
-			log.WithError(err).Warnf("failed to read PEM DB JSON '%s'; falling back to online lookup", pemDB)
-		} else {
-			var keys Keys
-			if err := json.NewDecoder(bytes.NewReader(pemData)).Decode(&keys); err != nil {
-				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-					log.Warnf("PEM DB JSON '%s' is empty/corrupt; falling back to online lookup", pemDB)
-				} else {
-					log.WithError(err).Warnf("failed to parse PEM DB JSON '%s'; falling back to online lookup", pemDB)
-				}
-			} else {
-				if matchedKey, pk, found := lookupPrivateKey(keys, keyName); found {
-					out[matchedKey] = pk
-					return out, nil
-				}
-			}
-		}
+	if pemDB == "" {
+		return "", nil, false
 	}
+	return lookupPrivateKey(pemDBKeys(pemDB), keyName)
+}
 
-	cli := &http.Client{
+// embeddedKeys returns the built-in keys, or none after a warning.
+func embeddedKeys() Keys {
+	keys, err := getKeys()
+	if err != nil {
+		log.WithError(err).Warn("failed to parse embedded FCS keys DB; " +
+			"falling back to PEM DB/online lookup")
+	} else if len(keys) == 0 {
+		log.Warn("embedded FCS keys DB is empty; falling back to PEM DB/online lookup")
+	}
+	return keys
+}
+
+// pemDBKeys returns the keys in the JSON file name, or none after a warning.
+func pemDBKeys(name string) Keys {
+	data, err := os.ReadFile(name)
+	if err != nil {
+		log.WithError(err).Warnf(
+			"failed to read PEM DB JSON '%s'; falling back to online lookup", name)
+		return nil
+	}
+	var keys Keys
+	err = json.NewDecoder(bytes.NewReader(data)).Decode(&keys)
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		log.Warnf("PEM DB JSON '%s' is empty/corrupt; falling back to online lookup", name)
+		return nil
+	}
+	if err != nil {
+		log.WithError(err).Warnf(
+			"failed to parse PEM DB JSON '%s'; falling back to online lookup", name)
+		return nil
+	}
+	return keys
+}
+
+const (
+	// maxKeySize bounds a key response. All 388 embedded keys, which are earlier
+	// responses, have 241 bytes, so this leaves room for one 271 times as large.
+	maxKeySize = 64 << 10
+	// maxKeyRedirects is more than the one from the key service to its CDN.
+	maxKeyRedirects = 3
+	keyTimeout      = 30 * time.Second
+)
+
+// keyHosts are the key service and the CDN it redirects to.
+var keyHosts = []string{"wkms-public.apple.com", "fcs-keys-pub-prod.cdn-apple.com"}
+
+// checkKeyURL refuses a URL that is not HTTPS to one of keyHosts. The URL comes
+// from metadata that nothing has authenticated before the key is known.
+func checkKeyURL(u *url.URL) error {
+	allowed := func(host string) bool { return strings.EqualFold(host, u.Hostname()) }
+	switch {
+	case u.Scheme != "https":
+		return fmt.Errorf("refusing fcs-key URL with scheme %q, expected https", u.Scheme)
+	case u.User != nil:
+		return errors.New("refusing fcs-key URL that contains credentials")
+	case u.Port() != "" && u.Port() != "443":
+		return fmt.Errorf("refusing fcs-key URL with port %s, expected 443", u.Port())
+	case !slices.ContainsFunc(keyHosts, allowed):
+		return fmt.Errorf("refusing fcs-key URL on host %q, expected one of %s "+
+			"(supply the key with a PEM file or PEM DB instead)",
+			u.Hostname(), strings.Join(keyHosts, ", "))
+	}
+	return nil
+}
+
+// newKeyClient returns a client that applies checkKeyURL to each redirect.
+// insecure only turns off certificate verification.
+func newKeyClient(proxy string, insecure bool) *http.Client {
+	return &http.Client{
+		Timeout: keyTimeout,
 		Transport: &http.Transport{
-			Proxy:           download.GetProxy(proxy),
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: insecure},
+			Proxy:             download.GetProxy(proxy),
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: insecure},
+			DisableKeepAlives: true, // The client is used for one key.
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) > maxKeyRedirects {
+				return fmt.Errorf("stopped after %d redirects", maxKeyRedirects)
+			}
+			return checkKeyURL(req.URL)
 		},
 	}
-	req, err := http.NewRequest("GET", string(privKeyURL), nil)
+}
+
+func fetchPrivateKey(cli *http.Client, rawURL string) (_ PrivateKey, err error) {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request for fcs-key URL: %w", err)
+	}
+	if err := checkKeyURL(req.URL); err != nil {
+		return nil, err
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to fcs-key URL: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { err = errors.Join(err, resp.Body.Close()) }()
 
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("failed to connect to fcs-key URL: %s", resp.Status)
 	}
-
-	privKey, err := io.ReadAll(resp.Body)
+	key, err := io.ReadAll(io.LimitReader(resp.Body, maxKeySize+1))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to read fcs-key: %w", err)
 	}
-
-	out[keyName] = PrivateKey(privKey)
-
-	return out, nil
+	if len(key) > maxKeySize {
+		return nil, fmt.Errorf("fcs-key response exceeds the limit of %d bytes", maxKeySize)
+	}
+	return key, nil
 }
 
 func (md Metadata) DecryptFCS(pemData []byte, pemDB string, proxy string, insecure bool) ([]byte, error) {
