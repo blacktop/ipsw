@@ -71,6 +71,9 @@ type panicSymbolicator struct {
 
 	kc     *macho.File
 	byName map[string]*functionTable // by the name of the binary image
+	// byUUID holds the functions of the process images. An image is named after
+	// the last Mach-O with its UUID, which can be a dSYM that has no functions.
+	byUUID map[string]*functionTable
 	dscs   []*dyld.File
 	loose  *looseCache
 
@@ -84,6 +87,7 @@ func newPanicSymbolicator(i *Ips, ipswPath string) *panicSymbolicator {
 		device:    i.Payload.Product,
 		unlocated: i.nameSystemImages(),
 		byName:    make(map[string]*functionTable),
+		byUUID:    make(map[string]*functionTable),
 	}
 	// A bare kernelcache (Mach-O fileset) can be supplied instead of an IPSW;
 	// detect it once so the IPSW-only filesystem/DSC paths are skipped below.
@@ -465,6 +469,7 @@ func (s *panicSymbolicator) addProcessFunctions(img *BinaryImage, m *macho.File)
 	}
 	if len(functions.runs) > 0 {
 		s.byName[img.Name] = functions
+		s.byUUID[strings.ToUpper(img.UUID)] = functions
 	}
 }
 
@@ -651,6 +656,9 @@ func (s *panicSymbolicator) symbolicateDylibFrame(frame *PanicFrame, f *dyld.Fil
 // symbolicateProcessFrame looks the frame up in its Mach-O's functions.
 func (s *panicSymbolicator) symbolicateProcessFrame(ref panicFrameRef) {
 	functions, ok := s.byName[ref.ImageName]
+	if img := s.imageAt(ref.ImageIndex); !ok && img != nil {
+		functions, ok = s.byUUID[strings.ToUpper(img.UUID)]
+	}
 	if !ok {
 		ref.logNotFound()
 		return

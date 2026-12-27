@@ -186,6 +186,36 @@ func unnameFirstSymbol(t *testing.T, path string) {
 	}
 }
 
+// dropFunctionStarts turns a writePanicMacho file into one that, like a dSYM, has
+// the UUID and symbols of the binary but no functions.
+func dropFunctionStarts(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.LittleEndian.PutUint32(data[16:], 3)         // NCommands
+	binary.LittleEndian.PutUint32(data[20:], 232+24+24) // SizeCommands
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSymbolicate210WithDSYM(t *testing.T) {
+	i, extras := panicReport(t)
+	dsym := filepath.Join(extras, "fake.dSYM") // is visited after the binary
+	writePanicMacho(t, dsym, types.UUID{2}, fakeProcessBase, "fake")
+	dropFunctionStarts(t, dsym)
+	if err := i.Symbolicate210("", nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	frames := i.Payload.ProcessByPid[42].ThreadByID[7].UserFrames[1:3]
+	checkFrames(t, "user", frames, []frameWant{
+		{"_fake_first", 0, dsym},
+		{"_fake_second", 0x3c, dsym},
+	})
+}
+
 func TestSymbolicate210EmptySymbolName(t *testing.T) {
 	i, extras := panicReport(t)
 	i.Config.Peek = false
