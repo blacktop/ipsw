@@ -1,23 +1,25 @@
 package lzfse
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
+	"slices"
+)
 
-	"github.com/apex/log"
-	"github.com/pkg/errors"
+// Sizes in bytes of the block headers in the stream.
+const (
+	// The fixed part, before the compressed tables.
+	compressedBlockHeaderV2Size = 32
+	// The C structure ends with two bytes of padding.
+	compressedBlockHeaderV1Size = 772
 )
 
 // Decoder lzfse_decoder_state object
 type Decoder struct {
-	blockMagic magic
-
-	src    *bytes.Reader
-	r      *io.SectionReader
-	dst    bytes.Buffer
-	dstIdx int32
+	src []byte // Input from the next block on
+	dst []byte
 
 	CompressedLzfseBlockState lzfseCompressedBlockDecoderState
 	CompressedLzvnBlockState  lzvnCompressedBlockDecoderState
@@ -26,23 +28,15 @@ type Decoder struct {
 
 // NewDecoder creates a new lzfse decoder
 func NewDecoder(data []byte) *Decoder {
-	var dst bytes.Buffer
-	dst.Grow(4 * len(data))
-	// TODO: should the scratch be more?
-	scratch := make([]byte, 2*binary.Size(compressedBlockHeaderV1{}))
-	return &Decoder{
-		src: bytes.NewReader(append(data, scratch...)),
-		dst: dst,
-	}
+	return &Decoder{src: data, dst: []byte{}}
 }
 
 // DecodeBuffer decompresses a buffer using LZFSE.
 func (s *Decoder) DecodeBuffer() ([]byte, error) {
-	err := s.decode()
-	if err != nil {
+	if err := s.decode(); err != nil {
 		return nil, err
 	}
-	return s.dst.Bytes(), nil
+	return s.dst, nil
 }
 
 // decodeV1FreqValue decode an entry value from next bits of stream.
@@ -82,14 +76,56 @@ func getField(v uint64, offset, nbits int) uint32 {
 	return uint32((v >> offset) & ((1 << nbits) - 1))
 }
 
-// decodeV2HeaderSize returns header_size field from a compressedBlockHeaderV2.
-func decodeV2HeaderSize(in compressedBlockHeaderV2) uint32 {
-	return getField(in.PackedFields[2], 0, 32)
+// blockHeader is a compressed block header in either encoding.
+type blockHeader struct {
+	compressedBlockHeaderV1
+	size          int // Size in the stream
+	tablesOmitted bool
 }
 
-// decodeV1 decode all fields from a compressedBlockHeaderV2 to a compressedBlockHeaderV1.
-func decodeV1(out *compressedBlockHeaderV1, in compressedBlockHeaderV2) error {
+// readHeader reads the header of the block at the start of src.
+func (s *Decoder) readHeader(blockMagic magic) (*blockHeader, error) {
+	if blockMagic == LZFSE_COMPRESSEDV2_BLOCK_MAGIC {
+		return s.readHeaderV2()
+	}
+	if len(s.src) < compressedBlockHeaderV1Size {
+		return nil, io.ErrUnexpectedEOF
+	}
+	header := &blockHeader{size: compressedBlockHeaderV1Size}
+	_, err := binary.Decode(s.src, binary.LittleEndian, &header.compressedBlockHeaderV1)
+	return header, err
+}
 
+func (s *Decoder) readHeaderV2() (*blockHeader, error) {
+	if len(s.src) < compressedBlockHeaderV2Size {
+		return nil, io.ErrUnexpectedEOF
+	}
+	var in compressedBlockHeaderV2
+	if _, err := binary.Decode(s.src, binary.LittleEndian, &in); err != nil {
+		return nil, err
+	}
+	size := uint64(getField(in.PackedFields[2], 0, 32))
+	if size < compressedBlockHeaderV2Size {
+		return nil, fmt.Errorf("header size %d is below %d", size, compressedBlockHeaderV2Size)
+	}
+	if size > uint64(len(s.src)) {
+		return nil, fmt.Errorf("header size %d exceeds the %d bytes left: %w",
+			size, len(s.src), io.ErrUnexpectedEOF)
+	}
+	header := &blockHeader{
+		size:          int(size),
+		tablesOmitted: size == compressedBlockHeaderV2Size,
+	}
+	unpackFields(&header.compressedBlockHeaderV1, in)
+	if header.tablesOmitted {
+		return header, nil
+	}
+	return header, decodeFreqTables(s.src[compressedBlockHeaderV2Size:size],
+		header.LFreq[:], header.MFreq[:], header.DFreq[:], header.LiteralFreq[:])
+}
+
+// unpackFields decodes the packed fields of a V2 header into a V1 header.
+func unpackFields(out *compressedBlockHeaderV1, in compressedBlockHeaderV2) {
 	v0 := in.PackedFields[0]
 	v1 := in.PackedFields[1]
 	v2 := in.PackedFields[2]
@@ -116,356 +152,264 @@ func decodeV1(out *compressedBlockHeaderV1, in compressedBlockHeaderV2) error {
 
 	// Total payload size
 	out.NPayloadBytes = out.NLiteralPayloadBytes + out.NLmdPayloadBytes
+}
 
-	// Freq tables
-	srcCur := uint32(0)
-	// TODO: why -32 ?
-	srcEnd := getField(v2, 0, 32) - 32 // first byte after header
+// decodeFreqTables decodes consecutive frequency tables, which must use all of src.
+func decodeFreqTables(src []byte, tables ...[]uint16) error {
 	var accum uint32
 	var accumNbits int
-
-	// No freq tables?
-	if srcEnd == srcCur {
-		return nil // OK, freq tables were omitted
-	}
-
-	for i := range LZFSE_ENCODE_L_SYMBOLS + LZFSE_ENCODE_M_SYMBOLS +
-		LZFSE_ENCODE_D_SYMBOLS + LZFSE_ENCODE_LITERAL_SYMBOLS {
-		// Refill accum, one byte at a time, until we reach end of header, or accum is full
-		for srcCur < srcEnd && accumNbits+8 <= 32 {
-			accum |= uint32(in.Freq[srcCur]) << accumNbits
-			accumNbits += 8
-			srcCur++
-		}
-
-		// Decode and store value
-		nbits := 0
-		switch idx := i; {
-		case idx < LZFSE_ENCODE_L_SYMBOLS_MAX:
-			out.LFreq[idx] = decodeV1FreqValue(accum, &nbits)
-		case LZFSE_ENCODE_L_SYMBOLS_MAX <= idx && idx < LZFSE_ENCODE_M_SYMBOLS_MAX:
-			out.MFreq[idx-LZFSE_ENCODE_L_SYMBOLS_MAX] = decodeV1FreqValue(accum, &nbits)
-		case LZFSE_ENCODE_M_SYMBOLS_MAX <= idx && idx < LZFSE_ENCODE_D_SYMBOLS_MAX:
-			out.DFreq[idx-LZFSE_ENCODE_M_SYMBOLS_MAX] = decodeV1FreqValue(accum, &nbits)
-		case LZFSE_ENCODE_D_SYMBOLS_MAX <= idx && idx < LZFSE_ENCODE_LITERAL_SYMBOLS_MAX:
-			out.LiteralFreq[idx-LZFSE_ENCODE_D_SYMBOLS_MAX] = decodeV1FreqValue(accum, &nbits)
-		}
-
-		if nbits > accumNbits {
-			return fmt.Errorf("decodeV1 failed")
-		}
-
-		// Consume nbits bits
-		accum >>= nbits
-		accumNbits -= nbits
-	}
-
-	if accumNbits >= 8 || srcCur != srcEnd {
-		return fmt.Errorf("failed to end up exactly at the end of header, with less than 8 bits in accumulator")
-	}
-
-	return nil
-}
-
-func (s *Decoder) decodeLmdExecuteMatch(bs *lzfseCompressedBlockDecoderState, literals *bytes.Reader) error {
-
-	lBuf := make([]byte, bs.LValue)
-	if err := binary.Read(literals, binary.LittleEndian, lBuf); err != nil {
-		return fmt.Errorf("failed to read %d bytes from literals; %v", bs.LValue, err)
-	}
-	if _, err := s.dst.Write(lBuf); err != nil {
-		return fmt.Errorf("failed to write literal bytes to dst buffer 'copy(dst, lit, L)'; %v", err)
-	}
-
-	reader := bytes.NewReader(s.dst.Bytes())
-	reader.Seek(int64(-bs.DValue), io.SeekEnd)
-
-	mBuf := make([]byte, bs.MValue)
-	if bs.DValue >= bs.MValue {
-		if err := binary.Read(reader, binary.LittleEndian, mBuf); err != nil {
-			return fmt.Errorf("failed to read %d bytes from 'dst[i - D]'; %v", bs.MValue, err)
-		}
-	} else {
-		for i := int32(0); i < bs.MValue; i++ {
-			if i < bs.DValue {
-				b, err := reader.ReadByte()
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					return fmt.Errorf("failed to ReadByte 'dst[%d] = dst[%d - %d]' buffer; %v", i, i, bs.DValue, err)
-				}
-				mBuf[i] = b
-			} else {
-				mBuf[i] = mBuf[i-bs.DValue]
+	for _, table := range tables {
+		for i := range table {
+			// Refill accum, one byte at a time, until src is empty or accum is full
+			for len(src) > 0 && accumNbits+8 <= 32 {
+				accum |= uint32(src[0]) << accumNbits
+				accumNbits += 8
+				src = src[1:]
 			}
+
+			nbits := 0
+			table[i] = decodeV1FreqValue(accum, &nbits)
+			if nbits > accumNbits {
+				return fmt.Errorf("frequency tables: %w", io.ErrUnexpectedEOF)
+			}
+			accum >>= nbits
+			accumNbits -= nbits
 		}
 	}
-
-	if _, err := s.dst.Write(mBuf); err != nil {
-		return fmt.Errorf("failed to Write to dst buffer 'copy(dst, dst - D, M)'; %v", err)
-	}
-
-	return nil
-}
-
-func (s *Decoder) decodeLMD() error {
-
-	s.r.Seek(int64(s.CompressedLzfseBlockState.LmdInBuf), io.SeekCurrent)
-	literals := bytes.NewReader(s.CompressedLzfseBlockState.CurrentLiteral[:])
-
-	if s.CompressedLzfseBlockState.LState >= LZFSE_ENCODE_L_STATES {
-		return fmt.Errorf("failed LState < LZFSE_ENCODE_L_STATES assertion")
-	}
-	if s.CompressedLzfseBlockState.MState >= LZFSE_ENCODE_M_STATES {
-		return fmt.Errorf("failed MState < LZFSE_ENCODE_M_STATES assertion")
-	}
-	if s.CompressedLzfseBlockState.DState >= LZFSE_ENCODE_D_STATES {
-		return fmt.Errorf("failed DState < LZFSE_ENCODE_D_STATES assertion")
-	}
-
-	//  If L or M is non-zero, that means that we have already started decoding
-	//  this block, and that we needed to interrupt decoding to get more space
-	//  from the caller.  There's a pending L, M, D triplet that we weren't
-	//  able to completely process.  Jump ahead to finish executing that symbol
-	//  before decoding new values.
-	if s.CompressedLzfseBlockState.LValue != 0 || s.CompressedLzfseBlockState.MValue != 0 {
-		// goto ExecuteMatch
-		err := s.decodeLmdExecuteMatch(&s.CompressedLzfseBlockState, literals)
-		if err != nil {
-			return errors.Wrap(err, "failed to ExecuteMatch")
-		}
-	}
-
-	for s.CompressedLzfseBlockState.NMatches > 0 {
-		//  Decode the next L, M, D symbol from the input stream.
-		if err := fseInCheckedFlush(&s.CompressedLzfseBlockState.LmdInStream, s.r); err != nil {
-			return errors.Wrap(err, "failed to fseInCheckedFlush")
-		}
-
-		// log.WithFields(log.Fields{
-		// 	"Accum":      s.CompressedLzfseBlockState.LmdInStream.Accum,
-		// 	"AccumNbits": s.CompressedLzfseBlockState.LmdInStream.AccumNbits,
-		// }).Debug("LmdInStream")
-
-		s.CompressedLzfseBlockState.LValue = fseValueDecode(&s.CompressedLzfseBlockState.LState, s.CompressedLzfseBlockState.LDecoder[:], &s.CompressedLzfseBlockState.LmdInStream)
-		if s.CompressedLzfseBlockState.LState >= LZFSE_ENCODE_L_STATES {
-			return fmt.Errorf("failed s.CompressedLzfseBlockState.LState < LZFSE_ENCODE_L_STATES assertion")
-		}
-
-		// TODO
-		// if (int32(s.CompressedLzfseBlockState.CurrentLiteral) + s.CompressedLzfseBlockState.LValue) >= (s.CompressedLzfseBlockState.Literals + (LZFSE_LITERALS_PER_BLOCK + 64)) {
-		// 	return fmt.Errorf("LZFSE_STATUS_ERROR")
-		// }
-
-		s.CompressedLzfseBlockState.MValue = fseValueDecode(&s.CompressedLzfseBlockState.MState, s.CompressedLzfseBlockState.MDecoder[:], &s.CompressedLzfseBlockState.LmdInStream)
-		if s.CompressedLzfseBlockState.MState >= LZFSE_ENCODE_M_STATES {
-			return fmt.Errorf("failed s.CompressedLzfseBlockState.MState < LZFSE_ENCODE_M_STATES assertion")
-		}
-
-		newD := fseValueDecode(&s.CompressedLzfseBlockState.DState, s.CompressedLzfseBlockState.DDecoder[:], &s.CompressedLzfseBlockState.LmdInStream)
-		if s.CompressedLzfseBlockState.DState >= LZFSE_ENCODE_D_STATES {
-			return fmt.Errorf("failed s.CompressedLzfseBlockState.DState < LZFSE_ENCODE_D_STATES assertion")
-		}
-
-		if newD > 0 {
-			s.CompressedLzfseBlockState.DValue = newD
-		}
-
-		s.CompressedLzfseBlockState.NMatches--
-
-		// ExecuteMatch:
-		err := s.decodeLmdExecuteMatch(&s.CompressedLzfseBlockState, literals)
-		if err != nil {
-			return errors.Wrap(err, "failed to ExecuteMatch")
-		}
+	if left := accumNbits/8 + len(src); left > 0 {
+		return fmt.Errorf("%d bytes left after the frequency tables", left)
 	}
 	return nil
 }
 
-func (s *Decoder) printOffsets() {
-	srcOffset, _ := s.src.Seek(0, io.SeekCurrent)
-	rOffset, _ := s.r.Seek(0, io.SeekCurrent)
-	dstOffset := len(s.dst.Bytes())
-	log.WithFields(log.Fields{
-		"src": srcOffset,
-		"r":   rOffset,
-		"dst": dstOffset,
-	}).Debug("Offsets")
+// validate checks the counts and initial states, which later index fixed tables.
+func (h *compressedBlockHeaderV1) validate() error {
+	if h.NLiterals > LZFSE_LITERALS_PER_BLOCK {
+		return fmt.Errorf("%d literals exceed the block maximum %d",
+			h.NLiterals, LZFSE_LITERALS_PER_BLOCK)
+	}
+	if h.NLiterals%4 != 0 {
+		return fmt.Errorf("literal count %d is not a multiple of 4", h.NLiterals)
+	}
+	if h.NMatches > LZFSE_MATCHES_PER_BLOCK {
+		return fmt.Errorf("%d matches exceed the block maximum %d",
+			h.NMatches, LZFSE_MATCHES_PER_BLOCK)
+	}
+	return h.validateStates()
 }
 
-func (s *Decoder) syncReaders() {
-	offset, _ := s.src.Seek(0, io.SeekCurrent)
-	s.r.Seek(offset, io.SeekStart)
+func (h *compressedBlockHeaderV1) validateStates() error {
+	for _, state := range h.LiteralState {
+		if state >= LZFSE_ENCODE_LITERAL_STATES {
+			return fmt.Errorf("invalid literal state %d", state)
+		}
+	}
+	if h.LState >= LZFSE_ENCODE_L_STATES || h.MState >= LZFSE_ENCODE_M_STATES ||
+		h.DState >= LZFSE_ENCODE_D_STATES {
+		return fmt.Errorf("invalid L, M, D states %d, %d, %d", h.LState, h.MState, h.DState)
+	}
+	return nil
 }
 
-// Decode decodes an encoded lzfse buffer
+// loadTables builds the decoder tables of a block.
+func (bs *lzfseCompressedBlockDecoderState) loadTables(header *blockHeader) error {
+	if header.tablesOmitted {
+		if !bs.TablesReady {
+			return fmt.Errorf("first block omits its frequency tables")
+		}
+		return nil
+	}
+	if err := fseInitDecoderTable(header.LiteralFreq[:], bs.LiteralDecoder[:]); err != nil {
+		return fmt.Errorf("literal table: %w", err)
+	}
+	for _, t := range []struct {
+		name  string
+		freq  []uint16
+		vbits []uint8
+		vbase []int32
+		table []fseValueDecoderEntry
+	}{
+		{"L", header.LFreq[:], lExtraBits[:], lBaseValue[:], bs.LDecoder[:]},
+		{"M", header.MFreq[:], mExtraBits[:], mBaseValue[:], bs.MDecoder[:]},
+		{"D", header.DFreq[:], dExtraBits[:], dBaseValue[:], bs.DDecoder[:]},
+	} {
+		if err := fseInitValueDecoderTable(t.freq, t.vbits, t.vbase, t.table); err != nil {
+			return fmt.Errorf("%s table: %w", t.name, err)
+		}
+	}
+	bs.TablesReady = true
+	return nil
+}
+
+// decodeLiterals decodes the literals of a block from their payload.
+func (bs *lzfseCompressedBlockDecoderState) decodeLiterals(
+	payload []byte, header *blockHeader,
+) ([]byte, error) {
+	in, err := newFseReader(new(fseInStream), payload, header.LiteralBits)
+	if err != nil {
+		return nil, err
+	}
+	states := header.LiteralState
+	literals := bs.Literals[:header.NLiterals]
+	for group := range slices.Chunk(literals, len(states)) {
+		in.flush()
+		for i := range group {
+			group[i] = fseDecode(&states[i], bs.LiteralDecoder[:], in.fseInStream)
+		}
+		if err := in.checkConsumed(); err != nil {
+			return nil, err
+		}
+	}
+	bs.CurrentLiteral = bs.Literals
+	return literals, nil
+}
+
+// startLMD prepares the state for the triplets of a block, which are in payload.
+func (bs *lzfseCompressedBlockDecoderState) startLMD(
+	payload []byte, header *blockHeader,
+) (*fseReader, error) {
+	in, err := newFseReader(&bs.LmdInStream, payload, header.LmdBits)
+	if err != nil {
+		return nil, err
+	}
+	// The encoder starts this payload with 8 zero bytes, so it always fills the stream.
+	if in.padding > 0 {
+		return nil, fmt.Errorf("payload of %d bytes is too short: %w",
+			len(payload), io.ErrUnexpectedEOF)
+	}
+	bs.NMatches = header.NMatches
+	bs.NLmdPayloadBytes = header.NLmdPayloadBytes
+	bs.LmdInBuf = uint32(len(in.buf))
+	bs.LState, bs.MState, bs.DState = header.LState, header.MState, header.DState
+	// An illegal distance, so that a missing "previous" value is not used.
+	bs.LValue, bs.MValue, bs.DValue = 0, 0, -1
+	return in, nil
+}
+
+// nextTriplet decodes one L, M, D triplet. A distance of 0 repeats the previous one.
+func (bs *lzfseCompressedBlockDecoderState) nextTriplet(in *fseReader) error {
+	in.flush()
+	bs.LValue = fseValueDecode(&bs.LState, bs.LDecoder[:], in.fseInStream)
+	bs.MValue = fseValueDecode(&bs.MState, bs.MDecoder[:], in.fseInStream)
+	if d := fseValueDecode(&bs.DState, bs.DDecoder[:], in.fseInStream); d != 0 {
+		bs.DValue = d
+	}
+	return in.checkConsumed()
+}
+
+// outputEnd returns the output size after a block of rawBytes, which a slice must be
+// able to hold.
+func outputEnd(size int, rawBytes uint32) (int, error) {
+	end := uint64(size) + uint64(rawBytes)
+	if end > math.MaxInt {
+		return 0, fmt.Errorf("output of %d bytes exceeds the maximum %d", end, math.MaxInt)
+	}
+	return int(end), nil
+}
+
+// decodeLMD emits the literals and matches of a block, whose triplets are in payload.
+func (s *Decoder) decodeLMD(payload, literals []byte, header *blockHeader) error {
+	end, err := outputEnd(len(s.dst), header.NRawBytes)
+	if err != nil {
+		return err
+	}
+	bs := &s.CompressedLzfseBlockState
+	in, err := bs.startLMD(payload, header)
+	if err != nil {
+		return err
+	}
+	for ; bs.NMatches > 0; bs.NMatches-- {
+		if err := bs.nextTriplet(in); err != nil {
+			return err
+		}
+		if int(bs.LValue)+int(bs.MValue) > end-len(s.dst) {
+			return fmt.Errorf("block output exceeds its declared %d bytes", header.NRawBytes)
+		}
+		if literals, err = s.executeMatch(literals); err != nil {
+			return err
+		}
+	}
+	if short := end - len(s.dst); short != 0 {
+		return fmt.Errorf("block output is %d bytes short of its declared %d",
+			short, header.NRawBytes)
+	}
+	return nil
+}
+
+// executeMatch emits the current L, M, D triplet and returns the literals left.
+func (s *Decoder) executeMatch(literals []byte) ([]byte, error) {
+	bs := &s.CompressedLzfseBlockState
+	l, m, d := int(bs.LValue), int(bs.MValue), int(bs.DValue)
+	if l > len(literals) {
+		return nil, fmt.Errorf("match needs %d literals, %d left", l, len(literals))
+	}
+	s.dst = append(s.dst, literals[:l]...)
+	// The format requires a valid distance even if there are no bytes to copy.
+	if d < 1 || d > len(s.dst) {
+		return nil, fmt.Errorf("invalid match distance %d at output offset %d", d, len(s.dst))
+	}
+	for m > 0 {
+		// A match longer than its distance repeats the bytes it has just emitted.
+		from := len(s.dst) - d
+		n := min(m, d)
+		s.dst = append(s.dst, s.dst[from:from+n]...)
+		m -= n
+	}
+	return literals[l:], nil
+}
+
+// decodeBlock decodes the compressed block at the start of src and skips it.
+func (s *Decoder) decodeBlock(blockMagic magic) error {
+	header, err := s.readHeader(blockMagic)
+	if err != nil {
+		return fmt.Errorf("failed to read header: %w", err)
+	}
+	if err := header.validate(); err != nil {
+		return fmt.Errorf("invalid header: %w", err)
+	}
+	literalEnd := uint64(header.size) + uint64(header.NLiteralPayloadBytes)
+	lmdEnd := literalEnd + uint64(header.NLmdPayloadBytes)
+	if lmdEnd > uint64(len(s.src)) {
+		return fmt.Errorf("block needs %d bytes, %d left: %w",
+			lmdEnd, len(s.src), io.ErrUnexpectedEOF)
+	}
+	bs := &s.CompressedLzfseBlockState
+	if err := bs.loadTables(header); err != nil {
+		return fmt.Errorf("invalid header: %w", err)
+	}
+	literals, err := bs.decodeLiterals(s.src[header.size:literalEnd], header)
+	if err != nil {
+		return fmt.Errorf("failed to decode literals: %w", err)
+	}
+	start := len(s.dst)
+	if err := s.decodeLMD(s.src[literalEnd:lmdEnd], literals, header); err != nil {
+		// Another call decodes this block again, so it must not find a part of it.
+		s.dst = s.dst[:start]
+		return fmt.Errorf("failed to decode matches: %w", err)
+	}
+	s.src = s.src[lmdEnd:]
+	return nil
+}
+
+// decode decodes blocks up to the end of stream marker.
 func (s *Decoder) decode() error {
-
-	s.r = io.NewSectionReader(s.src, 0, 1<<63-1)
-
 	for {
-		switch s.blockMagic {
-		case LZFSE_NO_BLOCK_MAGIC:
-			if err := binary.Read(s.src, binary.LittleEndian, &s.blockMagic); err != nil {
-				return fmt.Errorf("failed to read block magic: %v", err)
+		if len(s.src) < 4 {
+			return fmt.Errorf("failed to read block magic: %w", io.ErrUnexpectedEOF)
+		}
+		switch blockMagic := magic(binary.LittleEndian.Uint32(s.src)); blockMagic {
+		case LZFSE_ENDOFSTREAM_BLOCK_MAGIC:
+			return nil
+		case LZFSE_COMPRESSEDV1_BLOCK_MAGIC, LZFSE_COMPRESSEDV2_BLOCK_MAGIC:
+			if err := s.decodeBlock(blockMagic); err != nil {
+				return fmt.Errorf("LZFSE block: %w", err)
 			}
-			s.src.Seek(int64(-binary.Size(s.blockMagic)), io.SeekCurrent)
-			s.syncReaders()
-			if s.blockMagic == LZFSE_ENDOFSTREAM_BLOCK_MAGIC {
-				// DONE
-				return nil
-			}
-			if s.blockMagic == LZFSE_UNCOMPRESSED_BLOCK_MAGIC {
-				return fmt.Errorf("found LZFSE_UNCOMPRESSED_BLOCK_MAGIC block - not implimented")
-			}
-			if s.blockMagic == LZFSE_COMPRESSEDLZVN_BLOCK_MAGIC {
-				return fmt.Errorf("found LZFSE_COMPRESSEDLZVN_BLOCK_MAGIC block - not implimented")
-			}
-			if s.blockMagic == LZFSE_COMPRESSEDV1_BLOCK_MAGIC || s.blockMagic == LZFSE_COMPRESSEDV2_BLOCK_MAGIC {
-				var header1 compressedBlockHeaderV1
-				var header2 compressedBlockHeaderV2
-				// Decode compressed headers
-				if s.blockMagic == LZFSE_COMPRESSEDV2_BLOCK_MAGIC {
-					// log.Debug("LZFSE_COMPRESSEDV2_BLOCK_MAGIC")
-					if err := binary.Read(s.r, binary.LittleEndian, &header2); err != nil {
-						return fmt.Errorf("failed to read LZFSE_COMPRESSEDV2_BLOCK_MAGIC header: %v", err)
-					}
-
-					if err := decodeV1(&header1, header2); err != nil {
-						return fmt.Errorf("failed to LZFSE_COMPRESSEDV2_BLOCK_MAGIC decodeV1: %v", err)
-					}
-					// Skip header
-					s.src.Seek(int64(decodeV2HeaderSize(header2)), io.SeekCurrent)
-				} else {
-					// This should NOT happen
-					log.Error("Not LZFSE_COMPRESSEDV2_BLOCK_MAGIC - will possibly fail")
-					if err := binary.Read(s.r, binary.LittleEndian, &header1); err != nil {
-						return fmt.Errorf("failed to read LZFSE_COMPRESSEDV1_BLOCK_MAGIC header: %v", err)
-					}
-					// Skip header
-					s.src.Seek(int64(binary.Size(header1)), io.SeekCurrent)
-				}
-
-				// Setup state for compressed V1 block from header
-				s.CompressedLzfseBlockState.NLmdPayloadBytes = header1.NLmdPayloadBytes
-				s.CompressedLzfseBlockState.NMatches = header1.NMatches
-				fseInitDecoderTable(
-					LZFSE_ENCODE_LITERAL_STATES,
-					LZFSE_ENCODE_LITERAL_SYMBOLS,
-					header1.LiteralFreq,
-					&s.CompressedLzfseBlockState.LiteralDecoder,
-				)
-				fseInitValueLOrMDecoderTable(
-					LZFSE_ENCODE_L_STATES, LZFSE_ENCODE_L_SYMBOLS, header1.LFreq[:],
-					lExtraBits[:], lBaseValue[:], &s.CompressedLzfseBlockState.LDecoder)
-				fseInitValueLOrMDecoderTable(
-					LZFSE_ENCODE_M_STATES, LZFSE_ENCODE_M_SYMBOLS, header1.MFreq[:],
-					mExtraBits[:], mBaseValue[:], &s.CompressedLzfseBlockState.MDecoder)
-				fseInitValueDDecoderTable(
-					LZFSE_ENCODE_D_STATES, LZFSE_ENCODE_D_SYMBOLS, header1.DFreq[:],
-					dExtraBits[:], dBaseValue[:], &s.CompressedLzfseBlockState.DDecoder)
-
-				// Decode literals
-				{
-					var in fseInStream
-
-					s.src.Seek(int64(header1.NLiteralPayloadBytes), io.SeekCurrent) // skip literal payload
-					s.syncReaders()
-
-					//   const uint8_t *buf = s->src; // read bits backwards from the end
-					if err := fseInCheckedInit(&in, header1.LiteralBits, s.r); err != nil {
-						return fmt.Errorf("failed to fseInCheckedInit; %v", err)
-					}
-
-					state0 := header1.LiteralState[0]
-					state1 := header1.LiteralState[1]
-					state2 := header1.LiteralState[2]
-					state3 := header1.LiteralState[3]
-
-					for i := uint32(0); i < header1.NLiterals; i += 4 { // n_literals is multiple of 4
-
-						if err := fseInCheckedFlush(&in, s.r); err != nil {
-							return fmt.Errorf("LZFSE_STATUS_ERROR: [57, 64] bits; %v", err)
-						}
-
-						s.CompressedLzfseBlockState.Literals[i+0] =
-							fseDecode(&state0, s.CompressedLzfseBlockState.LiteralDecoder, &in) // 10b max
-						s.CompressedLzfseBlockState.Literals[i+1] =
-							fseDecode(&state1, s.CompressedLzfseBlockState.LiteralDecoder, &in) // 10b max
-						s.CompressedLzfseBlockState.Literals[i+2] =
-							fseDecode(&state2, s.CompressedLzfseBlockState.LiteralDecoder, &in) // 10b max
-						s.CompressedLzfseBlockState.Literals[i+3] =
-							fseDecode(&state3, s.CompressedLzfseBlockState.LiteralDecoder, &in) // 10b max
-					}
-
-					s.CompressedLzfseBlockState.CurrentLiteral = s.CompressedLzfseBlockState.Literals
-				} // literals
-
-				// SRC is not incremented to skip the LMD payload, since we need it
-				// during block decode.
-				// We will increment SRC at the end of the block only after this point.
-
-				// Initialize the L,M,D decode stream, do not start decoding matches
-				// yet, and store decoder state
-				{
-					var in fseInStream
-					// read bits backwards from the end
-					s.syncReaders()
-					s.r.Seek(int64(header1.NLmdPayloadBytes), io.SeekCurrent)
-
-					if err := fseInCheckedInit(&in, header1.LmdBits, s.r); err != nil {
-						return fmt.Errorf("LZFSE_STATUS_ERROR - fseInCheckedInit: %v", err)
-					}
-
-					s.CompressedLzfseBlockState.LState = header1.LState
-					s.CompressedLzfseBlockState.MState = header1.MState
-					s.CompressedLzfseBlockState.DState = header1.DState
-					bufOffset, _ := s.r.Seek(0, io.SeekCurrent)
-					offset, _ := s.src.Seek(0, io.SeekCurrent)
-					s.CompressedLzfseBlockState.LmdInBuf = uint32(bufOffset - offset)
-					s.CompressedLzfseBlockState.LValue = 0
-					s.CompressedLzfseBlockState.MValue = 0
-					//  Initialize D to an illegal value so we can't erroneously use an uninitialized "previous" value.
-					s.CompressedLzfseBlockState.DValue = -1
-					s.CompressedLzfseBlockState.LmdInStream = in
-
-					s.syncReaders()
-				}
-
-				break
-			}
-			// Here we have an invalid magic number
-			return fmt.Errorf("LZFSE_STATUS_ERROR - invalid magic number")
 		case LZFSE_UNCOMPRESSED_BLOCK_MAGIC:
-			return fmt.Errorf("found LZFSE_UNCOMPRESSED_BLOCK_MAGIC block - not implimented")
-			// break
-		case LZFSE_COMPRESSEDV1_BLOCK_MAGIC:
-			// log.Debug("LZFSE_COMPRESSEDV1_BLOCK_MAGIC")
-			fallthrough
-		case LZFSE_COMPRESSEDV2_BLOCK_MAGIC:
-			// log.Debug("LZFSE_COMPRESSEDV2_BLOCK_MAGIC")
-			// Require the entire LMD payload to be in SRC
-			// if (s->src_end <= s->src ||
-			// 	s.CompressedLzfseBlockState.n_lmd_payload_bytes > (size_t)(s->src_end - s->src)) {
-			// 		return fmt.Errorf("LZFSE_STATUS_SRC_EMPTY")
-			// 	}
-
-			if err := s.decodeLMD(); err != nil {
-				return fmt.Errorf("failed to LZFSE_COMPRESSED decodeLMD: %v", err)
-			}
-
-			s.blockMagic = LZFSE_NO_BLOCK_MAGIC
-			s.src.Seek(int64(s.CompressedLzfseBlockState.NLmdPayloadBytes), io.SeekCurrent) // to next block
-			s.syncReaders()
-			break
+			return fmt.Errorf("uncompressed LZFSE blocks are not implemented")
 		case LZFSE_COMPRESSEDLZVN_BLOCK_MAGIC:
-			return fmt.Errorf("found LZFSE_COMPRESSEDLZVN_BLOCK_MAGIC block - not implimented")
-			// Run LZVN decoder
-			// lzvn_decode(&dstate)
-			// break
+			return fmt.Errorf("LZVN compressed LZFSE blocks are not implemented")
 		default:
-			return fmt.Errorf("LZFSE_STATUS_ERROR: invalid magic")
+			return fmt.Errorf("invalid LZFSE block magic %#x", uint32(blockMagic))
 		}
 	}
 }

@@ -65,32 +65,29 @@ type lzfseCompressedBlockDecoderState struct {
 	NMatches uint32
 	//  Number of bytes used to encode L, M, D triplets for the block.
 	NLmdPayloadBytes uint32
-	//  Pointer to the next literal to emit.
+	//  The literals of the block, set once all of them are decoded.
 	CurrentLiteral lzfseCompressedBlockLiterals
-	//  L, M, D triplet for the match currently being emitted. This is used only
-	//  if we need to restart after reaching the end of the destination buffer in
-	//  the middle of a literal or match.
+	//  L, M, D triplet for the match currently being emitted.
 	LValue int32
 	MValue int32
 	DValue int32
 	//  FSE stream object.
 	LmdInStream fseInStream
-	//  Offset of L,M,D encoding in the input buffer. Because we read through an
-	//  FSE stream *backwards* while decoding, this is decremented as we move
-	//  through a block.
+	//  Offset in the L, M, D payload of the bytes that LmdInStream held at the
+	//  start of the block. The stream is read backwards from there.
 	LmdInBuf uint32
 	//  The current state of the L, M, and D FSE decoders.
 	LState uint16
 	MState uint16
 	DState uint16
-	//  Internal FSE decoder tables for the current block. These have
-	//  alignment forced to 8 bytes to guarantee that a single state's
-	//  entry cannot span two cachelines.
-	LDecoder       [LZFSE_ENCODE_L_STATES]fseValueDecoderEntry //__attribute__((__aligned__(8)))
-	MDecoder       [LZFSE_ENCODE_M_STATES]fseValueDecoderEntry //__attribute__((__aligned__(8)))
-	DDecoder       [LZFSE_ENCODE_D_STATES]fseValueDecoderEntry //__attribute__((__aligned__(8)))
+	//  Internal FSE decoder tables. A block that omits its tables uses the ones
+	//  of the block before it, so TablesReady is false until some are loaded.
+	TablesReady    bool
+	LDecoder       [LZFSE_ENCODE_L_STATES]fseValueDecoderEntry
+	MDecoder       [LZFSE_ENCODE_M_STATES]fseValueDecoderEntry
+	DDecoder       [LZFSE_ENCODE_D_STATES]fseValueDecoderEntry
 	LiteralDecoder [LZFSE_ENCODE_LITERAL_STATES]int32
-	//  The literal stream for the block, plus padding to allow for faster copy operations.
+	//  The literal stream for the block, plus padding.
 	Literals lzfseCompressedBlockLiterals
 }
 
@@ -159,10 +156,8 @@ type compressedBlockHeaderV1 struct {
 	LiteralFreq [LZFSE_ENCODE_LITERAL_SYMBOLS]uint16
 }
 
-/* compressedBlockHeaderV2 block header with compressed tables. Note that because
- *  freq[] is compressed, the structure-as-stored-in-the-stream is *truncated*;
- *  we only store the used bytes of freq[]. This means that some extra care must
- *  be taken when reading one of these headers from the stream. */
+// compressedBlockHeaderV2 is the fixed part of a block header with compressed
+// tables. The tables follow it, up to the header size, in a Huffman-style encoding.
 type compressedBlockHeaderV2 struct {
 	//  Magic number, always LZFSE_COMPRESSEDV2_BLOCK_MAGIC.
 	Magic magic
@@ -196,10 +191,6 @@ type compressedBlockHeaderV2 struct {
 	//    52      10    d_state
 	//    62      2     --- unused ---
 	PackedFields [3]uint64
-	//  Variable size freq tables, using a Huffman-style fixed encoding.
-	//  Size allocated here is an upper bound (all values stored on 16 bits).
-	Freq [2 * (LZFSE_ENCODE_L_SYMBOLS + LZFSE_ENCODE_M_SYMBOLS +
-		LZFSE_ENCODE_D_SYMBOLS + LZFSE_ENCODE_LITERAL_SYMBOLS)]uint8
 }
 
 // lzvnCompressedBlockHeader LZVN compressed block header.

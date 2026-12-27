@@ -26,14 +26,18 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	slices0 "slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
+	"unicode"
 
 	"github.com/alecthomas/chroma/v2/quick"
 	"github.com/apex/log"
@@ -41,7 +45,9 @@ import (
 	cstypes "github.com/blacktop/go-macho/pkg/codesign/types"
 	"github.com/blacktop/go-macho/pkg/fixupchains"
 	"github.com/blacktop/go-macho/pkg/swift"
+	"github.com/blacktop/go-macho/pkg/xar"
 	"github.com/blacktop/go-macho/types"
+	"github.com/blacktop/ipsw/internal/atomicfile"
 	"github.com/blacktop/ipsw/internal/certs"
 	"github.com/blacktop/ipsw/internal/codesign/entitlements"
 	mcmd "github.com/blacktop/ipsw/internal/commands/macho"
@@ -324,78 +330,8 @@ var machoInfoCmd = &cobra.Command{
 			if err != nil {
 				return fmt.Errorf("failed to get embedded llvm bitcode: %v", err)
 			}
-			reverse := func(arr []string) []string {
-				reversed := make([]string, len(arr))
-				j := 0
-				for _, a := range slices0.Backward(arr) {
-					reversed[j] = a
-					j++
-				}
-				return reversed
-			}
-			sd := xr.Subdoc()
-			var lo string
-			for i, l := range reverse(sd.LinkOptions) {
-				if i == 0 {
-					lo = "    " + l
-				} else if strings.HasPrefix(l, "-") {
-					lo += "\n    " + l
-				} else {
-					lo += " " + l
-				}
-			}
-			var ds []string
-			for _, d := range reverse(sd.Dylibs) {
-				ds = append(ds, fmt.Sprintf("    %s", d))
-			}
-			fmt.Printf(
-				"LLVM Bitcode:\n"+
-					"  Name:      %s\n"+
-					"  Version:   %s\n"+
-					"  Platform:  %s\n"+
-					"  Arch:      %s\n"+
-					"  SDK:       %s\n"+
-					"  Hide Syms: %d\n"+
-					"  Linker Options:\n"+
-					"%s\n"+
-					"  Dylibs:\n"+
-					"%s\n\n",
-				sd.Name,
-				sd.Version,
-				sd.Platform,
-				sd.Arch,
-				sd.SDKVersion,
-				sd.HideSymbols,
-				lo,
-				strings.Join(ds, "\n"),
-			)
-			if xr.HasSignature() {
-				log.Infof("Found embedded llvm bitcode signature")
-				for _, cert := range xr.Certificates {
-					fmt.Println(cert)
-				}
-			}
-			if err := os.MkdirAll(folder, 0755); err != nil {
-				return fmt.Errorf("failed to create folder %s: %v", folder, err)
-			}
-			toc := xr.TOC()
-			for idx, xf := range xr.Files {
-				f, err := xf.Open()
-				if err != nil {
-					return fmt.Errorf("failed to open xar file: %v", err)
-				}
-				data, err := io.ReadAll(f)
-				if err != nil {
-					return fmt.Errorf("failed to read xar file: %v", err)
-				}
-				log.Infof("%s: %s", toc.File[idx-1].FileType, strings.Join(reverse(toc.File[idx-1].ClangArgs), " "))
-				utils.Indent(log.Info, 2)("Extracting " + filepath.Join(folder, xf.Name+".bc"))
-				if err := os.WriteFile(filepath.Join(folder, xf.Name+".bc"), data, 0644); err != nil {
-					return fmt.Errorf("failed to write bitcode file: %v", err)
-				}
-				f.Close()
-			}
-			return nil
+			printBitcodeInfo(xr)
+			return extractBitcode(xr, folder)
 		}
 
 		// Fileset MachO type
@@ -1118,4 +1054,127 @@ var machoInfoCmd = &cobra.Command{
 
 		return nil
 	},
+}
+
+func printBitcodeInfo(xr *xar.Reader) {
+	sd := xr.Subdoc()
+	var lo string
+	for i, l := range reversed(sd.LinkOptions) {
+		if i == 0 {
+			lo = "    " + l
+		} else if strings.HasPrefix(l, "-") {
+			lo += "\n    " + l
+		} else {
+			lo += " " + l
+		}
+	}
+	var ds []string
+	for _, d := range reversed(sd.Dylibs) {
+		ds = append(ds, "    "+d)
+	}
+	fmt.Printf(
+		"LLVM Bitcode:\n"+
+			"  Name:      %s\n"+
+			"  Version:   %s\n"+
+			"  Platform:  %s\n"+
+			"  Arch:      %s\n"+
+			"  SDK:       %s\n"+
+			"  Hide Syms: %d\n"+
+			"  Linker Options:\n"+
+			"%s\n"+
+			"  Dylibs:\n"+
+			"%s\n\n",
+		sd.Name,
+		sd.Version,
+		sd.Platform,
+		sd.Arch,
+		sd.SDKVersion,
+		sd.HideSymbols,
+		lo,
+		strings.Join(ds, "\n"),
+	)
+	reportBitcodeSignature(xr)
+}
+
+func reversed(in []string) []string {
+	out := slices0.Clone(in)
+	slices0.Reverse(out)
+	return out
+}
+
+// reportBitcodeSignature shows the signature status and certificates. They come from
+// the bundle itself, so they identify the signer only if the signature is valid.
+func reportBitcodeSignature(xr *xar.Reader) {
+	switch {
+	case xr.SignatureError != nil:
+		log.WithError(xr.SignatureError).Warn("Embedded llvm bitcode signature is invalid")
+	case !xr.HasSignature():
+		log.Warn("Embedded llvm bitcode is not signed")
+	default:
+		log.Info("Embedded llvm bitcode signature is valid, signer trust not checked")
+	}
+	for _, cert := range xr.Certificates {
+		fmt.Println(cert)
+	}
+}
+
+// extractBitcode writes every file of the bundle to <folder>/<name>.bc.
+func extractBitcode(xr *xar.Reader, folder string) (err error) {
+	root, err := utils.OpenFolder(folder, 0o755)
+	if err != nil {
+		return fmt.Errorf("failed to open folder %s: %w", folder, err)
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
+
+	descriptions := make(map[uint64]string)
+	for _, f := range xr.TOC().File {
+		if id, err := strconv.ParseUint(f.Id, 10, 0); err == nil {
+			descriptions[id] = f.FileType + ": " + strings.Join(reversed(f.ClangArgs), " ")
+		}
+	}
+	for _, id := range slices0.Sorted(maps.Keys(xr.Files)) {
+		if err := validateBitcodeName(xr.Files[id].Name); err != nil {
+			return fmt.Errorf("refusing to extract bitcode file: %w", err)
+		}
+		name := xr.Files[id].Name + ".bc"
+		log.Info(descriptions[id])
+		utils.Indent(log.Info, 2)("Extracting " + filepath.Join(folder, name))
+		if err := writeBitcodeFile(root, name, xr.Files[id]); err != nil {
+			return fmt.Errorf("failed to extract bitcode file %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// validateBitcodeName checks a name from the bundle, before any suffix hides a "..".
+func validateBitcodeName(name string) error {
+	if strings.ContainsFunc(name, unicode.IsControl) {
+		return fmt.Errorf("%q contains a control character", name)
+	}
+	return utils.ValidatePathComponent(name)
+}
+
+// writeBitcodeFile puts the file in place once it is complete. That replaces a link
+// at the destination instead of writing through it, and keeps the mode of a file.
+func writeBitcodeFile(root *os.Root, name string, file *xar.File) (err error) {
+	// The signature covers the checksum but not the content.
+	if !file.VerifyChecksum() {
+		log.Warnf("Embedded llvm bitcode file %q does not match its checksum, "+
+			"it is corrupted or modified", file.Name)
+	}
+	in, err := file.Open()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, in.Close()) }()
+	return atomicfile.PublishRoot(root, name, 0o644, func(out *os.File) error {
+		n, err := io.Copy(out, in)
+		if err != nil {
+			return err
+		}
+		if n != file.Size {
+			return fmt.Errorf("got %d bytes, expected %d", n, file.Size)
+		}
+		return nil
+	})
 }

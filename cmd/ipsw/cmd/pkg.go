@@ -103,9 +103,7 @@ var pkgCmd = &cobra.Command{
 			return err
 		}
 		defer closePkgReader(pkg, &err)
-		if !pkg.ValidSignature() {
-			log.Warn("PKG/XAR file signature is invalid, this may be a corrupted file")
-		}
+		reportPkgSignature(&pkg.Reader)
 
 		files := slices.Collect(maps.Values(pkg.Files))
 		slices.SortFunc(files, func(a, b *xar.File) int {
@@ -116,6 +114,31 @@ var pkgCmd = &cobra.Command{
 		}
 		return listPkg(files)
 	},
+}
+
+// reportPkgSignature logs what the signature says about the package. The signer's
+// certificate comes from the package and is not checked against a trusted root.
+func reportPkgSignature(pkg *xar.Reader) {
+	switch {
+	case pkg.SignatureError != nil:
+		log.WithError(pkg.SignatureError).
+			Warn("PKG/XAR file signature is invalid, this may be a corrupted file")
+	case !pkg.HasSignature():
+		log.Warn("PKG/XAR file is not signed")
+	default:
+		log.Infof("PKG/XAR file signature is valid, signer trust not checked: %q",
+			pkg.Certificates[0].Subject)
+	}
+}
+
+// openPkgFile opens a file of the package. The signature covers the file's checksum
+// but not its content, so a mismatch is reported here.
+func openPkgFile(file *xar.File) (io.ReadCloser, error) {
+	if !file.VerifyChecksum() {
+		log.Warnf("PKG/XAR file %q does not match its checksum, it is corrupted or modified",
+			file.Name)
+	}
+	return file.Open()
 }
 
 func listPkg(files []*xar.File) error {
@@ -172,7 +195,7 @@ func closePkgReader(r io.Closer, err *error) {
 }
 
 func readPkgPayload(payload *xar.File) (reader *cpio.Reader, err error) {
-	f, err := payload.Open()
+	f, err := openPkgFile(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -226,7 +249,7 @@ func listPkgPayload(payload *xar.File) error {
 
 func listPkgBom(file *xar.File) (err error) {
 	log.Infof("Parsing %s...", file.Name)
-	in, err := file.Open()
+	in, err := openPkgFile(file)
 	if err != nil {
 		return err
 	}
@@ -257,7 +280,7 @@ func listPkgBom(file *xar.File) (err error) {
 
 func listPkgDistribution(distribution *xar.File) (err error) {
 	log.Infof("Parsing %s...", distribution.Name)
-	f, err := distribution.Open()
+	f, err := openPkgFile(distribution)
 	if err != nil {
 		return err
 	}
@@ -281,7 +304,7 @@ func listPkgDistribution(distribution *xar.File) (err error) {
 
 func listPkgScripts(scripts *xar.File) (err error) {
 	log.Infof("Checking for scripts in %s...", scripts.Name)
-	sf, err := scripts.Open()
+	sf, err := openPkgFile(scripts)
 	if err != nil {
 		return err
 	}
@@ -363,7 +386,8 @@ type pkgMatch func(name string, open func() (io.ReadCloser, error)) error
 
 func matchPkgFiles(files []*xar.File, match pkgMatch) error {
 	for _, file := range files {
-		if err := match(file.Name, file.Open); err != nil {
+		open := func() (io.ReadCloser, error) { return openPkgFile(file) }
+		if err := match(file.Name, open); err != nil {
 			return err
 		}
 		if strings.HasSuffix(file.Name, "Payload") {

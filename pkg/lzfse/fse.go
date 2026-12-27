@@ -47,184 +47,131 @@ func (f fseValueDecoderEntry) ToInt64() int64 {
 	return int64(binary.LittleEndian.Uint64(buf.Bytes()))
 }
 
-func fseInitDecoderTable(nstates, nsymbols int, freq [256]uint16, t *[1024]int32) error {
-	var sumOfFreq, lDecoderIdx int
-
-	nClz := bits.LeadingZeros(uint(nstates))
-
-	for i := range nsymbols {
-		f := int(freq[i])
-		if f == 0 {
-			continue // skip this symbol, no occurrences
-		}
-		sumOfFreq += f
-
-		if sumOfFreq > nstates {
-			return fmt.Errorf("sumOfFreq > nstates")
-		}
-
-		k := bits.LeadingZeros(uint(f)) - nClz // shift needed to ensure N <= (F<<K) < 2*N
-		j0 := ((2 * nstates) >> k) - f
-
-		// Initialize all states S reached by this symbol: OFFSET <= S < OFFSET + F
-		for j := range f {
-			var e fseDecoderEntry
-
-			e.symbol = uint8(i)
-			if j < j0 {
-				e.k = int8(k)
-				e.delta = int16(((f + j) << k) - nstates)
-			} else {
-				e.k = int8(k - 1)
-				e.delta = int16((j - j0) << (k - 1))
-			}
-			t[lDecoderIdx] = e.ToInt32()
-			lDecoderIdx++
-		}
+// checkFreqTotal verifies that the frequencies fill a decoder table of nstates
+// entries. A shorter total leaves states that decode to nothing.
+func checkFreqTotal(freq []uint16, nstates int) error {
+	total := 0
+	for _, f := range freq {
+		total += int(f)
 	}
-
+	if total != nstates {
+		return fmt.Errorf("frequency total is %d, expected %d", total, nstates)
+	}
 	return nil
 }
 
-func fseInitValueLOrMDecoderTable(nstates, nsymbols int, freq []uint16, symbolVbits []uint8,
-	symbolVbase []int32, t *[64]fseValueDecoderEntry) {
-	var dDecoderIdx int
-
-	nClz := bits.LeadingZeros(uint(nstates))
-	for i := range nsymbols {
-		f := int(freq[i])
-
-		if f == 0 {
-			continue // skip this symbol, no occurrences
-		}
-		k := bits.LeadingZeros(uint(f)) - nClz // shift needed to ensure N <= (F<<K) < 2*N
-		j0 := ((2 * nstates) >> k) - f
-
-		var ei fseValueDecoderEntry
-		ei.ValueBits = symbolVbits[i]
-		ei.Vbase = symbolVbase[i]
-
-		// Initialize all states S reached by this symbol: OFFSET <= S < OFFSET + F
-		for j := range f {
-			e := ei
-			if j < j0 {
-				e.TotalBits = uint8(k) + e.ValueBits
-				e.Delta = int16(((f + j) << k) - nstates)
-			} else {
-				e.TotalBits = uint8(k-1) + e.ValueBits
-				e.Delta = int16((j - j0) << (k - 1))
-			}
-			t[dDecoderIdx] = e
-			dDecoderIdx++
-		}
+// fseTransition returns the number of bits to read and the delta to add to them for
+// the next state, in the j-th of the f states that decode to one symbol.
+func fseTransition(nstates, f, j int) (k int, delta int16) {
+	// shift needed to ensure N <= (F<<K) < 2*N
+	k = bits.LeadingZeros(uint(f)) - bits.LeadingZeros(uint(nstates))
+	j0 := ((2 * nstates) >> k) - f
+	if j < j0 {
+		return k, int16(((f + j) << k) - nstates)
 	}
+	return k - 1, int16((j - j0) << (k - 1))
 }
 
-func fseInitValueDDecoderTable(nstates, nsymbols int, freq []uint16, symbolVbits []uint8,
-	symbolVbase []int32, t *[256]fseValueDecoderEntry) {
-	var dDecoderIdx int
-
-	nClz := bits.LeadingZeros(uint(nstates))
-	for i := range nsymbols {
-		f := int(freq[i])
-
-		if f == 0 {
-			continue // skip this symbol, no occurrences
-		}
-		k := bits.LeadingZeros(uint(f)) - nClz // shift needed to ensure N <= (F<<K) < 2*N
-		j0 := ((2 * nstates) >> k) - f
-
-		var ei fseValueDecoderEntry
-		ei.ValueBits = symbolVbits[i]
-		ei.Vbase = symbolVbase[i]
-
-		// Initialize all states S reached by this symbol: OFFSET <= S < OFFSET + F
+// fseInitDecoderTable fills t, which has one entry per state, from the symbol
+// frequencies.
+func fseInitDecoderTable(freq []uint16, t []int32) error {
+	if err := checkFreqTotal(freq, len(t)); err != nil {
+		return err
+	}
+	next := 0
+	for symbol := range freq {
+		f := int(freq[symbol])
 		for j := range f {
-			e := ei
-			if j < j0 {
-				e.TotalBits = uint8(k) + e.ValueBits
-				e.Delta = int16(((f + j) << k) - nstates)
-			} else {
-				e.TotalBits = uint8(k-1) + e.ValueBits
-				e.Delta = int16((j - j0) << (k - 1))
-			}
-			t[dDecoderIdx] = e
-			dDecoderIdx++
+			k, delta := fseTransition(len(t), f, j)
+			t[next] = fseDecoderEntry{k: int8(k), symbol: uint8(symbol), delta: delta}.ToInt32()
+			next++
 		}
 	}
-}
-
-/* fseInCheckedInit initialize the fse input stream so that accum holds between 56
- *  and 63 bits. We never want to have 64 bits in the stream, because that allows
- *  us to avoid a special case in the fseInPull function (eliminating an
- *  unpredictable branch), while not requiring any additional fse_flush
- *  operations. This is why we have the special case for n == 0 (in which case
- *  we want to load only 7 bytes instead of 8). */
-// func fseInCheckedInit(s *fseInStream, n fseBitCount, r *bytes.Reader, buffStart int64) error {
-// func fseInCheckedInit(s *fseInStream, n fseBitCount, r *bytes.Reader) error {
-func fseInCheckedInit(s *fseInStream, n fseBitCount, r *io.SectionReader) error {
-	// pbuf := io.NewSectionReader(r, 0, 1<<63-1)
-	if n != 0 {
-		if _, err := r.Seek(-8, io.SeekCurrent); err != nil {
-			return err
-		}
-		if err := binary.Read(r, binary.LittleEndian, &s.Accum); err != nil {
-			return err
-		}
-		r.Seek(-8, io.SeekCurrent)
-		s.AccumNbits = n + 64
-	} else {
-		r.Seek(-7, io.SeekCurrent)
-		if err := binary.Read(r, binary.LittleEndian, &s.Accum); err != nil {
-			return err
-		}
-		r.Seek(-8, io.SeekCurrent)
-		s.Accum &= 0xffffffffffffff
-		s.AccumNbits = n + 56
-	}
-
-	if (s.AccumNbits < 56 || s.AccumNbits >= 64) || ((s.Accum >> s.AccumNbits) != 0) {
-		return fmt.Errorf("the incoming input is wrong (encoder should have zeroed the upper bits)")
-	}
-
 	return nil
 }
 
-/* fseInCheckedFlush - read in new bytes from buffer to ensure that we have a full
- * complement of bits in the stream object (again, between 56 and 63 bits).
- * checking the new value of *pbuf remains >= buf_start.
- * @return 0 if OK.
- * @return -1 on failure. */
-// func fseInCheckedFlush(s *fseInStream, r *bytes.Reader) error {
-func fseInCheckedFlush(s *fseInStream, r *io.SectionReader) error {
-	//  Get number of bits to add to bring us into the desired range.
-	nbits := (63 - s.AccumNbits) & -8
-	//  Convert bits to bytes and decrement buffer address, then load new data.
-	_, err := r.Seek(int64(-(nbits >> 3)), io.SeekCurrent)
-	if err != nil {
+// fseInitValueDecoderTable fills t, which has one entry per state, from the symbol
+// frequencies and the extra bits and base value of each symbol.
+func fseInitValueDecoderTable(
+	freq []uint16, vbits []uint8, vbase []int32, t []fseValueDecoderEntry,
+) error {
+	if err := checkFreqTotal(freq, len(t)); err != nil {
 		return err
 	}
-	var incoming uint64
-	if err := binary.Read(r, binary.LittleEndian, &incoming); err != nil {
-		return err
+	next := 0
+	for symbol := range freq {
+		f := int(freq[symbol])
+		for j := range f {
+			k, delta := fseTransition(len(t), f, j)
+			t[next] = fseValueDecoderEntry{
+				TotalBits: uint8(k) + vbits[symbol],
+				ValueBits: vbits[symbol],
+				Delta:     delta,
+				Vbase:     vbase[symbol],
+			}
+			next++
+		}
 	}
-	r.Seek(-8, io.SeekCurrent)
-	// Update the state object and verify its validity (in DEBUG).
-	s.Accum = (s.Accum << nbits) | fseMaskLsb64(incoming, nbits)
-	s.AccumNbits += nbits
-	if s.AccumNbits < 56 || s.AccumNbits >= 64 {
-		return fmt.Errorf("failed to fseInCheckedFlush - s.AccumNbits < 56 || s.AccumNbits >= 64")
+	return nil
+}
+
+// fseReader fills an fseInStream backwards from the end of one payload. Past the start
+// of the payload it supplies zero bits, which may be looked at but not consumed.
+type fseReader struct {
+	*fseInStream
+	buf     []byte      // Payload not read yet, consumed from its end
+	padding fseBitCount // Number of lowest bits in Accum that the payload did not supply
+}
+
+// newFseReader starts reading payload into in. n, from -7 to 0, is the encoder's final
+// bit count: the last byte has -n unused upper bits, all zero.
+func newFseReader(in *fseInStream, payload []byte, n fseBitCount) (*fseReader, error) {
+	if n < -7 || n > 0 {
+		return nil, fmt.Errorf("invalid FSE stream bit count %d", n)
 	}
-	if (s.Accum >> s.AccumNbits) != 0 {
-		return fmt.Errorf("failed to fseInCheckedFlush - (s.Accum >> s.AccumNbits) == 0")
+	*in = fseInStream{}
+	r := &fseReader{fseInStream: in, buf: payload}
+	if last := len(payload) - 1; last >= 0 {
+		in.Accum = uint64(payload[last])
+		in.AccumNbits = 8 + n
+		r.buf = payload[:last]
+	} else if n != 0 {
+		return nil, fmt.Errorf("empty FSE stream has bit count %d", n)
 	}
-	return nil // OK
+	if in.Accum>>in.AccumNbits != 0 {
+		return nil, fmt.Errorf("FSE stream has bits set above its bit count %d", n)
+	}
+	r.flush()
+	return r, nil
+}
+
+// flush reads bytes until the stream holds between 56 and 63 bits again. That is
+// enough for four literals (40 bits) or one L, M, D triplet (54 bits).
+func (r *fseReader) flush() {
+	for r.AccumNbits < 56 {
+		r.Accum <<= 8
+		r.AccumNbits += 8
+		if last := len(r.buf) - 1; last >= 0 {
+			r.Accum |= uint64(r.buf[last])
+			r.buf = r.buf[:last]
+		} else {
+			r.padding += 8
+		}
+	}
+}
+
+// checkConsumed fails if more bits were consumed than the payload holds.
+func (r *fseReader) checkConsumed() error {
+	if r.AccumNbits < r.padding {
+		return fmt.Errorf("FSE stream: %w", io.ErrUnexpectedEOF)
+	}
+	return nil
 }
 
 /* fseDecode - decode and return symbol using the decoder table, and update *pstate, in.
  *  @note The caller must ensure we have enough bits available in the input
  *  stream accumulator. */
-func fseDecode(pstate *uint16, decoderTable [1024]int32, in *fseInStream) uint8 {
+func fseDecode(pstate *uint16, decoderTable []int32, in *fseInStream) uint8 {
 	e := decoderTable[*pstate]
 	// Update state from K bits of input + DELTA
 	*pstate = uint16(e>>16) + uint16(fseInPull(in, fseBitCount(e&0xff)))
