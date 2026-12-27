@@ -181,7 +181,8 @@ APFS volume seal are not verified. HTTP ranges must match the requested interval
 and image size; a server returning a full body is rejected before it is read.
 Plaintext and metadata caches have fixed limits. Each output file is published
 atomically; after an error, files completed earlier stay in the output directory
-and are still reported. Failed range requests are retried twice.
+and are still reported. A failed range request is retried twice. One that breaks
+off part way resumes after the bytes already received, and the count starts again.
 The CLI reports transferred bytes and range-request count for the selected image.
 
 Verified with Apple's UniversalMac macOS 27.2.1 (26B131) restore image: 70 Chat/IM

@@ -44,7 +44,7 @@ const (
 	rangeCacheSize  = 8 << 20
 	rangeMaxRequest = 4 << 20 // keeps one uncached request within rangeTimeout on slow links
 	rangeTimeout    = 2 * time.Minute
-	rangeAttempts   = 3
+	rangeAttempts   = 3 // failures in a row without progress
 )
 
 func NewRangeReader(url string, config *RemoteConfig) (*RangeReader, error) {
@@ -81,7 +81,11 @@ func newRangeReader(
 		ctx: ctx, client: &bounded, url: url, agent: utils.RandomAgent(),
 		pageSize: int64(pageSize), cache: cache,
 	}
-	if err := r.retry(r.probeSize); err != nil {
+	err = r.retry(func() (kept int64, retry bool, err error) {
+		retry, err = r.probeSize()
+		return 0, retry, err
+	})
+	if err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -181,12 +185,16 @@ func (r *RangeReader) Stats() (requests, bytes int64) {
 	return r.requests.Load(), r.transferred.Load()
 }
 
-// retry runs request until it succeeds, fails for good or is out of attempts.
-func (r *RangeReader) retry(request func() (retry bool, err error)) error {
+// retry runs request until it succeeds, fails for good or is out of attempts. A
+// failure that leaves bytes for the next request to keep starts the count again.
+func (r *RangeReader) retry(request func() (kept int64, retry bool, err error)) error {
 	for attempt := 1; ; attempt++ {
-		retry, err := request()
+		kept, retry, err := request()
 		if canceled := r.ctx.Err(); canceled != nil {
 			return canceled
+		}
+		if kept > 0 {
+			attempt = 1
 		}
 		if err == nil || !retry || attempt == rangeAttempts {
 			return err
@@ -299,14 +307,15 @@ func probedSize(resp *http.Response) (int64, error) {
 // fetch fills dst with the bytes at offset. Transport failures and transient
 // server errors are retried; a response that contradicts the request is not.
 // A retry asks only for what is missing, so that a link too slow to bring a
-// large page within rangeTimeout still gets it. It starts over if no validator
-// ties the missing bytes to those already read, or if the request is for the
-// whole object, the only one a server without ranges can answer.
+// large page within rangeTimeout still gets it, however many requests that takes.
+// It starts over if no validator ties the missing bytes to those already read, or
+// if the request is for the whole object, the only one a server without ranges
+// can answer.
 func (r *RangeReader) fetch(offset int64, dst []byte) error {
-	return r.retry(func() (bool, error) {
+	return r.retry(func() (int64, bool, error) {
 		kept, retry, err := r.fetchOnce(offset, dst)
 		offset, dst = offset+kept, dst[kept:]
-		return retry, err
+		return kept, retry, err
 	})
 }
 

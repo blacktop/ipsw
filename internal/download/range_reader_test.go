@@ -686,45 +686,76 @@ func TestRangeReaderEOF(t *testing.T) {
 	}
 }
 
-// TestRangeReaderResumes reads from a server that never sends more than half a
-// page in one response, as a link that is too slow for rangeTimeout does.
+// TestRangeReaderResumes reads a page from a server that never sends more than a
+// part of it in one response, as a link that is too slow for rangeTimeout does.
+// It takes more responses than rangeAttempts, which only ends a read that stands
+// still.
 func TestRangeReaderResumes(t *testing.T) {
 	retryQuickly(t)
-	const most = rangePageSize / 2
+	const parts = 2 * rangeAttempts
+	const most = rangePageSize/parts + 1
 	data := numberedBytes(3 * rangePageSize)
-	var ranges []string
-	url := serveObject(t, data, func(w http.ResponseWriter, r *http.Request) bool {
-		if r.Method == http.MethodHead {
-			return false
-		}
-		ranges = append(ranges, r.Header.Get("Range"))
-		var start, end int
-		if _, err := fmt.Sscanf(ranges[len(ranges)-1], "bytes=%d-%d", &start, &end); err != nil {
-			t.Error(err)
-		}
-		w.Header().Set("Last-Modified", objectModified)
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
-		w.Header().Set("Content-Length", fmt.Sprint(end+1-start))
-		w.WriteHeader(http.StatusPartialContent)
-		_, _ = w.Write(data[start:min(end+1, start+most)])
-		w.(http.Flusher).Flush()
-		if end+1-start > most {
-			panic(http.ErrAbortHandler)
-		}
-		return true
-	})
-	got := make([]byte, 10)
-	_, err := openRange(t, url).ReadAt(got, 2*rangePageSize-10)
-	if err != nil || !bytes.Equal(got, data[2*rangePageSize-10:2*rangePageSize]) {
-		t.Fatalf("ReadAt = %x, %v after %q", got, err, ranges)
+	for _, tc := range []struct {
+		name     string
+		answered int
+		requests int
+	}{
+		{"slow", parts, parts},
+		{"slow, then dead", rangeAttempts, 2*rangeAttempts - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex // a response without a header synchronizes nothing
+			var ranges, want []string
+			url := serveObject(t, data, func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodHead {
+					return false
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if ranges = append(ranges, r.Header.Get("Range")); len(ranges) > tc.answered {
+					panic(http.ErrAbortHandler)
+				}
+				servePart(t, w, r, data, most)
+				return true
+			})
+			const last = 2*rangePageSize - 1
+			for i := range tc.requests {
+				start := rangePageSize + min(i, tc.answered)*most
+				want = append(want, fmt.Sprintf("bytes=%d-%d", start, last))
+			}
+			got := make([]byte, 10)
+			_, err := openRange(t, url).ReadAt(got, last-9)
+			if tc.answered < parts {
+				if err == nil {
+					t.Error("read a page that was never complete")
+				}
+			} else if err != nil || !bytes.Equal(got, data[last-9:last+1]) {
+				t.Errorf("ReadAt = %x, %v", got, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(ranges, want) {
+				t.Errorf("ranges %q, want %q", ranges, want)
+			}
+		})
 	}
-	const last = 2*rangePageSize - 1
-	want := []string{
-		fmt.Sprintf("bytes=%d-%d", rangePageSize, last),
-		fmt.Sprintf("bytes=%d-%d", rangePageSize+most, last),
+}
+
+// servePart answers a range request, but breaks off after most bytes.
+func servePart(t *testing.T, w http.ResponseWriter, r *http.Request, data []byte, most int) {
+	t.Helper()
+	var start, end int
+	if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+		t.Error(err)
 	}
-	if !slices.Equal(ranges, want) {
-		t.Fatalf("ranges %q, want %q", ranges, want)
+	w.Header().Set("Last-Modified", objectModified)
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+	w.Header().Set("Content-Length", fmt.Sprint(end+1-start))
+	w.WriteHeader(http.StatusPartialContent)
+	_, _ = w.Write(data[start:min(end+1, start+most)])
+	w.(http.Flusher).Flush()
+	if end+1-start > most {
+		panic(http.ErrAbortHandler)
 	}
 }
 
