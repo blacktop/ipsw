@@ -180,6 +180,24 @@ func TestComponentDSCRequiredIdentities(t *testing.T) {
 	}
 }
 
+func TestScanDSCFreesVisitedImages(t *testing.T) {
+	uuid := types.UUID{1}
+	visited := &dyld.CacheImage{PublicSymbols: []*dyld.Symbol{{Name: "_visited"}}}
+	unvisited := &dyld.CacheImage{PublicSymbols: []*dyld.Symbol{{Name: "_unvisited"}}}
+	f := &dyld.File{
+		UUID:    uuid,
+		Headers: map[types.UUID]dyld.CacheHeader{uuid: {}},
+		Images:  []*dyld.CacheImage{visited, unvisited},
+	}
+	if err := scanDSC(f, func(*scanImage) error { return nil }, nil, true); err == nil {
+		t.Fatal("accepted an image without a name")
+	}
+	if visited.PublicSymbols != nil || unvisited.PublicSymbols == nil {
+		t.Fatalf("symbols left: visited %v, unvisited %v",
+			visited.PublicSymbols, unvisited.PublicSymbols)
+	}
+}
+
 func TestComponentFilesystemReferenceSlice(t *testing.T) {
 	arm := syntheticSlice(types.CPUArm64, types.CPUSubtypeArm64E, "", 1)
 	intel := syntheticSlice(types.CPUAmd64, types.CPUSubtypeX8664All, "", 2)

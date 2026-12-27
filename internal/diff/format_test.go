@@ -376,3 +376,51 @@ Symbols:
 	}
 	t.Logf("Preview written to %s", outPath)
 }
+
+func TestRenderHTMLOutlinesVolumesWithContent(t *testing.T) {
+	d := newHTMLTestDiff("Test Diff")
+	d.Kexts = &mcmd.MachoDiff{New: []string{"a", "b"}, Updated: map[string]string{"/k": "text"}}
+	d.Firmwares = &mcmd.MachoDiff{Removed: []string{"c"}}
+	d.Machos = map[string]*mcmd.MachoDiff{
+		"SystemOS":   {New: []string{"/bin/new"}},
+		"filesystem": {Removed: []string{"/bin/old"}},
+		"AppOS":      {},
+		"ExclaveOS":  nil,
+	}
+	d.Features = map[string]*PlistDiff{
+		"SystemOS": {Removed: []string{"/a.plist"}}, "AppOS": {}, "ExclaveOS": nil}
+	d.Localizations = map[string]*PlistDiff{"AppOS": {}}
+	d.Ents = map[string]string{"filesystem": "- No differences found\n"}
+
+	rendered := mustRenderHTML(t, d)
+	toc, body, ok := strings.Cut(rendered, `<main class="report-main panel">`)
+	if !ok {
+		t.Fatal("rendered HTML has no report body")
+	}
+	_, toc, _ = strings.Cut(toc, "<nav")
+
+	last := -1
+	for _, link := range []string{
+		`<a href="#kexts-new">New (2)</a>`, `<a href="#kexts-updated">Updated (1)</a>`,
+		`<a href="#machos-filesystem">filesystem</a>`, `<a href="#machos-systemos">SystemOS</a>`,
+		`<a href="#fw-removed">Removed (1)</a>`, `<a href="#features-systemos">SystemOS</a>`,
+	} {
+		at := strings.Index(toc, link)
+		if at <= last {
+			t.Errorf("link %q is missing or out of order in the outline", link)
+		}
+		last = at
+		id := link[strings.Index(link, "#")+1 : strings.Index(link, `">`)]
+		if !strings.Contains(body, `id="`+id+`"`) {
+			t.Errorf("link %q has no target in the report body", link)
+		}
+	}
+	for _, absent := range []string{
+		"-appos", "-exclaveos", "#localizations", "#entitlements", "#kexts-removed", "#fw-new",
+		"#sandbox-profiles",
+	} {
+		if strings.Contains(toc, absent) {
+			t.Errorf("outline links to %q, which has no content", absent)
+		}
+	}
+}

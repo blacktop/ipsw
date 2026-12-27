@@ -3,6 +3,7 @@ package ota
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -614,6 +615,55 @@ func TestCopyOTAFileToPathNeverDestroysExistingFile(t *testing.T) {
 	}
 	if len(entries) != 1 {
 		t.Errorf("directory holds %d entries, want just the original file", len(entries))
+	}
+}
+
+// copyArchiveMember copies the archive's file "member" to dst and returns what
+// dst holds afterwards.
+func copyArchiveMember(t *testing.T, archive []byte, dst string) (string, error) {
+	t.Helper()
+	o, err := ota.NewOTA(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyErr := copyOTAFileToPath(o, "member", true, filepath.Dir(dst), dst)
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(got), copyErr
+}
+
+// TestCopyOTAFileToPathTruncatedArchive cuts an archive where its member's
+// contents still look complete: between two PBZX blocks, or inside raw bytes.
+func TestCopyOTAFileToPathTruncatedArchive(t *testing.T) {
+	stored := []byte("pbzx\x00\x00\x00\x00\x00\x00\x00\x08")
+	for _, block := range []string{"abcdefgh", "X"} {
+		stored = binary.BigEndian.AppendUint64(stored, uint64(len(block)))
+		stored = binary.BigEndian.AppendUint64(stored, uint64(len(block)))
+		stored = append(stored, block...)
+	}
+	for _, tc := range []struct {
+		name, data, want string
+		missing          int
+	}{
+		{"pbzx", string(stored), "abcdefghX", 17},
+		{"raw", "sixteen bytes ok", "sixteen bytes ok", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := []byte("AA01\x1d\x00TYP1FPATP\x06\x00memberDATA")
+			archive = binary.LittleEndian.AppendUint16(archive, uint16(len(tc.data)))
+			archive = append(archive, tc.data...)
+			dst := filepath.Join(t.TempDir(), "member")
+			if got, err := copyArchiveMember(t, archive, dst); err != nil || got != tc.want {
+				t.Fatalf("intact archive wrote %q, %v, want %q", got, err, tc.want)
+			}
+			got, err := copyArchiveMember(t, archive[:len(archive)-tc.missing], dst)
+			if !errors.Is(err, io.ErrUnexpectedEOF) || got != tc.want {
+				t.Errorf("truncated archive left %q, %v, want the earlier file and %v",
+					got, err, io.ErrUnexpectedEOF)
+			}
+		})
 	}
 }
 

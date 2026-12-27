@@ -1,7 +1,11 @@
 package dyld
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -75,5 +79,75 @@ func TestSelectImages(t *testing.T) {
 
 	if _, err := selectImages([]string{fake.Name, "libreal.dylib"}, find); !errors.Is(err, missing) {
 		t.Errorf("an unknown image: got %v, want the lookup error", err)
+	}
+}
+
+func TestRebaseSegment(t *testing.T) {
+	const base = 0x180004000
+	uuid := types.UUID{1}
+	for _, tt := range []struct {
+		name    string
+		magic   string
+		pointer int
+	}{
+		{"64-bit", "dyld_v1  arm64e", 8},
+		{"32-bit", "dyld_v1arm64_32", 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			header := dyldpkg.CacheHeader{}
+			copy(header.Magic[:], tt.magic)
+			dsc := &dyldpkg.File{UUID: uuid, ByteOrder: binary.LittleEndian,
+				Headers: map[types.UUID]dyldpkg.CacheHeader{uuid: header}}
+			original := bytes.Repeat([]byte{0xaa}, 0x80)
+			f, err := os.Create(filepath.Join(t.TempDir(), "exported"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+			if _, err := f.Write(original); err != nil {
+				t.Fatal(err)
+			}
+
+			// the export pads the segment and moves it to another file offset
+			cached := &macho.Segment{Name: "__DATA", Addr: base, Offset: 0x4000, Filesz: 0x20}
+			out := &macho.Segment{Name: "__DATA", Addr: base, Offset: 0x40, Filesz: 0x40}
+			last := cached.Filesz - uint64(tt.pointer)
+			rebases := []dyldpkg.Rebase{
+				{CacheVMAddress: base + last, Target: 0x1_8765_4321},
+				{CacheVMAddress: base, Target: 0x1_8000_1234},
+			}
+			if err := rebaseSegment(f, dsc, out, cached, rebases); err != nil {
+				t.Fatal(err)
+			}
+
+			want := slices.Clone(original)
+			var target [8]byte
+			binary.LittleEndian.PutUint64(target[:], 0x1_8000_1234)
+			copy(want[0x40:], target[:tt.pointer])
+			binary.LittleEndian.PutUint64(target[:], 0x1_8765_4321)
+			copy(want[0x40+last:], target[:tt.pointer])
+			got, err := os.ReadFile(f.Name())
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("rebased file =\n%x, %v; want\n%x", got, err, want)
+			}
+		})
+	}
+}
+
+func TestRebaseSegmentRefusesOtherLayouts(t *testing.T) {
+	cached := &macho.Segment{Name: "__DATA", Addr: 0x4000, Filesz: 0x20}
+	rebases := []dyldpkg.Rebase{{CacheVMAddress: 0x4000, Target: 1}}
+	for name, out := range map[string]*macho.Segment{
+		"missing": nil,
+		"moved":   {Name: "__DATA", Addr: 0x8000, Filesz: 0x20},
+		"shorter": {Name: "__DATA", Addr: 0x4000, Filesz: 0x10},
+	} {
+		err := rebaseSegment(nil, nil, out, cached, rebases)
+		if err == nil || !strings.Contains(err.Error(), "does not match the cache layout") {
+			t.Errorf("%s: rebaseSegment() = %v, want a layout error", name, err)
+		}
+	}
+	if err := rebaseSegment(nil, nil, nil, cached, nil); err != nil {
+		t.Errorf("rebaseSegment() without rebases = %v", err)
 	}
 }

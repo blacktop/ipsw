@@ -184,7 +184,7 @@ var MachoCmd = &cobra.Command{
 				images = append(images, image)
 			}
 
-			for _, image := range images {
+			for _, image := range dyld.FreeEach(images) {
 				if dumpALL {
 					log.WithField("name", image.Name).Debug("Image")
 				}
@@ -200,7 +200,6 @@ var MachoCmd = &cobra.Command{
 						return err
 					}
 				}
-				defer m.Close()
 
 				if extractDylib {
 					folder := filepath.Dir(dscPath) // default to folder of shared cache

@@ -2,6 +2,7 @@ package disass
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/gob"
@@ -19,6 +20,7 @@ import (
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/pkg/fixupchains"
 	"github.com/blacktop/go-macho/pkg/swift"
+	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/go-macho/types/objc"
 	"github.com/blacktop/ipsw/internal/demangle"
 	"github.com/blacktop/ipsw/internal/utils"
@@ -307,16 +309,22 @@ func (d *MachoDisass) findSwiftStrings(batchSize int) (out map[uint64]string, er
 
 // IsFunctionStart checks if address is at a function start and returns symbol name
 func (d MachoDisass) IsFunctionStart(addr uint64) (bool, string) {
-	for _, fn := range d.f.GetFunctions() {
-		if addr == fn.StartAddr {
-			if symName, ok := d.FindSymbol(addr); ok {
-				display := symbols.FormatSymbol(symName, d.Demangle())
-				return ok, display
-			}
-			return true, fmt.Sprintf("sub_%x", addr)
-		}
+	if !HasFunctionAt(d.f.GetFunctions(), addr) {
+		return false, ""
 	}
-	return false, ""
+	if symName, ok := d.FindSymbol(addr); ok {
+		return true, symbols.FormatSymbol(symName, d.Demangle())
+	}
+	return true, fmt.Sprintf("sub_%x", addr)
+}
+
+// HasFunctionAt reports whether one of funcs starts at addr. The functions must
+// be in address order, as (*macho.File).GetFunctions returns them.
+func HasFunctionAt(funcs []types.Function, addr uint64) bool {
+	_, ok := slices.BinarySearchFunc(funcs, addr, func(fn types.Function, addr uint64) int {
+		return cmp.Compare(fn.StartAddr, addr)
+	})
+	return ok
 }
 
 // IsLocation returns if given address is a local branch location within the disassembled function

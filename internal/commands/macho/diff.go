@@ -558,6 +558,35 @@ func GenerateContainerDiffInfo(m *macho.File, conf *DiffConfig, smaps ...signatu
 }
 
 func generateDiffInfo(m *macho.File, conf *DiffConfig, containerImage bool, smaps ...signature.SymbolMap) *DiffInfo {
+	starts := m.GetFunctions()
+	info := &DiffInfo{
+		Imports:   m.ImportedLibraries(),
+		Sections:  diffSections(m, conf, containerImage),
+		Functions: len(starts),
+		Starts:    starts,
+		Symbols:   symbolNames(m),
+		Verbose:   conf.Verbose,
+	}
+	if version := m.SourceVersion(); version != nil {
+		info.Version = version.Version.String()
+	}
+	if uuid := m.UUID(); uuid != nil {
+		info.UUID = uuid.String()
+	}
+	if conf.FuncStarts {
+		info.SymbolMap = functionNames(m, smaps...)
+	}
+	if conf.CStrings {
+		info.CStrings = stringLiterals(m)
+	}
+	if !conf.IgnoreLoadCommands {
+		info.LoadCmdHash = loadCommandsHash(m, conf)
+	}
+	return info
+}
+
+// diffSections describes the sections that conf includes.
+func diffSections(m *macho.File, conf *DiffConfig, containerImage bool) []section {
 	compareAllContent := !containerImage || len(conf.AllowList) > 0
 	var secs []section
 	for _, s := range m.Sections {
@@ -574,67 +603,53 @@ func generateDiffInfo(m *macho.File, conf *DiffConfig, containerImage bool, smap
 		sec.Hash, _ = sectionContentHashWithMode(s, sec.HashMode, conf.IgnoreBuildTimestamps)
 		secs = append(secs, sec)
 	}
-	var starts []types.Function
-	if fns := m.GetFunctions(); fns != nil {
-		starts = fns
+	return secs
+}
+
+func symbolNames(m *macho.File) []string {
+	if m.Symtab == nil {
+		return nil
 	}
-	var sourceVersion string
-	if m.SourceVersion() != nil {
-		sourceVersion = m.SourceVersion().Version.String()
+	var names []string
+	for _, sym := range m.Symtab.Syms {
+		names = append(names, sym.Name)
 	}
-	var uuidStr string
-	if m.UUID() != nil {
-		uuidStr = m.UUID().String()
-	}
-	smap := make(map[uint64]string)
+	slices.Sort(names)
+	return names
+}
+
+// functionNames maps addresses to the names that function starts are reported
+// with. The image's own symbols override those of the first of smaps.
+func functionNames(m *macho.File, smaps ...signature.SymbolMap) map[uint64]string {
+	names := make(map[uint64]string)
 	if len(smaps) > 0 {
-		maps.Copy(smap, smaps[0])
+		maps.Copy(names, smaps[0])
 	}
-	var syms []string
 	if m.Symtab != nil {
 		for _, sym := range m.Symtab.Syms {
-			syms = append(syms, sym.Name)
-			if conf.FuncStarts {
-				if len(sym.Name) != 0 && sym.Name != "<redacted>" {
-					smap[sym.Value] = sym.Name
-				}
+			if sym.Name != "" && sym.Name != "<redacted>" {
+				names[sym.Value] = sym.Name
 			}
 		}
-		slices.Sort(syms)
 	}
-	var strs []string
-	if conf.CStrings {
-		if cs, err := m.GetCStrings(); err == nil {
-			for _, val := range cs {
-				str2addr := slices.Collect(maps.Keys(val))
-				strs = append(strs, str2addr...)
-			}
-			slices.Sort(strs)
-		}
-		if cfstrs, err := m.GetCFStrings(); err == nil {
-			for _, val := range cfstrs {
-				strs = append(strs, val.Name)
-			}
-			slices.Sort(strs)
+	return names
+}
+
+// stringLiterals returns the image's sorted C and CoreFoundation strings.
+func stringLiterals(m *macho.File) []string {
+	var literals []string
+	if sections, err := m.GetCStrings(); err == nil {
+		for _, addresses := range sections {
+			literals = slices.AppendSeq(literals, maps.Keys(addresses))
 		}
 	}
-	var loadCmdHash string
-	if !conf.IgnoreLoadCommands {
-		loadCmdHash = loadCommandsHash(m, conf)
+	if cfstrings, err := m.GetCFStrings(); err == nil {
+		for _, cfstring := range cfstrings {
+			literals = append(literals, cfstring.Name)
+		}
 	}
-	return &DiffInfo{
-		Version:     sourceVersion,
-		UUID:        uuidStr,
-		LoadCmdHash: loadCmdHash,
-		Imports:     m.ImportedLibraries(),
-		Sections:    secs,
-		Functions:   len(starts),
-		Starts:      starts,
-		Symbols:     syms,
-		CStrings:    strs,
-		SymbolMap:   smap,
-		Verbose:     conf.Verbose,
-	}
+	slices.Sort(literals)
+	return literals
 }
 
 // loadCommandsHash returns a digest of the Mach header and load commands with

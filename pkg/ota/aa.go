@@ -1565,83 +1565,100 @@ func (f *File) openZipMember() (io.ReadCloser, error) {
 	return rc, nil
 }
 
+// Open opens the member for reading and, when decomp is set, decodes a PBZX
+// member as it is read. The reader must be closed before the OTA is.
 func (f *File) Open(decomp bool) (io.ReadCloser, error) {
-	var mdata [4]byte
-	var rc io.ReadCloser
 	if f.zfile != nil {
-		zf, err := f.zfile.Open()
-		if err != nil {
-			return nil, err
-		}
-		if _, err := zf.Read(mdata[:]); err != nil {
-			zf.Close()
-			if err == io.EOF {
-				return f.openZipMember()
-			}
-			return nil, err
-		}
-		zf.Close()
-		switch magic.Magic(binary.BigEndian.Uint32(mdata[:])) {
-		case magic.MagicPBZX:
-			if decomp {
-				var pbuf bytes.Buffer
-				zf, err := f.zfile.Open()
-				if err != nil {
-					return nil, err
-				}
-				defer zf.Close()
-				if err := pbzx.Extract(context.Background(), zf, &pbuf, runtime.NumCPU()); err != nil {
-					return nil, err
-				}
-				rc = &otaReader{
-					rc: io.NopCloser(bytes.NewReader(pbuf.Bytes())),
-					f:  f,
-				}
-				return rc, nil
-			}
-			fallthrough
-		default:
-			return f.openZipMember()
-		}
+		return f.openZip(decomp)
 	}
-
-	if _, err := f.entry.Read(mdata[:]); err != nil {
-		if err == io.EOF {
-			rc = &otaReader{
-				rc: io.NopCloser(bytes.NewReader([]byte{})),
-				f:  f,
-			}
-			return rc, nil
-		}
+	section, ok := f.Section()
+	if !ok {
+		return nil, fmt.Errorf("no data for %s", f.name)
+	}
+	if err := checkExtent(section); err != nil {
+		return nil, fmt.Errorf("failed to read the end of %s: %w", f.name, err)
+	}
+	var head [4]byte
+	if _, err := section.ReadAt(head[:], 0); err != nil && err != io.EOF {
 		return nil, err
 	}
-	switch magic.Magic(binary.BigEndian.Uint32(mdata[:])) {
-	case magic.MagicPBZX:
-		if decomp {
-			data := make([]byte, f.entry.Size)
-			if _, err := f.entry.Read(data); err != nil {
-				return nil, err
-			}
-			var pbuf bytes.Buffer
-			if err := pbzx.Extract(context.Background(), bytes.NewReader(data), &pbuf, runtime.NumCPU()); err != nil {
-				return nil, err
-			}
-			rc = &otaReader{
-				rc: io.NopCloser(bytes.NewReader(pbuf.Bytes())),
-				f:  f,
-			}
-			return rc, nil
-		}
-		fallthrough
-	default:
-		edata := make([]byte, f.entry.Size)
-		if _, err := f.entry.Read(edata); err != nil {
-			return nil, err
-		}
-		rc = &otaReader{
-			rc: io.NopCloser(bytes.NewReader(edata)),
-			f:  f,
-		}
-		return rc, nil
+	if decomp && isPBZX(head) {
+		return &otaReader{rc: decodePBZX(section, func() error { return nil }), f: f}, nil
 	}
+	return &otaReader{rc: io.NopCloser(section), f: f}, nil
+}
+
+// checkExtent fails with io.ErrUnexpectedEOF when the archive ends before the
+// section does. Reading the section would only end early, without an error.
+func checkExtent(section *io.SectionReader) error {
+	if section.Size() == 0 {
+		return nil
+	}
+	var last [1]byte
+	n, err := section.ReadAt(last[:], section.Size()-1)
+	if n == len(last) {
+		return nil
+	}
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+func (f *File) openZip(decomp bool) (io.ReadCloser, error) {
+	if !decomp {
+		return f.openZipMember()
+	}
+	zf, err := f.zfile.Open()
+	if err != nil {
+		return nil, err
+	}
+	var head [4]byte
+	_, err = io.ReadFull(zf, head[:])
+	_ = zf.Close()
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, err
+	}
+	if !isPBZX(head) {
+		return f.openZipMember()
+	}
+	if zf, err = f.zfile.Open(); err != nil {
+		return nil, err
+	}
+	return &otaReader{rc: decodePBZX(zf, zf.Close), f: f}, nil
+}
+
+func isPBZX(head [4]byte) bool {
+	return magic.Magic(binary.BigEndian.Uint32(head[:])) == magic.MagicPBZX
+}
+
+// pbzxReader reads the decoded contents of a PBZX stream.
+type pbzxReader struct {
+	*io.PipeReader
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// decodePBZX decodes src as the result is read, so neither side is held in
+// memory. A damaged stream fails the read that reaches the damage. closeSrc is
+// apart from src because a registered decoder declines a source that a wrapper
+// keeps it from seeking.
+func decodePBZX(src io.Reader, closeSrc func() error) io.ReadCloser {
+	ctx, cancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	r := pbzxReader{PipeReader: pr, cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer close(r.done)
+		err := pbzx.Extract(ctx, src, pw, runtime.NumCPU())
+		_ = pw.CloseWithError(errors.Join(err, closeSrc()))
+	}()
+	return r
+}
+
+// Close stops the decoder and waits for it, because it reads from the OTA.
+func (r pbzxReader) Close() error {
+	r.cancel()
+	err := r.PipeReader.Close()
+	<-r.done
+	return err
 }

@@ -746,7 +746,7 @@ func FirmwareType(c *Config) (string, error) {
 
 func IsAEA(c *Config) (bool, error) {
 	if len(c.IPSW) > 0 {
-		return magic.IsAA(filepath.Clean(c.IPSW))
+		return magic.IsAEA(filepath.Clean(c.IPSW))
 	} else if len(c.URL) > 0 {
 		if !isURL(c.URL) {
 			return false, fmt.Errorf("invalid URL provided: %s", c.URL)
@@ -761,7 +761,8 @@ func IsAEA(c *Config) (bool, error) {
 			return false, fmt.Errorf("client failed to perform request: %v", err)
 		}
 		defer resp.Body.Close()
-		mdata, err := io.ReadAll(resp.Body)
+		// A server may ignore the range and send the whole file.
+		mdata, err := io.ReadAll(io.LimitReader(resp.Body, 4))
 		if err != nil {
 			return false, fmt.Errorf("failed to read remote data: %v", err)
 		}

@@ -367,7 +367,7 @@ var classDumpCmd = &cobra.Command{
 				images = append(images, img)
 			}
 
-			for _, img := range images {
+			for _, img := range dyld.FreeEach(images) {
 				m, err = img.GetMacho()
 				if err != nil {
 					return fmt.Errorf("failed to parse MachO from dylib '%s': %v", filepath.Base(img.Name), err)

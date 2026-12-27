@@ -1082,3 +1082,41 @@ func checkZipNoMatch(t *testing.T, c *Config, dir string, files bool) {
 		t.Fatalf("no ZIP match with files=%v: %v, %v", files, out, err)
 	}
 }
+
+func TestIsAEALocal(t *testing.T) {
+	for data, want := range map[string]bool{"AEA1data": true, "AA01data": false, "YAA1data": false} {
+		path := filepath.Join(t.TempDir(), "ota")
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := IsAEA(&Config{IPSW: path}); err != nil || got != want {
+			t.Errorf("IsAEA(%q) = %t, %v; want %t", data, got, err, want)
+		}
+	}
+}
+
+// The server ignores the range and holds the response open after the magic, as
+// a multi-GB body would. The check must answer without waiting for the rest.
+func TestIsAEARemoteReadsOnlyMagic(t *testing.T) {
+	for data, want := range map[string]bool{"AEA1data": true, "PK\x03\x04data": false} {
+		gaveUp := make(chan bool, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, data)
+			_ = http.NewResponseController(w).Flush()
+			select {
+			case <-r.Context().Done():
+				gaveUp <- false
+			case <-time.After(5 * time.Second):
+				gaveUp <- true
+			}
+		}))
+		got, err := IsAEA(&Config{URL: server.URL + "/ota.zip"})
+		server.Close()
+		if err != nil || got != want {
+			t.Errorf("IsAEA(%q) = %t, %v; want %t", data, got, err, want)
+		}
+		if <-gaveUp {
+			t.Errorf("IsAEA(%q) waited for the whole body", data)
+		}
+	}
+}

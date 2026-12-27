@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"iter"
 	"maps"
 	"math"
 	"os"
@@ -336,6 +337,23 @@ func (i *CacheImage) Free() {
 	i.PublicSymbols = nil
 	i.ObjC = objcInfo{}
 	i.Analysis = analysis{}
+}
+
+// FreeEach yields the images like slices.All and frees each one when the loop
+// body is done with it, so a pass over a whole cache holds one parsed image.
+// Nothing kept from the body may point into the image.
+func FreeEach(images []*CacheImage) iter.Seq2[int, *CacheImage] {
+	return func(yield func(int, *CacheImage) bool) {
+		for idx, image := range images {
+			more := yield(idx, image)
+			if image != nil {
+				image.Free()
+			}
+			if !more {
+				return
+			}
+		}
+	}
 }
 
 func (i *CacheImage) Read(p []byte) (n int, err error) {

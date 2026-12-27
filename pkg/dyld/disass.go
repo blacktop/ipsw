@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/blacktop/arm64-cgo/disassemble"
 	"github.com/blacktop/go-macho/pkg/swift"
+	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/ipsw/internal/demangle"
 	"github.com/blacktop/ipsw/pkg/disass"
 	"github.com/blacktop/ipsw/pkg/symbols"
@@ -22,10 +24,23 @@ type DyldDisass struct {
 	tr      *disass.Triage
 	dylibs  []*CacheImage
 	decoder disassemble.Decoder
+	// funcs returns the functions of cfg.Image in address order. The image is
+	// looked up once, on first use.
+	funcs func() ([]types.Function, error)
 }
 
 func NewDyldDisass(f *File, cfg *disass.Config) *DyldDisass {
-	return &DyldDisass{f: f, cfg: cfg}
+	return &DyldDisass{f: f, cfg: cfg, funcs: sync.OnceValues(func() ([]types.Function, error) {
+		image, err := f.Image(cfg.Image)
+		if err != nil {
+			return nil, err
+		}
+		m, err := image.GetMacho()
+		if err != nil {
+			return nil, err
+		}
+		return m.GetFunctions(), nil
+	})}
 }
 
 func (d DyldDisass) Demangle() bool {
@@ -361,30 +376,25 @@ func (d *DyldDisass) Triage() error {
 
 // IsFunctionStart checks if address is at a function start and returns symbol name
 func (d DyldDisass) IsFunctionStart(addr uint64) (bool, string) {
-	image, err := d.f.Image(d.cfg.Image)
+	funcs, err := d.funcs()
 	if err != nil {
 		return false, err.Error()
 	}
-	m, err := image.GetMacho()
-	if err != nil {
-		return false, err.Error()
+	if !disass.HasFunctionAt(funcs, addr) {
+		return false, ""
 	}
-	for _, fn := range m.GetFunctions() {
-		if addr == fn.StartAddr {
-			if symName, ok := d.f.AddressToSymbol.Get(addr); ok {
-				if d.Demangle() {
-					if swift.IsMangled(symName) {
-						symName, _ = swift.Demangle(symName)
-						return ok, symName
-					}
-					return ok, demangle.Do(symName, false, false)
-				}
-				return ok, symName
-			}
-			return true, fmt.Sprintf("sub_%x", addr)
-		}
+	symName, ok := d.f.AddressToSymbol.Get(addr)
+	if !ok {
+		return true, fmt.Sprintf("sub_%x", addr)
 	}
-	return false, ""
+	if !d.Demangle() {
+		return true, symName
+	}
+	if swift.IsMangled(symName) {
+		symName, _ = swift.Demangle(symName)
+		return true, symName
+	}
+	return true, demangle.Do(symName, false, false)
 }
 
 // FindSymbol returns symbol from the addr2symbol map for a given virtual address

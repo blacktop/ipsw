@@ -854,3 +854,47 @@ func TestPublicSymbolsWithoutSymtab(t *testing.T) {
 		t.Fatalf("name = %q (%v)", name, ok)
 	}
 }
+
+// parsedImages returns images with something to free, and a missing one.
+func parsedImages() []*CacheImage {
+	return []*CacheImage{
+		{Name: "a", m: &macho.File{}}, nil, {Name: "b", pm: &macho.File{}},
+		{Name: "c", PublicSymbols: []*Symbol{{Name: "_c"}}},
+	}
+}
+
+// heldImages returns the names of the images that are not freed.
+func heldImages(images []*CacheImage) string {
+	var names string
+	for _, i := range images {
+		if i != nil && (i.m != nil || i.pm != nil || i.PublicSymbols != nil) {
+			names += i.Name
+		}
+	}
+	return names
+}
+
+func TestFreeEachFreesImageAfterBody(t *testing.T) {
+	images := parsedImages()
+	var held []string
+	for idx, image := range FreeEach(images) {
+		if image != images[idx] {
+			t.Fatalf("yielded image %v at index %d", image, idx)
+		}
+		held = append(held, heldImages(images))
+	}
+	held = append(held, heldImages(images))
+	if want := []string{"abc", "bc", "bc", "c", ""}; !slices.Equal(held, want) {
+		t.Fatalf("images held in each step = %q, want %q", held, want)
+	}
+}
+
+func TestFreeEachFreesImageOnBreak(t *testing.T) {
+	images := parsedImages()
+	for range FreeEach(images) {
+		break
+	}
+	if held := heldImages(images); held != "bc" {
+		t.Fatalf("images held after a break = %q, want %q", held, "bc")
+	}
+}

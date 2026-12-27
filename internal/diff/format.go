@@ -305,7 +305,7 @@ var diffMDTmpl = template.Must(template.New("diff").
 
 // templateMachoVolumes returns the sorted-and-filtered per-volume MachOs
 // entries for use inside Markdown/HTML templates. It mirrors the slice that
-// the HTML page renderer pre-builds (convertMachoVolumeDiff) so both
+// the machos HTML section renders (convertMachoVolumeDiff) so both
 // renderers walk the same ordered structure.
 func templateMachoVolumes(m map[string]*mcmd.MachoDiff) []templateMachoVolume {
 	if len(m) == 0 {
@@ -538,22 +538,16 @@ type diffHTMLPageData struct {
 	// report with nothing skipped).
 	StatusNote template.HTML
 
-	// TOC-only converted views: every in-scope task (mount-based or
-	// top-level) keeps its sidebar TOC entry while the section bodies
-	// themselves render via the per-task HTML fragments below. KDKs and
-	// Sandbox are kept as plain template.HTML / string so the TOC's
-	// `{{- if .KDKs }}` / `{{- if .Sandbox }}` truthiness checks keep
-	// working without re-marshalling task fragments.
-	Kexts         *htmlMachoDiff
-	KDKs          template.HTML
-	Sandbox       template.HTML
-	Firmwares     *htmlMachoDiff
+	// TOC-only outlines: the sidebar needs just the counts and volume names of
+	// these sections, whose bodies the per-task HTML fragments below render.
+	Kexts         *mcmd.MachoDiff
+	Firmwares     *mcmd.MachoDiff
 	IBoot         *htmlIBootDiff
-	Machos        []htmlMachoVolume
-	Ents          []htmlEntsVolume
-	Features      []htmlPlistVolume
+	Machos        []templateMachoVolume
+	Ents          []templateEntsVolume
+	Features      []templatePlistVolume
 	Files         *htmlFileDiff
-	Localizations []htmlPlistVolume
+	Localizations []templatePlistVolume
 
 	// Per-task body fragments for both the mount-based (kexts/kdks/...)
 	// and top-level (kexts/kdks/firmwares/iboot/sandbox) sections. Each
@@ -1042,7 +1036,9 @@ const diffHTMLPageTemplate = `<!DOCTYPE html>
             </li>
             {{- end }}
             {{- if not .LaunchdFragment.Empty }}<li><a href="#launchd">launchd Config</a></li>{{ end }}
-            {{- if .Sandbox }}<li><a href="#sandbox-profiles">Sandbox Profiles</a></li>{{ end }}
+            {{- if not .SandboxFragment.Empty -}}
+            <li><a href="#sandbox-profiles">Sandbox Profiles</a></li>
+            {{- end }}
             <li><a href="#dsc">DSC</a>
               <ul>
                 {{- if .OldWebkit }}<li><a href="#webkit">WebKit</a></li>{{ end }}
@@ -1548,14 +1544,17 @@ var htmlSectionAnchors = map[string]string{
 	"features":      "feature-flags",
 }
 
-// buildHTMLSectionFragment calls r.HTML(), then wraps the result in the
-// outer-template view that the page renderer expects. Empty tasks produce
-// a fragment with Empty=true so the outer template renders nothing.
-func buildHTMLSectionFragment(r interface {
+// htmlSection is the part of a task or renderer that the page renderer needs.
+type htmlSection interface {
 	JSONKey() string
 	Empty() bool
 	HTML() (HTMLFragment, error)
-}) (htmlSectionFragment, error) {
+}
+
+// buildHTMLSectionFragment calls r.HTML(), then wraps the result in the
+// outer-template view that the page renderer expects. Empty tasks produce
+// a fragment with Empty=true so the outer template renders nothing.
+func buildHTMLSectionFragment(r htmlSection) (htmlSectionFragment, error) {
 	anchor, ok := htmlSectionAnchors[r.JSONKey()]
 	if !ok {
 		return htmlSectionFragment{}, fmt.Errorf("no html anchor registered for task %q", r.JSONKey())
@@ -1575,126 +1574,81 @@ func buildHTMLSectionFragment(r interface {
 }
 
 func (d *Diff) renderHTML() (string, error) {
-	var htmlBuf bytes.Buffer
-
-	// Top-level tasks (kexts/kdks/firmwares/iboot/sandbox) and mount-based
-	// renderers (machos/ents/launchd/files/localizations/features) all
-	// expose HTML()/Empty(); build one HTML fragment per task in source order.
-	kexts := newKextsTask(d)
-	kdks := newKDKsTask(d)
-	machos := newMachosRenderer(d.Machos)
-	ents := newEntsRenderer(d.Ents)
-	firmwares := newFirmwaresTask(d)
-	iboot := newIBootTask(d)
-	launchd := newLaunchdRenderer(d.Launchd)
-	sandbox := newSandboxTask(d)
-	files := newFilesRenderer(d.Files)
-	locs := newLocsRenderer(d.Localizations)
-	features := newFeaturesRenderer(d.Features)
-
-	kextsFrag, err := buildHTMLSectionFragment(kexts)
-	if err != nil {
-		return "", err
-	}
-	kdksFrag, err := buildHTMLSectionFragment(kdks)
-	if err != nil {
-		return "", err
-	}
-	machosFrag, err := buildHTMLSectionFragment(machos)
-	if err != nil {
-		return "", err
-	}
-	entsFrag, err := buildHTMLSectionFragment(ents)
-	if err != nil {
-		return "", err
-	}
-	firmwaresFrag, err := buildHTMLSectionFragment(firmwares)
-	if err != nil {
-		return "", err
-	}
-	ibootFrag, err := buildHTMLSectionFragment(iboot)
-	if err != nil {
-		return "", err
-	}
-	launchdFrag, err := buildHTMLSectionFragment(launchd)
-	if err != nil {
-		return "", err
-	}
-	sandboxFrag, err := buildHTMLSectionFragment(sandbox)
-	if err != nil {
-		return "", err
-	}
-	filesFrag, err := buildHTMLSectionFragment(files)
-	if err != nil {
-		return "", err
-	}
-	locsFrag, err := buildHTMLSectionFragment(locs)
-	if err != nil {
-		return "", err
-	}
-	featuresFrag, err := buildHTMLSectionFragment(features)
-	if err != nil {
-		return "", err
-	}
-
 	data := diffHTMLPageData{
-		Title:                 d.Title,
-		OSName:                d.OSName(),
-		OldInput:              filepath.Base(d.Old.IPSWPath),
-		NewInput:              filepath.Base(d.New.IPSWPath),
-		OldVersion:            d.Old.Version,
-		OldBuild:              d.Old.Build,
-		NewVersion:            d.New.Version,
-		NewBuild:              d.New.Build,
-		OldWebkit:             d.Old.Webkit,
-		NewWebkit:             d.New.Webkit,
-		Kexts:                 convertMachoDiff(d.Kexts),
-		Machos:                convertMachoVolumeDiff(d.Machos),
-		Dylibs:                convertMachoDiff(d.Dylibs),
-		Firmwares:             convertMachoDiff(d.Firmwares),
-		IBoot:                 convertIBootDiff(d.IBoot),
-		Features:              convertPlistVolumeDiff(d.Features, filepath.Base),
-		Files:                 convertFileDiff(d.Files),
-		Localizations:         convertPlistVolumeDiff(d.Localizations, localizationDisplayName),
-		Ents:                  convertEntitlementsDiff(d.Ents),
-		KDKs:                  renderMarkdownFragment(d.KDKs),
-		Sandbox:               renderMarkdownFragment(d.Sandbox),
-		KextsFragment:         kextsFrag,
-		KDKsFragment:          kdksFrag,
-		MachosFragment:        machosFrag,
-		EntsFragment:          entsFrag,
-		FirmwaresFragment:     firmwaresFrag,
-		IBootFragment:         ibootFrag,
-		LaunchdFragment:       launchdFrag,
-		SandboxFragment:       sandboxFrag,
-		FilesFragment:         filesFrag,
-		LocalizationsFragment: locsFrag,
-		FeaturesFragment:      featuresFrag,
+		Title:          d.Title,
+		OSName:         d.OSName(),
+		OldInput:       filepath.Base(d.Old.IPSWPath),
+		NewInput:       filepath.Base(d.New.IPSWPath),
+		OldVersion:     d.Old.Version,
+		OldBuild:       d.Old.Build,
+		NewVersion:     d.New.Version,
+		NewBuild:       d.New.Build,
+		OldWebkit:      d.Old.Webkit,
+		NewWebkit:      d.New.Webkit,
+		Kexts:          d.Kexts,
+		Machos:         templateMachoVolumes(d.Machos),
+		Dylibs:         convertMachoDiff(d.Dylibs),
+		Firmwares:      d.Firmwares,
+		IBoot:          convertIBootDiff(d.IBoot),
+		Features:       templatePlistVolumes(d.Features),
+		Files:          convertFileDiff(d.Files),
+		Localizations:  templatePlistVolumes(d.Localizations),
+		Ents:           templateEntsVolumes(d.Ents),
+		SameKernelNote: renderMarkdownFragment(d.SameKernelNote()),
+		StatusNote:     renderMarkdownFragment(d.StatusNote()),
+	}
+	d.addKernelVersions(&data)
+	if err := d.addHTMLFragments(&data); err != nil {
+		return "", err
 	}
 
-	data.SameKernelNote = renderMarkdownFragment(d.SameKernelNote())
-	data.StatusNote = renderMarkdownFragment(d.StatusNote())
-	if d.Old.Kernel.Version != nil {
-		data.HasKernelVersion = true
-		data.OldKernelDarwin = d.Old.Kernel.Version.KernelVersion.Darwin
-		data.OldKernelXNU = d.Old.Kernel.Version.KernelVersion.XNU
-		data.OldKernelDate = d.Old.Kernel.Version.KernelVersion.Date.Format(
-			"Mon, 02 Jan 2006 15:04:05 MST",
-		)
-	}
-	if d.New.Kernel.Version != nil {
-		data.NewKernelDarwin = d.New.Kernel.Version.KernelVersion.Darwin
-		data.NewKernelXNU = d.New.Kernel.Version.KernelVersion.XNU
-		data.NewKernelDate = d.New.Kernel.Version.KernelVersion.Date.Format(
-			"Mon, 02 Jan 2006 15:04:05 MST",
-		)
-	}
-
+	var htmlBuf bytes.Buffer
 	if err := diffHTMLTmpl.Execute(&htmlBuf, data); err != nil {
 		return "", err
 	}
-
 	return htmlBuf.String(), nil
+}
+
+// addHTMLFragments renders the body of each task's section into data.
+func (d *Diff) addHTMLFragments(data *diffHTMLPageData) error {
+	for _, section := range []struct {
+		fragment *htmlSectionFragment
+		renderer htmlSection
+	}{
+		{&data.KextsFragment, newKextsTask(d)},
+		{&data.KDKsFragment, newKDKsTask(d)},
+		{&data.MachosFragment, newMachosRenderer(d.Machos)},
+		{&data.EntsFragment, newEntsRenderer(d.Ents)},
+		{&data.FirmwaresFragment, newFirmwaresTask(d)},
+		{&data.IBootFragment, newIBootTask(d)},
+		{&data.LaunchdFragment, newLaunchdRenderer(d.Launchd)},
+		{&data.SandboxFragment, newSandboxTask(d)},
+		{&data.FilesFragment, newFilesRenderer(d.Files)},
+		{&data.LocalizationsFragment, newLocsRenderer(d.Localizations)},
+		{&data.FeaturesFragment, newFeaturesRenderer(d.Features)},
+	} {
+		fragment, err := buildHTMLSectionFragment(section.renderer)
+		if err != nil {
+			return err
+		}
+		*section.fragment = fragment
+	}
+	return nil
+}
+
+func (d *Diff) addKernelVersions(data *diffHTMLPageData) {
+	const layout = "Mon, 02 Jan 2006 15:04:05 MST"
+	if v := d.Old.Kernel.Version; v != nil {
+		data.HasKernelVersion = true
+		data.OldKernelDarwin = v.Darwin
+		data.OldKernelXNU = v.XNU
+		data.OldKernelDate = v.Date.Format(layout)
+	}
+	if v := d.New.Kernel.Version; v != nil {
+		data.NewKernelDarwin = v.Darwin
+		data.NewKernelXNU = v.XNU
+		data.NewKernelDate = v.Date.Format(layout)
+	}
 }
 
 func (d *Diff) ToHTML() error {

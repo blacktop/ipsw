@@ -132,117 +132,124 @@ func (s *Scanner) resolveUniqueVtableViaGetMetaCandidates(owner *macho.File, met
 func (s *Scanner) resolveVtables(classes []discoveredClass) error {
 	s.ensureAllocIndex(classes)
 	for i := range classes {
-		owner := classes[i].file
-		if owner == nil {
-			owner = s.fileForVMAddr(classes[i].MetaPtr)
-			classes[i].file = owner
-		}
-		if owner == nil {
-			continue
-		}
-
-		_, meta := s.findVtableBySymbol(owner, classes[i].Name)
-		if meta != 0 {
-			classes[i].MetaVtableAddr = meta
-		}
-		if classes[i].MetaVtableAddr == 0 {
-			if meta := s.recoverMetaVtableFromCaller(owner, &classes[i]); validKernelPointer(meta) {
-				classes[i].MetaVtableAddr = meta
-			}
-		}
-		if classes[i].MetaVtableAddr == 0 {
-			if meta := s.recoverMetaVtableFromCtorPattern(owner, &classes[i]); validKernelPointer(meta) {
-				classes[i].MetaVtableAddr = meta
-			}
-		}
-		if classes[i].MetaVtableAddr == 0 {
-			if meta := s.readMetaVtableFallback(classes[i].MetaPtr); meta != 0 {
-				classes[i].MetaVtableAddr = meta
-			}
-		}
-		if classes[i].VtableAddr != 0 {
-			continue
-		}
-
-		var getMetaVtable uint64
-		getMetaCandidates := []uint64(nil)
-		if classes[i].MetaPtr != 0 {
-			getMetaCandidates = s.findClassGetMetaClassCandidates(owner, classes[i].MetaPtr)
-			getMetaVtable = s.resolveUniqueVtableViaGetMetaCandidates(owner, classes[i].MetaVtableAddr, getMetaCandidates)
-		}
-		if getMetaVtable == 0 && classes[i].Bundle == kernelBundleName && classes[i].Name == "OSMetaClass" {
-			if vt := s.recoverVtableNearMeta(owner, classes[i].MetaVtableAddr, getMetaCandidates); vt != 0 {
-				getMetaVtable = vt
-			}
-		}
-		if getMetaVtable != 0 {
-			classes[i].VtableAddr = getMetaVtable
-			continue
-		}
-
-		if classes[i].MetaVtableAddr != 0 {
-			vt, err := s.emulateAllocForVtable(owner, classes[i].MetaVtableAddr)
-			if err == nil && validKernelPointer(vt) {
-				classes[i].VtableAddr = vt
-			}
+		if owner := s.classOwner(&classes[i]); owner != nil {
+			s.resolveMetaVtable(owner, &classes[i])
+			s.resolveVtable(owner, &classes[i])
 		}
 	}
 
 	s.recoverNamesFromSymbols(classes)
 	for i := range classes {
-		owner := classes[i].file
-		if owner == nil {
-			owner = s.fileForVMAddr(classes[i].MetaPtr)
-			classes[i].file = owner
-		}
-		if owner == nil {
-			continue
-		}
-		_, meta := s.findVtableBySymbol(owner, classes[i].Name)
-		if classes[i].MetaVtableAddr == 0 && meta != 0 {
-			classes[i].MetaVtableAddr = meta
-		}
+		s.resolveRenamedMetaVtable(&classes[i])
 	}
 	for i := range classes {
-		if classes[i].VtableAddr != 0 || classes[i].MetaPtr == 0 {
-			continue
-		}
-		owner := classes[i].file
-		if owner == nil {
-			owner = s.fileForVMAddr(classes[i].MetaPtr)
-			classes[i].file = owner
-		}
-		if owner == nil {
-			continue
-		}
-		getMetaCandidates := s.findClassGetMetaClassCandidates(owner, classes[i].MetaPtr)
-		if len(getMetaCandidates) != 1 || getMetaCandidates[0] == 0 {
-			continue
-		}
-		if vt := s.findVtableViaGetMetaClass(owner, classes[i].MetaVtableAddr, getMetaCandidates[0]); vt != 0 {
-			classes[i].VtableAddr = vt
+		if classes[i].VtableAddr == 0 && classes[i].MetaPtr != 0 {
+			s.resolveVtableViaSoleGetMeta(&classes[i])
 		}
 	}
 	return nil
 }
 
+// classOwner returns the file that holds the class, looking it up by the
+// class's metaclass pointer when it is not known yet.
+func (s *Scanner) classOwner(class *discoveredClass) *macho.File {
+	if class.file == nil {
+		class.file = s.fileForVMAddr(class.MetaPtr)
+	}
+	return class.file
+}
+
+// resolveMetaVtable finds the class's metaclass vtable. A symbol overrides an
+// address that is already known.
+func (s *Scanner) resolveMetaVtable(owner *macho.File, class *discoveredClass) {
+	if _, meta := s.findVtableBySymbol(owner, class.Name); meta != 0 {
+		class.MetaVtableAddr = meta
+	}
+	if class.MetaVtableAddr == 0 {
+		if meta := s.recoverMetaVtableFromCaller(owner, class); validKernelPointer(meta) {
+			class.MetaVtableAddr = meta
+		}
+	}
+	if class.MetaVtableAddr == 0 {
+		if meta := s.recoverMetaVtableFromCtorPattern(owner, class); validKernelPointer(meta) {
+			class.MetaVtableAddr = meta
+		}
+	}
+	if class.MetaVtableAddr == 0 {
+		class.MetaVtableAddr = s.readMetaVtableFallback(class.MetaPtr)
+	}
+}
+
+// resolveVtable finds the class's vtable unless it is already known.
+func (s *Scanner) resolveVtable(owner *macho.File, class *discoveredClass) {
+	if class.VtableAddr != 0 {
+		return
+	}
+	if vt := s.vtableViaGetMeta(owner, class); vt != 0 {
+		class.VtableAddr = vt
+		return
+	}
+	if class.MetaVtableAddr == 0 {
+		return
+	}
+	vt, err := s.emulateAllocForVtable(owner, class.MetaVtableAddr)
+	if err == nil && validKernelPointer(vt) {
+		class.VtableAddr = vt
+	}
+}
+
+func (s *Scanner) vtableViaGetMeta(owner *macho.File, class *discoveredClass) uint64 {
+	var candidates []uint64
+	if class.MetaPtr != 0 {
+		candidates = s.findClassGetMetaClassCandidates(owner, class.MetaPtr)
+		vt := s.resolveUniqueVtableViaGetMetaCandidates(owner, class.MetaVtableAddr, candidates)
+		if vt != 0 {
+			return vt
+		}
+	}
+	if class.Bundle == kernelBundleName && class.Name == "OSMetaClass" {
+		return s.recoverVtableNearMeta(owner, class.MetaVtableAddr, candidates)
+	}
+	return 0
+}
+
+// resolveRenamedMetaVtable looks again for a metaclass vtable that is still
+// missing, as the class may have been given a better name since.
+func (s *Scanner) resolveRenamedMetaVtable(class *discoveredClass) {
+	owner := s.classOwner(class)
+	if owner == nil || class.MetaVtableAddr != 0 {
+		return
+	}
+	_, class.MetaVtableAddr = s.findVtableBySymbol(owner, class.Name)
+}
+
+// resolveVtableViaSoleGetMeta finds the vtable of a class with exactly one
+// getMetaClass candidate.
+func (s *Scanner) resolveVtableViaSoleGetMeta(class *discoveredClass) {
+	owner := s.classOwner(class)
+	if owner == nil {
+		return
+	}
+	candidates := s.findClassGetMetaClassCandidates(owner, class.MetaPtr)
+	if len(candidates) != 1 || candidates[0] == 0 {
+		return
+	}
+	class.VtableAddr = s.findVtableViaGetMetaClass(owner, class.MetaVtableAddr, candidates[0])
+}
+
 func (s *Scanner) recoverNamesFromSymbols(classes []discoveredClass) {
 	for i := range classes {
-		if recoveredClassNameScore(classes[i].Name) >= 3 {
+		class := &classes[i]
+		if recoveredClassNameScore(class.Name) >= 3 {
 			continue
 		}
-		owner := classes[i].file
-		if owner == nil {
-			owner = s.fileForVMAddr(classes[i].MetaPtr)
-			classes[i].file = owner
-		}
+		owner := s.classOwner(class)
 		if owner == nil {
 			continue
 		}
-		if name := s.inferClassNameFromSymbols(owner, &classes[i]); name != "" {
-			if recoveredClassNameScore(name) > recoveredClassNameScore(classes[i].Name) {
-				classes[i].Name = name
-			}
+		name := s.inferClassNameFromSymbols(owner, class)
+		if name != "" && recoveredClassNameScore(name) > recoveredClassNameScore(class.Name) {
+			class.Name = name
 		}
 	}
 }

@@ -616,3 +616,22 @@ func TestFindSwiftStringsAcrossBatches(t *testing.T) {
 		})
 	}
 }
+
+func TestHasFunctionAt(t *testing.T) {
+	funcs := []types.Function{
+		{StartAddr: 0x1000, EndAddr: 0x1010},
+		{StartAddr: 0x1010, EndAddr: 0x1020},
+		{StartAddr: 0x2000, EndAddr: 0x2010},
+	}
+	for addr, want := range map[uint64]bool{
+		0xfff: false, 0x1000: true, 0x1004: false, 0x1010: true,
+		0x1020: false, 0x2000: true, 0x2010: false, 0: false,
+	} {
+		if got := HasFunctionAt(funcs, addr); got != want {
+			t.Errorf("HasFunctionAt(%#x) = %t, want %t", addr, got, want)
+		}
+	}
+	if HasFunctionAt(nil, 0) {
+		t.Error("HasFunctionAt() found a function in an empty list")
+	}
+}

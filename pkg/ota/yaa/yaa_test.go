@@ -118,3 +118,48 @@ func TestParseNestedPayloadTruncated(t *testing.T) {
 		t.Fatalf("error = %v, want io.ErrUnexpectedEOF for an extract entry longer than the archive", err)
 	}
 }
+
+func TestDecodeEntryIndexAndSizeWidths(t *testing.T) {
+	value := []byte{8, 7, 6, 5, 4, 3, 2, 1}
+	for code, want := range map[string]uint64{
+		"1": 0x08, "2": 0x0708, "4": 0x05060708, "8": 0x0102030405060708,
+	} {
+		data := string(value[:int(code[0]-'0')])
+		entry, err := DecodeEntry(bytes.NewReader([]byte("IDX" + code + data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if entry.Index != want || entry.ESize != 0 {
+			t.Errorf("IDX%s: index=%#x size=%#x, want index %#x",
+				code, entry.Index, entry.ESize, want)
+		}
+		entry, err = DecodeEntry(bytes.NewReader([]byte("IDZ" + code + data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if entry.ESize != want || entry.Index != 0 {
+			t.Errorf("IDZ%s: index=%#x size=%#x, want size %#x",
+				code, entry.Index, entry.ESize, want)
+		}
+	}
+}
+
+func TestDecodeEntryRefusesBadFields(t *testing.T) {
+	for data, want := range map[string]string{
+		"IDX8\x01":       "failed to read IDX8 field",
+		"IDXA\x01\x02":   "found unknown IDX field: IDXA",
+		"DAT8":           "found unknown DAT field: DAT8",
+		"PATP\x05\x00ab": "failed to read PATP path",
+		"LBLX":           "found unknown LBL field: LBLX",
+		"MTMT\x01":       "failed to read MTMT field",
+		"SH2H\x01":       "failed to read SH2H field",
+		"DEV1":           "found unsupported DEV field: DEV1",
+		"ZZZ1":           "found unknown YAA header field: ZZZ1",
+		"TY":             "failed to read YAA header field",
+	} {
+		if _, err := DecodeEntry(bytes.NewReader([]byte(data))); err == nil ||
+			!strings.Contains(err.Error(), want) {
+			t.Errorf("DecodeEntry(%q) error = %v, want %q", data, err, want)
+		}
+	}
+}

@@ -22,11 +22,12 @@ THE SOFTWARE.
 package dyld
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -68,35 +69,54 @@ func rebaseMachO(dsc *dyld.File, image *dyld.CacheImage, machoPath string) error
 		return err
 	}
 
-	is64bit := dsc.Is64bit()
 	for _, seg := range cached.Segments() {
 		rebases, err := image.SegmentRebases(seg)
 		if err != nil {
 			return err
 		}
-		if len(rebases) == 0 {
-			continue
-		}
-		out := exported.Segment(seg.Name)
-		if out == nil || out.Addr != seg.Addr || out.Filesz < seg.Filesz {
-			return fmt.Errorf("exported segment %s does not match the cache layout", seg.Name)
-		}
-		for _, rebase := range rebases {
-			off := out.Offset + (rebase.CacheVMAddress - seg.Addr)
-			if _, err := f.Seek(int64(off), io.SeekStart); err != nil {
-				return fmt.Errorf("failed to seek in exported file to offset %#x from the start: %v", off, err)
-			}
-			var target any = rebase.Target
-			if !is64bit {
-				target = uint32(rebase.Target)
-			}
-			if err := binary.Write(f, dsc.ByteOrder, target); err != nil {
-				return fmt.Errorf("failed to write rebase address %#x: %v", rebase.Target, err)
-			}
+		if err := rebaseSegment(f, dsc, exported.Segment(seg.Name), seg, rebases); err != nil {
+			return err
 		}
 	}
 
 	return nil
+}
+
+// rebaseSegment writes the targets of a cached segment's rebases into out, its
+// exported copy in f.
+func rebaseSegment(
+	f *os.File, dsc *dyld.File, out, cached *macho.Segment, rebases []dyld.Rebase,
+) error {
+	if len(rebases) == 0 {
+		return nil
+	}
+	if out == nil || out.Addr != cached.Addr || out.Filesz < cached.Filesz {
+		return fmt.Errorf("exported segment %s does not match the cache layout", cached.Name)
+	}
+	data := make([]byte, cached.Filesz)
+	if _, err := f.ReadAt(data, int64(out.Offset)); err != nil {
+		return fmt.Errorf("failed to read exported segment %s: %w", cached.Name, err)
+	}
+	applyRebases(data, cached.Addr, rebases, dsc.Is64bit(), dsc.ByteOrder)
+	if _, err := f.WriteAt(data, int64(out.Offset)); err != nil {
+		return fmt.Errorf("failed to write exported segment %s: %w", cached.Name, err)
+	}
+	return nil
+}
+
+// applyRebases stores each rebase's target in data, which is mapped at base and
+// holds every rebased pointer.
+func applyRebases(
+	data []byte, base uint64, rebases []dyld.Rebase, is64bit bool, order binary.ByteOrder,
+) {
+	for _, rebase := range rebases {
+		pointer := data[rebase.CacheVMAddress-base:]
+		if is64bit {
+			order.PutUint64(pointer, rebase.Target)
+		} else {
+			order.PutUint32(pointer, uint32(rebase.Target))
+		}
+	}
 }
 
 // extractOptions are the flags of the extract command.
@@ -269,10 +289,6 @@ func selectImages(names []string, find func(string) (*dyld.CacheImage, error)) (
 // extractFromCache extracts dylibs from a dyld_shared_cache file. With no
 // output folder set they go beside the cache.
 func extractFromCache(dscPath string, dylibs []string, o extractOptions) error {
-	var bar *mpb.Bar
-	var p *mpb.Progress
-	var images []*dyld.CacheImage
-
 	dscPath = filepath.Clean(dscPath)
 
 	folder := filepath.Dir(dscPath) // default to folder of shared cache
@@ -292,129 +308,145 @@ func extractFromCache(dscPath string, dylibs []string, o extractOptions) error {
 	defer f.Close()
 
 	if o.stubs {
-		cacheFile := o.a2sCache
-		if len(cacheFile) == 0 {
-			cacheFile = dscPath + ".a2s"
-		}
-		if err := f.OpenOrCreateA2SCache(cacheFile); err != nil {
+		if err := f.OpenOrCreateA2SCache(cmp.Or(o.a2sCache, dscPath+".a2s")); err != nil {
 			return err
 		}
 	}
 
+	extraction := cacheExtraction{f: f, folder: folder, o: o}
 	if o.all {
-		// set images to all images in shared cache
-		images = f.Images
-		// initialize progress bar
-		p = mpb.New(mpb.WithWidth(80))
-		// adding a single bar, which will inherit container's width
-		name := "      "
-		bar = p.New(int64(len(images)),
-			// progress bar filler with customized style
-			mpb.BarStyle().Lbound("[").Filler("=").Tip(">").Padding("-").Rbound("|"),
-			mpb.PrependDecorators(
-				decor.Name(name, decor.WC{W: len(name), C: decor.DindentRight | decor.DextraSpace}),
-				// replace ETA decorator with "done" message, OnComplete event
-				decor.OnComplete(
-					decor.AverageETA(decor.ET_STYLE_GO, decor.WC{W: 4}), "✅ ",
-				),
-			),
-			mpb.AppendDecorators(
-				decor.CountersNoUnit("%d/%d"),
-				decor.Name(" ] "),
-			),
-		)
-		log.Infof("Extracting all dylibs from %s", dscPath)
-	} else {
-		images, err = selectImages(dylibs, f.Image)
-		if err != nil {
-			return err
-		}
+		return extraction.extractAll(dscPath)
 	}
+	images, err := selectImages(dylibs, f.Image)
+	if err != nil {
+		return err
+	}
+	return extraction.extract(images, logExtraction)
+}
 
-	for _, image := range images {
+func logExtraction(fname string, created bool) {
+	if created {
+		log.Infof("Created %s", fname)
+	} else {
+		log.Warnf("Dylib already exists: %s", fname)
+	}
+}
+
+// cacheExtraction writes images of an open cache below folder.
+type cacheExtraction struct {
+	f      *dyld.File
+	folder string
+	o      extractOptions
+}
+
+func (c cacheExtraction) extractAll(dscPath string) error {
+	p := mpb.New(mpb.WithWidth(80))
+	// adding a single bar, which will inherit container's width
+	name := "      "
+	bar := p.New(int64(len(c.f.Images)),
+		// progress bar filler with customized style
+		mpb.BarStyle().Lbound("[").Filler("=").Tip(">").Padding("-").Rbound("|"),
+		mpb.PrependDecorators(
+			decor.Name(name, decor.WC{W: len(name), C: decor.DindentRight | decor.DextraSpace}),
+			// replace ETA decorator with "done" message, OnComplete event
+			decor.OnComplete(
+				decor.AverageETA(decor.ET_STYLE_GO, decor.WC{W: 4}), "✅ ",
+			),
+		),
+		mpb.AppendDecorators(
+			decor.CountersNoUnit("%d/%d"),
+			decor.Name(" ] "),
+		),
+	)
+	log.Infof("Extracting all dylibs from %s", dscPath)
+	if err := c.extract(c.f.Images, func(string, bool) { bar.Increment() }); err != nil {
+		return err
+	}
+	p.Wait()
+	return nil
+}
+
+// extract writes each image that is not extracted yet and reports every one to
+// done, with whether it was created.
+func (c cacheExtraction) extract(
+	images []*dyld.CacheImage, done func(fname string, created bool),
+) error {
+	for _, image := range dyld.FreeEach(images) {
 		m, err := image.GetMacho()
 		if err != nil {
 			return err
 		}
-
-		fname := filepath.Join(folder, filepath.Base(image.Name)) // default to NOT full dylib path
-		if o.all {
-			fname = filepath.Join(folder, image.Name)
+		fname := filepath.Join(c.folder, filepath.Base(image.Name)) // default to NOT full dylib path
+		if c.o.all {
+			fname = filepath.Join(c.folder, image.Name)
 		}
-
-		if _, err := os.Stat(fname); os.IsNotExist(err) || o.force {
-			var dcf *fixupchains.DyldChainedFixups
-			if m.HasDyldChainedFixups() {
-				dcf, err = m.DyldChainedFixups()
-				if err != nil {
-					log.Errorf("failed to parse fixups from in memory MachO for %s: %v", filepath.Base(image.Name), err)
-				}
-			}
-
-			var syms []macho.Symbol
-			if !o.noLocals {
-				image.ParseLocalSymbols(false)
-				syms = image.GetLocalSymbolsAsMachoSymbols()
-			}
-
-			if o.objc && m.HasObjC() {
-				log.Info("Adding ObjC symbols")
-				syms = appendNewSymbols(syms, m, objcSymbols(m))
-			}
-
-			if o.stubs {
-				log.Info("Adding Stub Islands symbols")
-				stubIslands, err := f.GetStubIslands()
-				if err != nil {
-					return err
-				}
-				stubAddresses := make([]uint64, 0, len(stubIslands))
-				for addr := range stubIslands {
-					stubAddresses = append(stubAddresses, addr)
-				}
-				// Each address maps to one name, so address order is a total order.
-				slices.Sort(stubAddresses)
-				stubs := make([]macho.Symbol, 0, len(stubAddresses))
-				for _, addr := range stubAddresses {
-					stubs = append(stubs, macho.Symbol{Name: stubIslands[addr], Value: addr})
-				}
-				syms = appendNewSymbols(syms, m, stubs)
-			}
-
-			if err := dyld.ExportMacho(m, fname, dcf, m.GetBaseAddress(), syms); err != nil {
-				if _, ok := errors.AsType[*fs.PathError](err); ok {
-					return fmt.Errorf("failed to extract dylib %s: %v (try again with the '--output' flag to write dylib to a writable folder)", image.Name, err)
-				}
-				return fmt.Errorf("failed to extract dylib %s: %v", image.Name, err)
-			}
-			if o.slide {
-				log.Info("Applying DSC slide-info")
-				if err := rebaseMachO(f, image, fname); err != nil {
-					return fmt.Errorf("failed to rebase dylib via cache slide info: %v", err)
-				}
-			}
-
-			if o.all {
-				bar.Increment()
-			} else {
-				log.Infof("Created %s", fname)
-			}
-		} else {
-			if o.all {
-				bar.Increment()
-			} else {
-				log.Warnf("Dylib already exists: %s", fname)
+		_, err = os.Stat(fname)
+		create := os.IsNotExist(err) || c.o.force
+		if create {
+			if err := c.write(image, m, fname); err != nil {
+				return err
 			}
 		}
-
-		m.Close()
+		done(fname, create)
 	}
-
-	if o.all {
-		p.Wait()
-	}
-
 	return nil
+}
+
+func (c cacheExtraction) write(image *dyld.CacheImage, m *macho.File, fname string) error {
+	var dcf *fixupchains.DyldChainedFixups
+	if m.HasDyldChainedFixups() {
+		var err error
+		if dcf, err = m.DyldChainedFixups(); err != nil {
+			log.Errorf("failed to parse fixups from in memory MachO for %s: %v",
+				filepath.Base(image.Name), err)
+		}
+	}
+	syms, err := c.symbols(image, m)
+	if err != nil {
+		return err
+	}
+	if err := dyld.ExportMacho(m, fname, dcf, m.GetBaseAddress(), syms); err != nil {
+		if _, ok := errors.AsType[*fs.PathError](err); ok {
+			return fmt.Errorf("failed to extract dylib %s: %v (try again with the "+
+				"'--output' flag to write dylib to a writable folder)", image.Name, err)
+		}
+		return fmt.Errorf("failed to extract dylib %s: %v", image.Name, err)
+	}
+	if c.o.slide {
+		log.Info("Applying DSC slide-info")
+		if err := rebaseMachO(c.f, image, fname); err != nil {
+			return fmt.Errorf("failed to rebase dylib via cache slide info: %v", err)
+		}
+	}
+	return nil
+}
+
+// symbols returns the symbols to add to the image's own symbol table.
+func (c cacheExtraction) symbols(
+	image *dyld.CacheImage, m *macho.File,
+) (syms []macho.Symbol, err error) {
+	if !c.o.noLocals {
+		_ = image.ParseLocalSymbols(false) // many caches have no local symbols to add
+		syms = image.GetLocalSymbolsAsMachoSymbols()
+	}
+	if c.o.objc && m.HasObjC() {
+		log.Info("Adding ObjC symbols")
+		syms = appendNewSymbols(syms, m, objcSymbols(m))
+	}
+	if c.o.stubs {
+		log.Info("Adding Stub Islands symbols")
+		stubIslands, err := c.f.GetStubIslands()
+		if err != nil {
+			return nil, err
+		}
+		// Each address maps to one name, so address order is a total order.
+		stubs := make([]macho.Symbol, 0, len(stubIslands))
+		for _, addr := range slices.Sorted(maps.Keys(stubIslands)) {
+			stubs = append(stubs, macho.Symbol{Name: stubIslands[addr], Value: addr})
+		}
+		syms = appendNewSymbols(syms, m, stubs)
+	}
+	return syms, nil
 }
 
 // appendNewSymbols adds the names in added that neither syms nor the image's

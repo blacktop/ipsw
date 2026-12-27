@@ -182,7 +182,7 @@ var SymAddrCmd = &cobra.Command{
 					}
 				}
 			}
-			for _, image := range f.Images { // use brute force search
+			for _, image := range dyld.FreeEach(f.Images) { // use brute force search
 				utils.Indent(log.Debug, 2)("Searching " + image.Name)
 				if sym, err := image.GetSymbol(args[1]); err == nil {
 					if (sym.Address > 0 || allMatches) && (sym.Kind != dyld.BIND || showBinds) {

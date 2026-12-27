@@ -448,23 +448,11 @@ func scanDSCsInMountMode(mountPoint string, visit scanVisitor, facts scanFactsVi
 }
 
 func scanDSC(f *dyld.File, visit scanVisitor, facts scanFactsVisitor, strict bool) error {
-	if strict {
-		if f == nil || f.UUID.IsNull() {
-			return errors.New("DSC has no UUID")
-		}
-		if _, ok := f.Headers[f.UUID]; !ok {
-			return fmt.Errorf("DSC %s has no matching header", f.UUID)
-		}
-	}
-	if err := visit(&scanImage{
-		Kind:              "dsc",
-		DSCUUID:           f.UUID.String(),
-		SharedRegionStart: f.Headers[f.UUID].SharedRegionStart,
-	}); err != nil {
+	scan := dscScan{f: f, visit: visit, facts: facts, strict: strict}
+	if err := scan.begin(); err != nil {
 		return err
 	}
-
-	for idx, img := range f.Images {
+	for idx, img := range dyld.FreeEach(f.Images) {
 		if strict && (img == nil || img.Name == "") {
 			return fmt.Errorf("DSC %s has no image identity at index %d", f.UUID, idx)
 		}
@@ -472,89 +460,110 @@ func scanDSC(f *dyld.File, visit scanVisitor, facts scanFactsVisitor, strict boo
 			"index": idx,
 			"name":  img.Name,
 		}).Debug("Parsing DSC Image")
-		if err := img.ParsePublicSymbols(false); strict && err != nil {
-			img.Free()
-			return fmt.Errorf("failed to parse DSC image %s public symbols: %w", img.Name, err)
-		}
-		localErr := img.ParseLocalSymbols(false)
-		if strict && localErr != nil && !errors.Is(localErr, dyld.ErrNoLocals) {
-			img.Free()
-			return fmt.Errorf("failed to parse DSC image %s local symbols: %w", img.Name, localErr)
-		}
-		localSymbolsOK := localErr == nil
-		m, err := img.GetMacho()
-		if err != nil {
-			if facts != nil || strict {
-				img.Free()
-			}
-			return fmt.Errorf("failed to parse dyld_shared_cache image: %w", err)
-		}
-		if strict {
-			if err := componentMachoIdentity(img.Name, m); err != nil {
-				img.Free()
-				return err
-			}
-		}
-		dylib := &model.Macho{
-			UUID: m.UUID().String(),
-			Path: model.Path{Path: img.Name},
-		}
-		if text := m.Segment("__TEXT"); text != nil {
-			dylib.TextStart = text.Addr
-			dylib.TextEnd = text.Addr + text.Filesz
-		}
-		if facts != nil {
-			// Match the reference DSC diff extractor: local cache symbols are raw
-			// input names and must be captured before output symbol enrichment.
-			if localSymbolsOK && m.Symtab != nil {
-				m.Symtab.Syms = append(m.Symtab.Syms, img.GetLocalSymbolsAsMachoSymbols()...)
-			}
-			factsImage := &scanImage{
-				Macho:   dylib,
-				Kind:    "dylib",
-				CPU:     machoArch(m),
-				Arch:    machoArch(m),
-				DSCUUID: f.UUID.String(),
-			}
-			if err := facts(factsImage, m); err != nil {
-				img.Free()
-				return err
-			}
-		}
-		for _, fn := range m.GetFunctions() {
-			var msym *model.Symbol
-			if sym, ok := f.AddressToSymbol.Get(fn.StartAddr); ok {
-				msym = &model.Symbol{
-					Name:  model.Name{Name: sym},
-					Start: fn.StartAddr,
-					End:   fn.EndAddr,
-				}
-			} else {
-				msym = &model.Symbol{
-					Name:  model.Name{Name: fmt.Sprintf("func_%x", fn.StartAddr)},
-					Start: fn.StartAddr,
-					End:   fn.EndAddr,
-				}
-			}
-			dylib.Symbols = append(dylib.Symbols, msym)
-		}
-		if err := visit(&scanImage{
-			Macho:   dylib,
-			Kind:    "dylib",
-			CPU:     machoArch(m),
-			Arch:    machoArch(m),
-			DSCUUID: f.UUID.String(),
-		}); err != nil {
-			if facts != nil || strict {
-				img.Free()
-			}
+		if err := scan.image(img); err != nil {
 			return err
-		}
-		if facts != nil || strict {
-			img.Free()
 		}
 	}
 	return nil
+}
+
+// dscScan reports a dyld_shared_cache and its images to the visitors.
+type dscScan struct {
+	f      *dyld.File
+	visit  scanVisitor
+	facts  scanFactsVisitor
+	strict bool
+}
+
+// begin reports the cache itself.
+func (s dscScan) begin() error {
+	if s.strict {
+		if s.f == nil || s.f.UUID.IsNull() {
+			return errors.New("DSC has no UUID")
+		}
+		if _, ok := s.f.Headers[s.f.UUID]; !ok {
+			return fmt.Errorf("DSC %s has no matching header", s.f.UUID)
+		}
+	}
+	return s.visit(&scanImage{
+		Kind:              "dsc",
+		DSCUUID:           s.f.UUID.String(),
+		SharedRegionStart: s.f.Headers[s.f.UUID].SharedRegionStart,
+	})
+}
+
+func (s dscScan) image(img *dyld.CacheImage) error {
+	m, localSymbolsOK, err := s.parse(img)
+	if err != nil {
+		return err
+	}
+	dylib := &model.Macho{
+		UUID: m.UUID().String(),
+		Path: model.Path{Path: img.Name},
+	}
+	if text := m.Segment("__TEXT"); text != nil {
+		dylib.TextStart = text.Addr
+		dylib.TextEnd = text.Addr + text.Filesz
+	}
+	image := scanImage{
+		Macho:   dylib,
+		Kind:    "dylib",
+		CPU:     machoArch(m),
+		Arch:    machoArch(m),
+		DSCUUID: s.f.UUID.String(),
+	}
+	if s.facts != nil {
+		// Match the reference DSC diff extractor: local cache symbols are raw
+		// input names and must be captured before output symbol enrichment.
+		if localSymbolsOK && m.Symtab != nil {
+			m.Symtab.Syms = append(m.Symtab.Syms, img.GetLocalSymbolsAsMachoSymbols()...)
+		}
+		factsImage := image
+		if err := s.facts(&factsImage, m); err != nil {
+			return err
+		}
+	}
+	dylib.Symbols = s.functionSymbols(m)
+	return s.visit(&image)
+}
+
+// parse reads the image and its symbols, and reports whether its local symbols
+// could be read.
+func (s dscScan) parse(img *dyld.CacheImage) (m *macho.File, localSymbolsOK bool, err error) {
+	if err := img.ParsePublicSymbols(false); s.strict && err != nil {
+		return nil, false, fmt.Errorf("failed to parse DSC image %s public symbols: %w",
+			img.Name, err)
+	}
+	localErr := img.ParseLocalSymbols(false)
+	if s.strict && localErr != nil && !errors.Is(localErr, dyld.ErrNoLocals) {
+		return nil, false, fmt.Errorf("failed to parse DSC image %s local symbols: %w",
+			img.Name, localErr)
+	}
+	m, err = img.GetMacho()
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to parse dyld_shared_cache image: %w", err)
+	}
+	if s.strict {
+		err = componentMachoIdentity(img.Name, m)
+	}
+	return m, localErr == nil, err
+}
+
+// functionSymbols names the image's functions from the cache's symbols.
+func (s dscScan) functionSymbols(m *macho.File) []*model.Symbol {
+	var syms []*model.Symbol
+	for _, fn := range m.GetFunctions() {
+		name, ok := s.f.AddressToSymbol.Get(fn.StartAddr)
+		if !ok {
+			name = fmt.Sprintf("func_%x", fn.StartAddr)
+		}
+		syms = append(syms, &model.Symbol{
+			Name:  model.Name{Name: name},
+			Start: fn.StartAddr,
+			End:   fn.EndAddr,
+		})
+	}
+	return syms
 }
 
 // fileSystemKernelPath classifies a file-system Mach-O as a member of the kernel

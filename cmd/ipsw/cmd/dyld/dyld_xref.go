@@ -132,7 +132,7 @@ var XrefCmd = &cobra.Command{
 
 		if searchImports {
 			log.Info("Searching for importing dylibs")
-			for _, i := range f.Images {
+			for _, i := range dyld.FreeEach(f.Images) {
 				m, err := i.GetPartialMacho()
 				if err != nil {
 					return err
@@ -140,7 +140,6 @@ var XrefCmd = &cobra.Command{
 				if utils.StrSliceHas(m.ImportedLibraries(), srcImage.Name) {
 					images = append(images, i)
 				}
-				m.Close()
 			}
 		}
 
@@ -155,7 +154,7 @@ var XrefCmd = &cobra.Command{
 
 		targetAddrs := xref.NewTargetSet(unslidAddr)
 		var scanner xref.Scanner
-		for _, img := range images {
+		for _, img := range dyld.FreeEach(images) {
 			xrefs := make(map[uint64]string)
 
 			if err := img.Analyze(); err != nil {
@@ -166,7 +165,6 @@ var XrefCmd = &cobra.Command{
 			if err != nil {
 				return err
 			}
-			defer m.Close()
 
 			if m.HasObjC() {
 				log.Debug("Parsing ObjC runtime structures...")
@@ -230,8 +228,6 @@ var XrefCmd = &cobra.Command{
 					}
 				}
 			}
-
-			img.Free() // free up memory
 		}
 
 		return nil

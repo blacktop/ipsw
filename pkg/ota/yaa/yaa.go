@@ -176,465 +176,138 @@ func (e *Entry) Section() (section *io.SectionReader, ok bool) {
 	return io.NewSectionReader(readerAt(*e.r), e.fileOffset, int64(e.Size)), true
 }
 
+// uintField is a header field holding one little-endian unsigned integer.
+type uintField struct {
+	codes string // widths the field is stored in, as uintWidths keys
+	set   func(e *Entry, v uint64)
+}
+
+// uintWidths maps the last byte of a field's name to the size of its value.
+var uintWidths = map[byte]int{'1': 1, '2': 2, '4': 4, '8': 8, 'A': 2, 'B': 4, 'C': 8}
+
+var uintFields = map[string]uintField{
+	"TYP": {"1", func(e *Entry, v uint64) { e.Type = entryType(v) }},
+	"UID": {"12", func(e *Entry, v uint64) { e.Uid = uint16(v) }},
+	"GID": {"12", func(e *Entry, v uint64) { e.Gid = uint16(v) }},
+	"MOD": {"12", func(e *Entry, v uint64) { e.Mod = fs.FileMode(v) }},
+	"FLG": {"124", func(e *Entry, v uint64) { e.Flag = uint32(v) }},
+	"DAT": {"ABC", func(e *Entry, v uint64) { e.Size = v }},
+	"XAT": {"AB", func(e *Entry, v uint64) { e.Xat = uint32(v) }},
+	"IDX": {"1248", func(e *Entry, v uint64) { e.Index = v }},
+	"IDZ": {"1248", func(e *Entry, v uint64) { e.ESize = v }},
+	"SIZ": {"1248", func(e *Entry, v uint64) { e.Size = v }},
+	"AFR": {"124", func(e *Entry, v uint64) { e.Afr = uint32(v) }},
+	"AFT": {"124", func(e *Entry, v uint64) { e.Aft = uint32(v) }},
+	"HLC": {"124", func(e *Entry, v uint64) { e.Hlc = uint32(v) }},
+	"HLO": {"124", func(e *Entry, v uint64) { e.Hlo = uint32(v) }},
+	"FLI": {"4", func(e *Entry, v uint64) { e.Fli = uint32(v) }},
+	"YOP": {"1", func(e *Entry, v uint64) { e.Yop = yopType(v) }},
+	"YEC": {"AB", func(e *Entry, v uint64) { e.Yec = uint32(v) }},
+}
+
+// DecodeEntry decodes the fields of one record header.
 func DecodeEntry(r *bytes.Reader) (*Entry, error) {
 	entry := &Entry{}
-	field := make([]byte, 4)
-
+	var field [4]byte
 	for {
-		// Read Archive field
-		err := binary.Read(r, binary.BigEndian, &field)
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
+		if _, err := io.ReadFull(r, field[:]); err == io.EOF {
+			return entry, nil
+		} else if err != nil {
 			return nil, fmt.Errorf("failed to read YAA header field: %w", err)
 		}
-
-		switch string(field[:3]) {
-		case "TYP": // entry type (always included)
-			switch field[3] {
-			case '1':
-				var etype byte
-				if etype, err = r.ReadByte(); err != nil {
-					return nil, fmt.Errorf("failed to read TYP1 field: %w", err)
-				}
-				entry.Type = entryType(etype)
-			default:
-				return nil, fmt.Errorf("found unknown TYP field: %s", string(field))
-			}
-		case "PAT": // entry path (always included for filesystem objects)
-			switch field[3] {
-			case 'P':
-				var pathLength uint16
-				if err := binary.Read(r, binary.LittleEndian, &pathLength); err != nil {
-					return nil, fmt.Errorf("failed to read PATP field: %w", err)
-				}
-				path := make([]byte, int(pathLength))
-				if err := binary.Read(r, binary.LittleEndian, &path); err != nil {
-					return nil, fmt.Errorf("failed to read PATP path: %w", err)
-				}
-				entry.Path = string(path)
-			default:
-				return nil, fmt.Errorf("found unknown PAT field: %s", string(field))
-			}
-		case "LNK": // link path (always included for symbolic links)
-			switch field[3] {
-			case 'P':
-				var pathLength uint16
-				if err := binary.Read(r, binary.LittleEndian, &pathLength); err != nil {
-					return nil, fmt.Errorf("failed to read LNKP field: %w", err)
-				}
-				path := make([]byte, int(pathLength))
-				if err := binary.Read(r, binary.LittleEndian, &path); err != nil {
-					return nil, fmt.Errorf("failed to read LNKP path: %w", err)
-				}
-				entry.Link = string(path)
-			default:
-				return nil, fmt.Errorf("found unknown LNK field: %s", string(field))
-			}
-		case "DEV": // device id (always included for block/character devices)
-			return nil, fmt.Errorf("found unsupported DEV field: %s", string(field))
-		case "UID": // user id
-			switch field[3] {
-			case '1':
-				var dat byte
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read UID1 field: %w", err)
-				}
-				entry.Uid = uint16(dat)
-			case '2':
-				if err := binary.Read(r, binary.LittleEndian, &entry.Uid); err != nil {
-					return nil, fmt.Errorf("failed to read UID2 field: %w", err)
-				}
-			default:
-				return nil, fmt.Errorf("found unknown UID field: %s", string(field))
-			}
-		case "GID": // group id
-			switch field[3] {
-			case '1':
-				var dat byte
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read GID1 field: %w", err)
-				}
-				entry.Gid = uint16(dat)
-			case '2':
-				if err := binary.Read(r, binary.LittleEndian, &entry.Gid); err != nil {
-					return nil, fmt.Errorf("failed to read GID2 field: %w", err)
-				}
-			default:
-				return nil, fmt.Errorf("found unknown UID field: %s", string(field))
-			}
-		case "MOD": // access mode
-			switch field[3] {
-			case '1':
-				mod, err := r.ReadByte()
-				if err != nil {
-					return nil, fmt.Errorf("failed to read MOD1 field: %w", err)
-				}
-				entry.Mod = fs.FileMode(mod)
-			case '2':
-				var mod uint16
-				if err := binary.Read(r, binary.LittleEndian, &mod); err != nil {
-					return nil, fmt.Errorf("failed to read MOD2 field: %w", err)
-				}
-				entry.Mod = fs.FileMode(mod)
-			default:
-				return nil, fmt.Errorf("found unknown MOD field: %s", string(field))
-			}
-		case "FLG": // BSD flags
-			switch field[3] {
-			case '1':
-				flag, err := r.ReadByte()
-				if err != nil {
-					return nil, fmt.Errorf("failed to read FLG1 field: %w", err)
-				}
-				entry.Flag = uint32(flag)
-			case '2':
-				var flag uint16
-				if err := binary.Read(r, binary.LittleEndian, &flag); err != nil {
-					return nil, fmt.Errorf("failed to read FLG2 field: %w", err)
-				}
-				entry.Flag = uint32(flag)
-			case '4':
-				if err := binary.Read(r, binary.LittleEndian, &entry.Flag); err != nil {
-					return nil, fmt.Errorf("failed to read FLG4 field: %w", err)
-				}
-			default:
-				return nil, fmt.Errorf("found unknown FLG field: %s", string(field))
-			}
-		case "MTM": // modification time
-			switch field[3] {
-			case 'T':
-				var secs int64
-				var nsecs int32
-				if err := binary.Read(r, binary.LittleEndian, &secs); err != nil {
-					return nil, fmt.Errorf("failed to read MTMT field: %w", err)
-				}
-				if err := binary.Read(r, binary.LittleEndian, &nsecs); err != nil {
-					return nil, fmt.Errorf("failed to read MTMT nsecs: %w", err)
-				}
-				entry.Mtm = time.Unix(secs, int64(nsecs))
-			case 'S':
-				var secs int64
-				if err := binary.Read(r, binary.LittleEndian, &secs); err != nil {
-					return nil, fmt.Errorf("failed to read MTMS field: %w", err)
-				}
-				entry.Mtm = time.Unix(secs, 0)
-			default:
-				return nil, fmt.Errorf("found unknown MTM field: %s", string(field))
-			}
-		case "BTM": // backup time
-			switch field[3] {
-			case 'T':
-				var secs int64
-				var nsecs int32
-				if err := binary.Read(r, binary.LittleEndian, &secs); err != nil {
-					return nil, fmt.Errorf("failed to read BTMT field: %w", err)
-				}
-				if err := binary.Read(r, binary.LittleEndian, &nsecs); err != nil {
-					return nil, fmt.Errorf("failed to read BTMT nsecs: %w", err)
-				}
-				entry.Btm = time.Unix(secs, int64(nsecs))
-			case 'S':
-				var secs int64
-				if err := binary.Read(r, binary.LittleEndian, &secs); err != nil {
-					return nil, fmt.Errorf("failed to read BTMS field: %w", err)
-				}
-				entry.Btm = time.Unix(secs, 0)
-			default:
-				return nil, fmt.Errorf("found unknown BTM field: %s", string(field))
-			}
-		case "CTM": // creation time
-			switch field[3] {
-			case 'T':
-				var secs int64
-				var nsecs int32
-				if err := binary.Read(r, binary.LittleEndian, &secs); err != nil {
-					return nil, fmt.Errorf("failed to read CTMT field: %w", err)
-				}
-				if err := binary.Read(r, binary.LittleEndian, &nsecs); err != nil {
-					return nil, fmt.Errorf("failed to read CTMT nsecs: %w", err)
-				}
-				entry.Ctm = time.Unix(secs, int64(nsecs))
-			case 'S':
-				var secs int64
-				if err := binary.Read(r, binary.LittleEndian, &secs); err != nil {
-					return nil, fmt.Errorf("failed to read CTMS field: %w", err)
-				}
-				entry.Ctm = time.Unix(secs, 0)
-			default:
-				return nil, fmt.Errorf("found unknown CTM field: %s", string(field))
-			}
-		case "DAT": // file contents
-			switch field[3] {
-			case 'C':
-				var dat uint64
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read DATC field: %w", err)
-				}
-				entry.Size = dat
-			case 'B':
-				var dat uint32
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read DATB field: %w", err)
-				}
-				entry.Size = uint64(dat)
-			case 'A':
-				var dat uint16
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read DATA field: %w", err)
-				}
-				entry.Size = uint64(dat)
-			default:
-				return nil, fmt.Errorf("found unknown DAT field: %s", string(field))
-			}
-		case "XAT": // extended attributes
-			switch field[3] {
-			case 'B':
-				if err := binary.Read(r, binary.LittleEndian, &entry.Xat); err != nil {
-					return nil, fmt.Errorf("failed to read XATB field: %w", err)
-				}
-			case 'A':
-				var dat uint16
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read XATA field: %w", err)
-				}
-				entry.Xat = uint32(dat)
-			default:
-				return nil, fmt.Errorf("found unknown XAT field: %s", string(field))
-			}
-		case "IDX": // entry index in input archive
-			switch field[3] {
-			case '8':
-				if err := binary.Read(r, binary.LittleEndian, &entry.ESize); err != nil {
-					return nil, fmt.Errorf("failed to read IDX8 field: %w", err)
-				}
-			case '4':
-				var dat uint32
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read IDX4 field: %w", err)
-				}
-				entry.Index = uint64(dat)
-			case '2':
-				var dat uint16
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read IDX2 field: %w", err)
-				}
-				entry.Index = uint64(dat)
-			case '1':
-				var dat byte
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read IDX1 field: %w", err)
-				}
-				entry.Index = uint64(dat)
-			default:
-				return nil, fmt.Errorf("found unknown IDX field: %s", string(field))
-			}
-		case "IDZ": // entry size in input archive
-			switch field[3] {
-			case '8':
-				if err := binary.Read(r, binary.LittleEndian, &entry.ESize); err != nil {
-					return nil, fmt.Errorf("failed to read IDZ8 field: %w", err)
-				}
-			case '4':
-				var dat uint32
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read IDZ4 field: %w", err)
-				}
-				entry.ESize = uint64(dat)
-			case '2':
-				var dat uint16
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read IDZ2 field: %w", err)
-				}
-				entry.ESize = uint64(dat)
-			case '1':
-				var dat byte
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read IDZ1 field: %w", err)
-				}
-				entry.ESize = uint64(dat)
-			default:
-				return nil, fmt.Errorf("found unknown IDZ field: %s", string(field))
-			}
-		case "SIZ": // file data size
-			switch field[3] {
-			case '8':
-				var dat uint64
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read SIZ8 field: %w", err)
-				}
-				entry.Size = dat
-			case '4':
-				var dat uint32
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read SIZ4 field: %w", err)
-				}
-				entry.Size = uint64(dat)
-			case '2':
-				var dat uint16
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read SIZ2 field: %w", err)
-				}
-				entry.Size = uint64(dat)
-			case '1':
-				var dat byte
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read SIZ1 field: %w", err)
-				}
-				entry.Size = uint64(dat)
-			default:
-				return nil, fmt.Errorf("found unknown SIZ field: %s", string(field))
-			}
-		case "AFR":
-			switch field[3] {
-			case '4':
-				if err := binary.Read(r, binary.LittleEndian, &entry.Afr); err != nil {
-					return nil, fmt.Errorf("failed to read AFR4 field: %w", err)
-				}
-			case '2':
-				var dat uint16
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read AFR2 field: %w", err)
-				}
-				entry.Afr = uint32(dat)
-			case '1':
-				var dat byte
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read AFR1 field: %w", err)
-				}
-				entry.Afr = uint32(dat)
-			default:
-				return nil, fmt.Errorf("found unknown AFR field: %s", string(field))
-			}
-		case "AFT":
-			switch field[3] {
-			case '4':
-				if err := binary.Read(r, binary.LittleEndian, &entry.Aft); err != nil {
-					return nil, fmt.Errorf("failed to read AFT4 field: %w", err)
-				}
-			case '2':
-				var dat uint16
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read AFT2 field: %w", err)
-				}
-				entry.Aft = uint32(dat)
-			case '1':
-				var dat byte
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read AFT1 field: %w", err)
-				}
-				entry.Aft = uint32(dat)
-			default:
-				return nil, fmt.Errorf("found unknown AFR field: %s", string(field))
-			}
-		case "HLC":
-			switch field[3] {
-			case '4':
-				if err := binary.Read(r, binary.LittleEndian, &entry.Hlc); err != nil {
-					return nil, fmt.Errorf("failed to read HLC4 field: %w", err)
-				}
-			case '2':
-				var dat uint16
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read HLC2 field: %w", err)
-				}
-				entry.Hlc = uint32(dat)
-			case '1':
-				var dat byte
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read HLC1 field: %w", err)
-				}
-				entry.Hlc = uint32(dat)
-			default:
-				return nil, fmt.Errorf("found unknown AFR field: %s", string(field))
-			}
-		case "HLO":
-			switch field[3] {
-			case '4':
-				if err := binary.Read(r, binary.LittleEndian, &entry.Hlo); err != nil {
-					return nil, fmt.Errorf("failed to read HLO4 field: %w", err)
-				}
-			case '2':
-				var dat uint16
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read HLO2 field: %w", err)
-				}
-				entry.Hlo = uint32(dat)
-			case '1':
-				var dat byte
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read HLO1 field: %w", err)
-				}
-				entry.Hlo = uint32(dat)
-			default:
-				return nil, fmt.Errorf("found unknown AFR field: %s", string(field))
-			}
-		case "FLI":
-			switch field[3] {
-			case '4':
-				if err := binary.Read(r, binary.LittleEndian, &entry.Fli); err != nil {
-					return nil, fmt.Errorf("failed to read FLI4 field: %w", err)
-				}
-			default:
-				return nil, fmt.Errorf("found unknown FLI field: %s", string(field))
-			}
-		case "YOP": // patch
-			switch field[3] {
-			case '1':
-				var ptype byte
-				if ptype, err = r.ReadByte(); err != nil {
-					return nil, fmt.Errorf("failed to read YOP1 field: %w", err)
-				}
-				entry.Yop = yopType(ptype)
-			default:
-				return nil, fmt.Errorf("found unknown YOP field: %s", string(field))
-			}
-		case "YEC": // file data error correcting codes size
-			switch field[3] {
-			case 'B':
-				if err := binary.Read(r, binary.LittleEndian, &entry.Yec); err != nil {
-					return nil, fmt.Errorf("failed to read YECB field: %w", err)
-				}
-			case 'A':
-				var dat uint16
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read YECA field: %w", err)
-				}
-				entry.Yec = uint32(dat)
-			default:
-				return nil, fmt.Errorf("found unknown YEC field: %s", string(field))
-			}
-		case "SH2": // SHA2-256 digest
-			switch field[3] {
-			case 'H':
-				if err := binary.Read(r, binary.LittleEndian, &entry.Sh2); err != nil {
-					return nil, fmt.Errorf("failed to read SH2H field: %w", err)
-				}
-			default:
-				return nil, fmt.Errorf("found unknown SH2 field: %s", string(field))
-			}
-		case "LBL": // label
-			switch field[3] {
-			case 'P':
-				var dat uint16
-				if err := binary.Read(r, binary.LittleEndian, &dat); err != nil {
-					return nil, fmt.Errorf("failed to read LBLP field: %w", err)
-				}
-				label := make([]byte, dat)
-				if err := binary.Read(r, binary.LittleEndian, &label); err != nil {
-					return nil, fmt.Errorf("failed to read LBLP label: %w", err)
-				}
-				entry.Label = string(label)
-			default:
-				return nil, fmt.Errorf("found unknown LBL field: %s", string(field))
-			}
-		default:
-			return nil, fmt.Errorf("found unknown YAA header field: %s", string(field))
+		if err := entry.decodeField(r, string(field[:])); err != nil {
+			return nil, err
 		}
 	}
+}
 
-	return entry, nil
+func (e *Entry) decodeField(r *bytes.Reader, field string) (err error) {
+	name := field[:3]
+	if f, ok := uintFields[name]; ok {
+		return e.decodeUint(r, field, f)
+	}
+	switch name {
+	case "PAT": // entry path (always included for filesystem objects)
+		e.Path, err = decodeString(r, field, "path")
+	case "LNK": // link path (always included for symbolic links)
+		e.Link, err = decodeString(r, field, "path")
+	case "LBL":
+		e.Label, err = decodeString(r, field, "label")
+	case "MTM":
+		e.Mtm, err = decodeTime(r, field)
+	case "BTM":
+		e.Btm, err = decodeTime(r, field)
+	case "CTM":
+		e.Ctm, err = decodeTime(r, field)
+	default:
+		return e.decodeOther(r, field)
+	}
+	return err
+}
+
+func (e *Entry) decodeOther(r *bytes.Reader, field string) error {
+	switch field[:3] {
+	case "SH2": // SHA2-256 digest
+		if field[3] != 'H' {
+			return errUnknownField(field)
+		}
+		if _, err := io.ReadFull(r, e.Sh2[:]); err != nil {
+			return fmt.Errorf("failed to read %s field: %w", field, err)
+		}
+		return nil
+	case "DEV": // device id (always included for block/character devices)
+		return fmt.Errorf("found unsupported DEV field: %s", field)
+	default:
+		return fmt.Errorf("found unknown YAA header field: %s", field)
+	}
+}
+
+func (e *Entry) decodeUint(r *bytes.Reader, field string, f uintField) error {
+	if strings.IndexByte(f.codes, field[3]) < 0 {
+		return errUnknownField(field)
+	}
+	var buf [8]byte
+	if _, err := io.ReadFull(r, buf[:uintWidths[field[3]]]); err != nil {
+		return fmt.Errorf("failed to read %s field: %w", field, err)
+	}
+	f.set(e, binary.LittleEndian.Uint64(buf[:]))
+	return nil
+}
+
+func decodeString(r *bytes.Reader, field, what string) (string, error) {
+	if field[3] != 'P' {
+		return "", errUnknownField(field)
+	}
+	var size uint16
+	if err := binary.Read(r, binary.LittleEndian, &size); err != nil {
+		return "", fmt.Errorf("failed to read %s field: %w", field, err)
+	}
+	data := make([]byte, size)
+	if _, err := io.ReadFull(r, data); err != nil {
+		return "", fmt.Errorf("failed to read %s %s: %w", field, what, err)
+	}
+	return string(data), nil
+}
+
+func decodeTime(r *bytes.Reader, field string) (time.Time, error) {
+	if field[3] != 'T' && field[3] != 'S' {
+		return time.Time{}, errUnknownField(field)
+	}
+	var secs int64
+	var nsecs int32
+	if err := binary.Read(r, binary.LittleEndian, &secs); err != nil {
+		return time.Time{}, fmt.Errorf("failed to read %s field: %w", field, err)
+	}
+	if field[3] == 'T' {
+		if err := binary.Read(r, binary.LittleEndian, &nsecs); err != nil {
+			return time.Time{}, fmt.Errorf("failed to read %s nsecs: %w", field, err)
+		}
+	}
+	return time.Unix(secs, int64(nsecs)), nil
+}
+
+func errUnknownField(field string) error {
+	return fmt.Errorf("found unknown %s field: %s", field[:3], field)
 }
 
 type YAA struct {

@@ -3,11 +3,14 @@ package db
 import (
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/blacktop/ipsw/internal/model"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+	"gorm.io/gorm/schema"
 )
 
 // Sqlite is a database that stores data in a sqlite database.
@@ -30,39 +33,34 @@ func NewSqlite(path string, batchSize int) (Database, error) {
 	}, nil
 }
 
-// Connect connects to the database.
-func (s *Sqlite) Connect() (err error) {
-	s.db, err = gorm.Open(sqlite.Open(s.URL), &gorm.Config{
-		CreateBatchSize:        s.BatchSize,
-		SkipDefaultTransaction: true,
-		TranslateError:         true,
-		Logger:                 logger.Default.LogMode(logger.Silent),
-	})
-	if err != nil {
-		return fmt.Errorf("failed to connect sqlite database: %w", err)
+// OpenSqliteForReading connects to the Sqlite database at path without migrating
+// or compacting it, which would rewrite the whole file. Only a missing database,
+// or one from an older version of the schema, is first brought up to date as
+// [Sqlite.Connect] does.
+func OpenSqliteForReading(path string) (Database, error) {
+	if path == "" {
+		return nil, fmt.Errorf("'path' is required")
 	}
-
-	// Apply sql.js-httpvfs optimizations for better performance with HTTP_RANGE requests
-	// These settings optimize the database for use with sql.js-httpvfs web interface.
-	// See: https://github.com/phiresky/sql.js-httpvfs for more details on these optimizations
-	if sqlDB, err := s.db.DB(); err == nil {
-		// Set page size to 1024 bytes - optimal for HTTP_RANGE requests
-		if _, err := sqlDB.Exec("PRAGMA page_size = 1024"); err != nil {
-			return fmt.Errorf("failed to set page_size pragma: %w", err)
-		}
-
-		// Use DELETE journal mode - more compatible with HTTP_RANGE than WAL
-		if _, err := sqlDB.Exec("PRAGMA journal_mode = DELETE"); err != nil {
-			return fmt.Errorf("failed to set journal_mode pragma: %w", err)
-		}
-
-		// Additional optimization: synchronous=NORMAL for better performance while maintaining data integrity
-		if _, err := sqlDB.Exec("PRAGMA synchronous = NORMAL"); err != nil {
-			return fmt.Errorf("failed to set synchronous pragma: %w", err)
-		}
+	s := &Sqlite{URL: path}
+	if err := s.open(); err != nil {
+		return nil, err
 	}
+	current, err := s.hasCurrentSchema()
+	if err == nil && current {
+		return s, nil
+	}
+	if err := errors.Join(err, s.Close()); err != nil {
+		return nil, fmt.Errorf("failed to read sqlite database schema: %w", err)
+	}
+	if err := s.Connect(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
 
-	if err := s.db.AutoMigrate(
+// sqliteModels returns the models that have a table in the database.
+func sqliteModels() []any {
+	return []any{
 		&model.Ipsw{},
 		&model.Device{},
 		&model.Kernelcache{},
@@ -72,7 +70,20 @@ func (s *Sqlite) Connect() (err error) {
 		&model.EntitlementKey{},
 		&model.EntitlementValue{},
 		&model.Entitlement{},
-	); err != nil {
+		&model.Path{},
+		&model.Name{},
+	}
+}
+
+// Connect connects to the database, migrates its schema and compacts it.
+func (s *Sqlite) Connect() error {
+	if err := s.open(); err != nil {
+		return err
+	}
+	if err := s.optimize(); err != nil {
+		return err
+	}
+	if err := s.db.AutoMigrate(sqliteModels()...); err != nil {
 		return err
 	}
 
@@ -86,6 +97,97 @@ func (s *Sqlite) Connect() (err error) {
 	}
 
 	return nil
+}
+
+func (s *Sqlite) open() (err error) {
+	s.db, err = gorm.Open(sqlite.Open(s.URL), &gorm.Config{
+		CreateBatchSize:        s.BatchSize,
+		SkipDefaultTransaction: true,
+		TranslateError:         true,
+		Logger:                 logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to connect sqlite database: %w", err)
+	}
+	return nil
+}
+
+// optimize applies sql.js-httpvfs optimizations for better performance with HTTP_RANGE requests
+// These settings optimize the database for use with sql.js-httpvfs web interface.
+// See: https://github.com/phiresky/sql.js-httpvfs for more details on these optimizations
+func (s *Sqlite) optimize() error {
+	sqlDB, err := s.db.DB()
+	if err != nil {
+		return nil
+	}
+
+	// Set page size to 1024 bytes - optimal for HTTP_RANGE requests
+	if _, err := sqlDB.Exec("PRAGMA page_size = 1024"); err != nil {
+		return fmt.Errorf("failed to set page_size pragma: %w", err)
+	}
+
+	// Use DELETE journal mode - more compatible with HTTP_RANGE than WAL
+	if _, err := sqlDB.Exec("PRAGMA journal_mode = DELETE"); err != nil {
+		return fmt.Errorf("failed to set journal_mode pragma: %w", err)
+	}
+
+	// Additional optimization: synchronous=NORMAL for better performance while
+	// maintaining data integrity
+	if _, err := sqlDB.Exec("PRAGMA synchronous = NORMAL"); err != nil {
+		return fmt.Errorf("failed to set synchronous pragma: %w", err)
+	}
+	return nil
+}
+
+// hasCurrentSchema reports whether the database has every table, column and
+// index of the models, so that migrating it would add nothing.
+func (s *Sqlite) hasCurrentSchema() (bool, error) {
+	for _, value := range sqliteModels() {
+		stmt := &gorm.Statement{DB: s.db}
+		if err := stmt.Parse(value); err != nil {
+			return false, err
+		}
+		if current, err := s.hasTable(stmt.Schema); err != nil || !current {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (s *Sqlite) hasTable(table *schema.Schema) (bool, error) {
+	if complete, err := s.hasColumns(table); err != nil || !complete {
+		return false, err
+	}
+	migrator := s.db.Migrator()
+	for _, index := range table.ParseIndexes() {
+		if !migrator.HasIndex(table.Table, index.Name) {
+			return false, nil
+		}
+	}
+	for _, relation := range table.Relationships.Many2Many {
+		if complete, err := s.hasColumns(relation.JoinTable); err != nil || !complete {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// hasColumns reports whether the table exists with every column of its schema.
+// The driver's HasColumn matches the table's SQL text, so it also accepts a
+// longer column name that ends in the wanted one.
+func (s *Sqlite) hasColumns(table *schema.Schema) (bool, error) {
+	var columns []string
+	query := s.db.Raw("SELECT name FROM pragma_table_info(?)", table.Table)
+	if err := query.Scan(&columns).Error; err != nil {
+		return false, fmt.Errorf("failed to read columns of table %s: %w", table.Table, err)
+	}
+	for _, want := range table.DBNames {
+		isWanted := func(column string) bool { return strings.EqualFold(column, want) }
+		if !slices.ContainsFunc(columns, isWanted) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // Create creates a new entry in the database.

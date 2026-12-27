@@ -147,12 +147,9 @@ func CreatePostgreSQLDatabase(host, port, user, password, database, sslMode, poo
 // SearchSQLiteEntitlements searches the SQLite database for entitlements
 func SearchSQLiteEntitlements(dbPath, keyPattern, valuePattern, filePattern, versionFilter string, fileOnly bool, limit int) error {
 	// Create database connection
-	dbConn, err := db.NewSqlite(dbPath, 1000)
+	dbConn, err := db.OpenSqliteForReading(dbPath)
 	if err != nil {
-		return fmt.Errorf("failed to create SQLite database: %v", err)
-	}
-	if err := dbConn.Connect(); err != nil {
-		return fmt.Errorf("failed to connect to SQLite database: %v", err)
+		return fmt.Errorf("failed to open SQLite database: %v", err)
 	}
 	defer dbConn.Close()
 
@@ -250,12 +247,9 @@ func searchEntitlements(dbConn db.Database, keyPattern, valuePattern, filePatter
 
 // ShowSQLiteStatistics displays SQLite database statistics
 func ShowSQLiteStatistics(dbPath string) error {
-	dbConn, err := db.NewSqlite(dbPath, 1000)
+	dbConn, err := db.OpenSqliteForReading(dbPath)
 	if err != nil {
-		return fmt.Errorf("failed to create SQLite database: %v", err)
-	}
-	if err := dbConn.Connect(); err != nil {
-		return fmt.Errorf("failed to connect to SQLite database: %v", err)
+		return fmt.Errorf("failed to open SQLite database: %v", err)
 	}
 	defer dbConn.Close()
 

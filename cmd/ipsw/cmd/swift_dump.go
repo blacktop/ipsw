@@ -167,7 +167,7 @@ func runSwiftDumpDiff(args []string, oldPath string, conf *mcmd.SwiftConfig) err
 
 func runSwiftDumpImages(images []*dyld.CacheImage, all bool, dump func(*dyld.CacheImage) error) error {
 	var errs []error
-	for _, image := range images {
+	for _, image := range dyld.FreeEach(images) {
 		if err := dump(image); err != nil {
 			if errors.Is(err, mcmd.ErrNoSwift) {
 				if !all {

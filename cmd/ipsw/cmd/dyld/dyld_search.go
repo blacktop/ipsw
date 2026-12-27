@@ -48,12 +48,6 @@ type mteResult struct {
 	Addr  uint64
 }
 
-// scanJob represents a single image scan task
-type scanJob struct {
-	index int
-	image *dyld.CacheImage
-}
-
 // scanWorkerResult holds the result from a worker with its original index
 type scanWorkerResult struct {
 	index  int
@@ -72,7 +66,6 @@ type mteScanModel struct {
 
 type scanProgressMsg struct {
 	current int
-	image   string
 	result  *mteResult
 }
 
@@ -180,204 +173,125 @@ func (m mteScanModel) View() tea.View {
 	return tea.NewView(s.String())
 }
 
+// scanImageMTE reports the first MTE instruction of an image, or nil when it has
+// none, and frees the image.
+func scanImageMTE(image *dyld.CacheImage) (*mteResult, error) {
+	defer image.Free()
+	m, err := image.GetMacho()
+	if err != nil {
+		return nil, err
+	}
+	found, addr := utils.HasMTEInstructions(m)
+	if !found {
+		return nil, nil
+	}
+	return &mteResult{Image: filepath.Base(image.Name), Addr: addr}, nil
+}
+
+// scanImagesMTE scans the images with the given number of workers and calls
+// scanned from them as each image is done.
+func scanImagesMTE(
+	images []*dyld.CacheImage, workers int, scanned func(scanWorkerResult, error),
+) {
+	jobs := make(chan int, len(images))
+	for idx := range images {
+		jobs <- idx
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for idx := range jobs {
+				result, err := scanImageMTE(images[idx])
+				scanned(scanWorkerResult{index: idx, result: result}, err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
 // runMTEScan performs MTE scanning with a progress bar and displays results in a table
 func runMTEScan(f *dyld.File) error {
 	// Check if we have a TTY - if not, use simple output
 	_, err := os.OpenFile("/dev/tty", os.O_RDONLY, 0)
-	useTUI := err == nil && os.Getenv("CI") == ""
-
-	if !useTUI {
-		// Simple text output without TUI with parallel scanning
-		fmt.Println("🔍 Scanning dyld_shared_cache for MTE Instructions (IRG, STG, ST2G)")
-		fmt.Println()
-
-		// Setup worker pool
-		numWorkers := runtime.NumCPU()
-		jobs := make(chan scanJob, len(f.Images))
-		resultsChan := make(chan scanWorkerResult, len(f.Images))
-
-		var completed atomic.Int32
-		var wg sync.WaitGroup
-
-		// Start workers using Go 1.25's WaitGroup.Go
-		for range numWorkers {
-			wg.Go(func() {
-				for job := range jobs {
-					m, err := job.image.GetMacho()
-					if err != nil {
-						completed.Add(1)
-						continue
-					}
-
-					hasMTE, addr := utils.HasMTEInstructions(m)
-					var result *mteResult
-					if hasMTE {
-						result = &mteResult{
-							Image: filepath.Base(job.image.Name),
-							Addr:  addr,
-						}
-					}
-
-					resultsChan <- scanWorkerResult{
-						index:  job.index,
-						result: result,
-					}
-
-					// Progress reporting
-					count := completed.Add(1)
-					if count%100 == 0 {
-						fmt.Printf("Scanned: %d/%d images\n", count, len(f.Images))
-					}
-				}
-			})
-		}
-
-		// Send jobs
-		for i, img := range f.Images {
-			jobs <- scanJob{index: i, image: img}
-		}
-		close(jobs)
-
-		// Collect results in background
-		allResults := make([]scanWorkerResult, 0, len(f.Images))
-		done := make(chan struct{})
-		go func() {
-			for result := range resultsChan {
-				allResults = append(allResults, result)
-			}
-			close(done)
-		}()
-
-		// Wait for workers and close results
-		wg.Wait()
-		close(resultsChan)
-		<-done
-
-		// Sort by original index and filter non-nil results
-		slices.SortFunc(allResults, func(a, b scanWorkerResult) int {
-			return a.index - b.index
-		})
-
-		var results []mteResult
-		for _, wr := range allResults {
-			if wr.result != nil {
-				results = append(results, *wr.result)
-			}
-		}
-
-		fmt.Println()
-		percentage := float64(len(results)) / float64(len(f.Images)) * 100
-		fmt.Printf("✨ STATISTICS: %d/%d = %.2f%% MTE-enabled\n\n", len(results), len(f.Images), percentage)
-
-		if len(results) > 0 {
-			fmt.Printf("%-60s %s\n", "IMAGE", "ADDRESS")
-			fmt.Println(strings.Repeat("-", 80))
-			for _, r := range results {
-				fmt.Printf("%-60s %#x\n", r.Image, r.Addr)
-			}
-		} else {
-			fmt.Println("No MTE-enabled images found")
-		}
-
-		return nil
+	if err == nil && os.Getenv("CI") == "" {
+		return runMTEScanTUI(f.Images)
 	}
+	printMTEScan(f.Images)
+	return nil
+}
 
-	// We have a TTY - use Bubble Tea TUI with parallel scanning
-	prog := progress.New(
-		progress.WithDefaultBlend(),
-		progress.WithWidth(60),
-	)
+// printMTEScan scans the images and prints the results as plain text.
+func printMTEScan(images []*dyld.CacheImage) {
+	fmt.Println("🔍 Scanning dyld_shared_cache for MTE Instructions (IRG, STG, ST2G)")
+	fmt.Println()
 
-	model := mteScanModel{
-		progress: prog,
-		total:    len(f.Images),
-		results:  []mteResult{},
+	found := make([]*mteResult, len(images))
+	var completed atomic.Int32
+	scanImagesMTE(images, runtime.NumCPU(), func(r scanWorkerResult, err error) {
+		found[r.index] = r.result
+		if count := completed.Add(1); err == nil && count%100 == 0 {
+			fmt.Printf("Scanned: %d/%d images\n", count, len(images))
+		}
+	})
+	results := slices.DeleteFunc(found, func(r *mteResult) bool { return r == nil })
+
+	fmt.Println()
+	percentage := float64(len(results)) / float64(len(images)) * 100
+	fmt.Printf("✨ STATISTICS: %d/%d = %.2f%% MTE-enabled\n\n",
+		len(results), len(images), percentage)
+
+	if len(results) == 0 {
+		fmt.Println("No MTE-enabled images found")
+		return
 	}
+	fmt.Printf("%-60s %s\n", "IMAGE", "ADDRESS")
+	fmt.Println(strings.Repeat("-", 80))
+	for _, r := range results {
+		fmt.Printf("%-60s %#x\n", r.Image, r.Addr)
+	}
+}
 
-	p := tea.NewProgram(model)
+// runMTEScanTUI scans the images behind a progress bar.
+func runMTEScanTUI(images []*dyld.CacheImage) error {
+	p := tea.NewProgram(mteScanModel{
+		progress: progress.New(
+			progress.WithDefaultBlend(),
+			progress.WithWidth(60),
+		),
+		total:   len(images),
+		results: []mteResult{},
+	})
 
-	// Start parallel scanning with workers
 	go func() {
 		// Use fewer workers to leave CPU for UI rendering
-		numWorkers := max(1, runtime.NumCPU()/2)
-
-		jobs := make(chan scanJob, len(f.Images))
-		resultsChan := make(chan scanWorkerResult, numWorkers*2)
-
-		var wg sync.WaitGroup
-
-		// Start workers using Go 1.25's WaitGroup.Go
-		for range numWorkers {
-			wg.Go(func() {
-				for job := range jobs {
-					m, err := job.image.GetMacho()
-					var result *mteResult
-
-					if err == nil {
-						hasMTE, addr := utils.HasMTEInstructions(m)
-						if hasMTE {
-							result = &mteResult{
-								Image: filepath.Base(job.image.Name),
-								Addr:  addr,
-							}
-						}
-					}
-
-					// Send result immediately
-					resultsChan <- scanWorkerResult{
-						index:  job.index,
-						result: result,
-					}
-				}
-			})
-		}
-
-		// Result aggregator - collects and sends to UI in real-time
-		go func() {
-			allResults := make([]scanWorkerResult, 0, len(f.Images))
-			nextToSend := 0
-
-			for result := range resultsChan {
-				allResults = append(allResults, result)
-
-				// Sort to maintain order
-				slices.SortFunc(allResults, func(a, b scanWorkerResult) int {
-					return a.index - b.index
-				})
-
-				// Send any consecutive results that are ready
-				for nextToSend < len(allResults) && allResults[nextToSend].index == nextToSend {
-					wr := allResults[nextToSend]
-					p.Send(scanProgressMsg{
-						current: nextToSend + 1,
-						image:   "",
-						result:  wr.result,
-					})
-					nextToSend++
-				}
-			}
-
-			// Signal completion
-			p.Send(scanCompleteMsg{})
-		}()
-
-		// Send jobs
-		for i, img := range f.Images {
-			jobs <- scanJob{index: i, image: img}
-		}
-		close(jobs)
-
-		// Wait for workers then close results
-		wg.Wait()
-		close(resultsChan)
+		workers := max(1, runtime.NumCPU()/2)
+		results := make(chan scanWorkerResult, workers*2)
+		go sendMTEProgress(p, results)
+		scanImagesMTE(images, workers, func(r scanWorkerResult, _ error) { results <- r })
+		close(results)
 	}()
 
-	// Run the program
 	if _, err := p.Run(); err != nil {
 		return fmt.Errorf("error running MTE scanner: %w", err)
 	}
-
 	return nil
+}
+
+// sendMTEProgress passes results on to the UI in image order.
+func sendMTEProgress(p *tea.Program, results <-chan scanWorkerResult) {
+	pending := make(map[int]*mteResult) // results of images after next
+	next := 0
+	for r := range results {
+		pending[r.index] = r.result
+		for result, ok := pending[next]; ok; result, ok = pending[next] {
+			delete(pending, next)
+			next++
+			p.Send(scanProgressMsg{current: next, result: result})
+		}
+	}
+	p.Send(scanCompleteMsg{})
 }
 
 func init() {
@@ -451,7 +365,7 @@ var dyldSearchCmd = &cobra.Command{
 		// Standard search for other criteria
 		var m *macho.File
 
-		for _, img := range f.Images {
+		for _, img := range dyld.FreeEach(f.Images) {
 			if loadCmdReStr != "" {
 				// Need full macho for load commands
 				m, err = img.GetMacho()

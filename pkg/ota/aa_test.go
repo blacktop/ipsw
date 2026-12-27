@@ -4,9 +4,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path"
@@ -17,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/blacktop/go-plist"
+	"github.com/blacktop/ipsw/pkg/ota/pbzx"
 	"github.com/blacktop/ipsw/pkg/ota/ridiff"
 	"github.com/blacktop/ipsw/pkg/ota/types"
 )
@@ -1818,5 +1822,147 @@ func TestExtractStagedAppsKeepsLinkInside(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+func openMember(t *testing.T, archive []byte, decomp bool) fs.File {
+	t.Helper()
+	a, err := NewOTA(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := a.Open("member", decomp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// A member's bytes must come from the OTA as they are read: a copy made by
+// Open would hold a whole disk image in memory.
+func TestOpenReadsMemberInPlace(t *testing.T) {
+	archive := appleArchive([]archiveMember{{"member", []byte("before")}})
+	f := openMember(t, archive, false)
+	copy(archive[bytes.Index(archive, []byte("before")):], "after!")
+	got, err := io.ReadAll(f)
+	if err := errors.Join(err, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "after!" {
+		t.Errorf("member = %q, want the bytes now in the OTA", got)
+	}
+}
+
+func memberArchives(t *testing.T, data []byte) map[string][]byte {
+	t.Helper()
+	member := archiveMember{"member", data}
+	return map[string][]byte{
+		"zip": zipMembers(t, zip.Store, member),
+		"aa":  appleArchive([]archiveMember{member}),
+	}
+}
+
+func TestOpenMemberContents(t *testing.T) {
+	plain := bytes.Repeat([]byte("synthetic "), 500)
+	packed := pbzxStream(t, plain, true)
+	for _, tc := range []struct {
+		name       string
+		data, want []byte
+		decomp     bool
+	}{
+		{"empty", nil, nil, true},
+		{"short", []byte("pb"), []byte("pb"), true},
+		{"plain", plain, plain, true},
+		{"stored", packed, packed, false},
+		{"decoded", packed, plain, true},
+	} {
+		for format, archive := range memberArchives(t, tc.data) {
+			f := openMember(t, archive, tc.decomp)
+			got, err := io.ReadAll(f)
+			if err := errors.Join(err, f.Close()); err != nil {
+				t.Fatalf("%s/%s: %v", format, tc.name, err)
+			}
+			if !bytes.Equal(got, tc.want) {
+				t.Errorf("%s/%s: read %d bytes, want %d", format, tc.name, len(got), len(tc.want))
+			}
+		}
+	}
+}
+
+func TestOpenReportsTruncatedPBZX(t *testing.T) {
+	packed := pbzxStream(t, bytes.Repeat([]byte("synthetic "), 500), true)
+	for format, archive := range memberArchives(t, packed[:len(packed)-8]) {
+		f := openMember(t, archive, true)
+		if _, err := io.ReadAll(f); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("%s: error = %v, want io.ErrUnexpectedEOF", format, err)
+		}
+		mustDo(t, f.Close())
+	}
+}
+
+// An archive can end inside a member and still end a PBZX stream between blocks.
+func TestOpenRefusesMemberPastArchiveEnd(t *testing.T) {
+	for name, data := range map[string][]byte{
+		"raw":  []byte("sixteen bytes ok"),
+		"pbzx": pbzxStream(t, []byte("synthetic"), false),
+	} {
+		archive := appleArchive([]archiveMember{{"member", data}})
+		for _, missing := range []int{1, 4, len(data)} {
+			cut := archive[:len(archive)-missing]
+			a, err := NewOTA(bytes.NewReader(cut), int64(len(cut)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, decomp := range []bool{false, true} {
+				f, err := a.Open("member", decomp)
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Errorf("%s short by %d: Open(%t) = %v, want io.ErrUnexpectedEOF",
+						name, missing, decomp, err)
+				}
+				if err == nil {
+					mustDo(t, f.Close())
+				}
+			}
+		}
+	}
+}
+
+// Closing early must stop the decoder before the caller closes the OTA.
+func TestClosePBZXBeforeEnd(t *testing.T) {
+	packed := pbzxStream(t, bytes.Repeat([]byte("synthetic "), 500), true)
+	for _, archive := range memberArchives(t, packed) {
+		f := openMember(t, archive, true)
+		if _, err := io.ReadFull(f, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		mustDo(t, f.Close())
+		if _, err := f.Read(make([]byte, 1)); !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("read after close = %v, want io.ErrClosedPipe", err)
+		}
+	}
+}
+
+// A registered decoder takes only a source that it can seek and that has a size.
+func TestOpenPBZXUsesRegisteredDecoder(t *testing.T) {
+	previous := pbzx.RegisteredDecoder()
+	t.Cleanup(func() { pbzx.RegisterDecoder(previous) })
+	pbzx.RegisterDecoder(func(_ context.Context, src io.Reader, dst io.Writer, _ int) error {
+		if _, ok := src.(interface {
+			io.ReadSeeker
+			Size() int64
+		}); !ok {
+			return pbzx.ErrUnsupported
+		}
+		_, err := io.WriteString(dst, "registered")
+		return err
+	})
+	archive := appleArchive([]archiveMember{{"member", pbzxStream(t, []byte("built in"), false)}})
+	f := openMember(t, archive, true)
+	got, err := io.ReadAll(f)
+	if err := errors.Join(err, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "registered" {
+		t.Errorf("member = %q, want the output of the registered decoder", got)
 	}
 }

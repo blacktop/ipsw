@@ -3,13 +3,13 @@ package tbd
 import (
 	"bytes"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 	"text/template"
 
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/types"
-	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/dyld"
 )
 
@@ -96,129 +96,161 @@ type TBD struct {
 
 // NewTBD creates a new tbd object
 func NewTBD(image *dyld.CacheImage, reexports []string, generic bool) (*TBD, error) {
-	var targets []string
-	var currentVersion string
-	var syms []string
-	var objcClasses []string
-	var objcIvars []string
-	var umbrella string
-
 	m, err := image.GetMacho()
 	if err != nil {
 		return nil, err
 	}
 	defer m.Close()
 
-	arch := tbdArch(m.CPU, m.SubCPU)
-
+	var targets []string
 	if generic {
-		// Generic TBD: list all arch+platform combinations that could
-		// link against this dylib.
-		for _, a := range []string{"i386", "x86_64", "x86_64h", "arm64", "arm64e"} {
-			for _, p := range []string{"macos", "maccatalyst"} {
-				targets = append(targets, a+"-"+p)
-			}
-		}
-		for _, a := range []string{"armv7", "armv7s", "arm64", "arm64e"} {
-			targets = append(targets, a+"-ios")
-		}
-		for _, a := range []string{"i386", "x86_64", "arm64"} {
-			targets = append(targets, a+"-ios-simulator")
-		}
-	} else {
-		bvs := m.BuildVersions()
-		if len(bvs) > 0 {
-			for _, bv := range bvs {
-				plat, err := tbdPlatform(bv.Platform)
-				if err != nil {
-					return nil, fmt.Errorf("TBD generation for %s: %w", image.Name, err)
-				}
-				targets = append(targets, arch+"-"+plat)
-			}
-		} else {
-			// No LC_BUILD_VERSION — derive platform from LC_VERSION_MIN_* load commands
-			for _, l := range m.Loads {
-				switch l.(type) {
-				case *macho.VersionMinMacOSX:
-					targets = append(targets, arch+"-macos")
-				case *macho.VersionMiniPhoneOS:
-					targets = append(targets, arch+"-ios")
-				case *macho.VersionMinTvOS:
-					targets = append(targets, arch+"-tvos")
-				case *macho.VersionMinWatchOS:
-					targets = append(targets, arch+"-watchos")
-				}
-			}
-			if len(targets) == 0 {
-				targets = append(targets, arch+"-macos")
-			}
-		}
-		if len(targets) == 0 {
-			return nil, fmt.Errorf("unable to determine TBD targets for %s (cpu=%s, build versions=%v)", image.Name, m.CPU, bvs)
-		}
+		targets = genericTargets()
+	} else if targets, err = imageTargets(image.Name, m); err != nil {
+		return nil, err
 	}
 
 	// get current version
+	var currentVersion string
 	if id := m.DylibID(); id != nil {
 		currentVersion = id.CurrentVersion.String()
 	}
 
-	// get umbrella
-	for _, l := range m.Loads {
-		if s, ok := l.(*macho.SubFramework); ok {
-			umbrella = s.String()
-			break
-		}
+	classes, ivars, err := objcNames(m)
+	if err != nil {
+		return nil, err
 	}
-
-	// get public symbols
-	for _, sym := range m.Symtab.Syms {
-		if sym.Name == "<redacted>" || sym.Value == 0 {
-			continue
-		}
-		if sym.Type.IsExternalSym() {
-			syms = utils.UniqueAppend(syms, sym.Name)
-		}
-	}
-	if exports, err := m.DyldExports(); err == nil {
-		for _, export := range exports {
-			syms = utils.UniqueAppend(syms, export.Name)
-		}
-	}
-	if exports, err := m.GetExports(); err == nil {
-		for _, export := range exports {
-			syms = utils.UniqueAppend(syms, export.Name)
-		}
-	}
-
-	// get objc classes and ivars
-	if m.HasObjC() {
-		classes, err := m.GetObjCClasses()
-		if err != nil {
-			return nil, err
-		}
-		for _, class := range classes {
-			objcClasses = append(objcClasses, class.Name)
-			for _, ivar := range class.Ivars {
-				objcIvars = append(objcIvars, fmt.Sprintf("%s.%s", class.Name, ivar.Name))
-			}
-		}
-	}
-
-	sort.Strings(syms)
-	sort.Strings(objcClasses)
-	sort.Strings(objcIvars)
 
 	return &TBD{
 		Targets:        targets,
 		Path:           image.Name,
 		CurrentVersion: currentVersion,
-		Umbrella:       umbrella,
+		Umbrella:       umbrellaName(m),
 		ReExports:      reexports,
-		Symbols:        syms,
-		ObjcClasses:    objcClasses,
-		ObjcIvars:      objcIvars,
+		Symbols:        publicSymbols(m),
+		ObjcClasses:    classes,
+		ObjcIvars:      ivars,
 	}, nil
+}
+
+// genericTargets lists all arch+platform combinations that could link against
+// a dylib.
+func genericTargets() []string {
+	var targets []string
+	for _, a := range []string{"i386", "x86_64", "x86_64h", "arm64", "arm64e"} {
+		for _, p := range []string{"macos", "maccatalyst"} {
+			targets = append(targets, a+"-"+p)
+		}
+	}
+	for _, a := range []string{"armv7", "armv7s", "arm64", "arm64e"} {
+		targets = append(targets, a+"-ios")
+	}
+	for _, a := range []string{"i386", "x86_64", "arm64"} {
+		targets = append(targets, a+"-ios-simulator")
+	}
+	return targets
+}
+
+// imageTargets lists the targets the image was built for.
+func imageTargets(name string, m *macho.File) ([]string, error) {
+	arch := tbdArch(m.CPU, m.SubCPU)
+	bvs := m.BuildVersions()
+	if len(bvs) == 0 {
+		return versionMinTargets(arch, m), nil
+	}
+	var targets []string
+	for _, bv := range bvs {
+		plat, err := tbdPlatform(bv.Platform)
+		if err != nil {
+			return nil, fmt.Errorf("TBD generation for %s: %w", name, err)
+		}
+		targets = append(targets, arch+"-"+plat)
+	}
+	return targets, nil
+}
+
+// versionMinTargets derives the platform of an image without
+// LC_BUILD_VERSION from its LC_VERSION_MIN_* load commands.
+func versionMinTargets(arch string, m *macho.File) []string {
+	var targets []string
+	for _, l := range m.Loads {
+		switch l.(type) {
+		case *macho.VersionMinMacOSX:
+			targets = append(targets, arch+"-macos")
+		case *macho.VersionMiniPhoneOS:
+			targets = append(targets, arch+"-ios")
+		case *macho.VersionMinTvOS:
+			targets = append(targets, arch+"-tvos")
+		case *macho.VersionMinWatchOS:
+			targets = append(targets, arch+"-watchos")
+		}
+	}
+	if len(targets) == 0 {
+		targets = append(targets, arch+"-macos")
+	}
+	return targets
+}
+
+func umbrellaName(m *macho.File) string {
+	for _, l := range m.Loads {
+		if s, ok := l.(*macho.SubFramework); ok {
+			return s.String()
+		}
+	}
+	return ""
+}
+
+// publicSymbols returns the sorted, unique names of the image's external and
+// exported symbols.
+func publicSymbols(m *macho.File) []string {
+	names := make(map[string]struct{})
+	for _, name := range externalSymbols(m) {
+		names[name] = struct{}{}
+	}
+	if exports, err := m.DyldExports(); err == nil {
+		for _, export := range exports {
+			names[export.Name] = struct{}{}
+		}
+	}
+	if exports, err := m.GetExports(); err == nil {
+		for _, export := range exports {
+			names[export.Name] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(names))
+}
+
+// externalSymbols returns the names of the external symbols the image defines.
+func externalSymbols(m *macho.File) []string {
+	if m.Symtab == nil {
+		return nil
+	}
+	var names []string
+	for _, sym := range m.Symtab.Syms {
+		if sym.Name != "<redacted>" && sym.Value != 0 && sym.Type.IsExternalSym() {
+			names = append(names, sym.Name)
+		}
+	}
+	return names
+}
+
+// objcNames returns the sorted names of the image's ObjC classes and ivars.
+func objcNames(m *macho.File) (classNames, ivarNames []string, err error) {
+	if !m.HasObjC() {
+		return nil, nil, nil
+	}
+	classes, err := m.GetObjCClasses()
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, class := range classes {
+		classNames = append(classNames, class.Name)
+		for _, ivar := range class.Ivars {
+			ivarNames = append(ivarNames, fmt.Sprintf("%s.%s", class.Name, ivar.Name))
+		}
+	}
+	slices.Sort(classNames)
+	slices.Sort(ivarNames)
+	return classNames, ivarNames, nil
 }
 
 // Generate generates a tbd file from a template
