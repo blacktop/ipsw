@@ -3,15 +3,21 @@ package dsc
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"fmt"
-	"io"
+	"math"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/apex/log"
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/pkg/codesign"
+	"github.com/blacktop/go-macho/types"
 	mcmd "github.com/blacktop/ipsw/internal/commands/macho"
 	"github.com/blacktop/ipsw/internal/commands/mount"
 	"github.com/blacktop/ipsw/internal/utils"
@@ -810,9 +816,9 @@ func GetStrings(f *dyld.File, in ...string) ([]String, error) {
 	return strs, nil
 }
 
+// GetStringsRegex returns the C strings, CFStrings and Swift small string literals that match
+// pattern. Matches are grouped by image in cache order. Each scanned image is freed.
 func GetStringsRegex(f *dyld.File, pattern string) ([]String, error) {
-	var strs []String
-
 	if len(pattern) == 0 {
 		return nil, fmt.Errorf("'pattern' cannot be empty")
 	}
@@ -822,91 +828,181 @@ func GetStringsRegex(f *dyld.File, pattern string) ([]String, error) {
 		return nil, fmt.Errorf("invalid regex: %w", err)
 	}
 
-	for _, i := range f.Images {
-		m, err := i.GetMacho()
+	if len(f.Images) > 0 {
+		// Older caches parse the libobjc image to answer this. Do it before the workers start, so
+		// none of them touches an image another one is scanning. GetMacho reports any failure.
+		_, _ = f.GetOptimizations()
+	}
+
+	return scanImages(f.Images, func(img *dyld.CacheImage) ([]String, error) {
+		return stringsInImage(f, img, strRE)
+	})
+}
+
+// maxStringWorkers bounds how many parsed images are held in memory at once.
+const maxStringWorkers = 8
+
+// scanImages runs scan on every image concurrently and joins the results in image order.
+// On failure it stops starting scans and returns the error of the first failing image.
+func scanImages(
+	images []*dyld.CacheImage, scan func(*dyld.CacheImage) ([]String, error),
+) ([]String, error) {
+	results := make([][]String, len(images))
+	errs := make([]error, len(images))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	slots := make(chan struct{}, min(runtime.GOMAXPROCS(0), maxStringWorkers))
+	var wg sync.WaitGroup
+	for idx, img := range images {
+		slots <- struct{}{}
+		// A failing scan cancels before it releases its slot, so check only once a slot is held.
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			results[idx], errs[idx] = scan(img)
+			if errs[idx] != nil {
+				cancel()
+			}
+		})
+	}
+	wg.Wait()
+	// Started scans always finish, so every image before a failing one has been scanned and the
+	// first error by index does not depend on scheduling.
+	for _, err := range errs {
 		if err != nil {
-			return nil, fmt.Errorf("failed to create MachO for image %s: %v", i.Name, err)
-		}
-
-		// cstrings
-		for _, sec := range m.Sections {
-			if sec.Flags.IsCstringLiterals() || sec.Seg == "__TEXT" && sec.Name == "__const" {
-				uuid, off, err := f.GetOffset(sec.Addr)
-				if err != nil {
-					return nil, fmt.Errorf("failed to get offset for %s.%s: %v", sec.Seg, sec.Name, err)
-				}
-				dat, err := f.ReadBytesForUUID(uuid, int64(off), sec.Size)
-				if err != nil {
-					return nil, fmt.Errorf("failed to read cstrings in %s.%s: %v", sec.Seg, sec.Name, err)
-				}
-
-				csr := bytes.NewBuffer(dat)
-
-				for {
-					pos := sec.Addr + uint64(csr.Cap()-csr.Len())
-
-					s, err := csr.ReadString('\x00')
-
-					if err == io.EOF {
-						break
-					}
-
-					if err != nil {
-						return nil, fmt.Errorf("failed to read string: %v", err)
-					}
-
-					s = strings.Trim(s, "\x00")
-
-					if len(s) > 0 {
-						if (sec.Seg == "__TEXT" && sec.Name == "__const") && !utils.IsASCII(s) {
-							continue // skip non-ascii strings when dumping __TEXT.__const
-						}
-						if strRE.MatchString(s) {
-							strs = append(strs, String{
-								Address: pos,
-								Image:   filepath.Base(i.Name),
-								String:  s,
-							})
-						}
-					}
-				}
-			}
-		}
-
-		// objc cfstrings
-		if cfstrs, err := m.GetCFStrings(); err == nil {
-			if len(cfstrs) > 0 {
-				for _, cfstr := range cfstrs {
-					if strRE.MatchString(cfstr.Name) {
-						strs = append(strs, String{
-							Address: cfstr.Address,
-							Image:   filepath.Base(i.Name),
-							String:  cfstr.Name,
-						})
-					}
-				}
-			}
-		}
-
-		// swift small string literals
-		if info, err := m.GetObjCImageInfo(); err == nil {
-			if info != nil && info.HasSwift() {
-				if ss, err := mcmd.FindSwiftStrings(m); err == nil {
-					for addr, s := range ss {
-						if strRE.MatchString(s) {
-							strs = append(strs, String{
-								Address: addr,
-								Image:   filepath.Base(i.Name),
-								String:  s,
-							})
-						}
-					}
-				}
-			}
+			return nil, err
 		}
 	}
 
+	return slices.Concat(results...), nil
+}
+
+// stringsInImage returns the strings in img that match re and frees img.
+func stringsInImage(f *dyld.File, img *dyld.CacheImage, re *regexp.Regexp) ([]String, error) {
+	defer img.Free()
+
+	m, err := img.GetMacho()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create MachO for image %s: %v", img.Name, err)
+	}
+
+	strs, err := sectionStrings(f, m, re)
+	if err != nil {
+		return nil, err
+	}
+	if cfstrs, err := m.GetCFStrings(); err == nil {
+		for _, cfstr := range cfstrs {
+			if re.MatchString(cfstr.Name) {
+				strs = append(strs, String{Address: cfstr.Address, String: cfstr.Name})
+			}
+		}
+	}
+	strs = append(strs, swiftStrings(m, re)...)
+
+	name := filepath.Base(img.Name)
+	for i := range strs {
+		strs[i].Image = name
+	}
+
 	return strs, nil
+}
+
+// sectionStrings returns the matching strings in the C string and __TEXT.__const sections of m.
+func sectionStrings(f *dyld.File, m *macho.File, re *regexp.Regexp) ([]String, error) {
+	var strs []String
+
+	for _, sec := range m.Sections {
+		isTextConst := sec.Seg == "__TEXT" && sec.Name == "__const"
+		if !sec.Flags.IsCstringLiterals() && !isTextConst {
+			continue
+		}
+		uuid, off, err := f.GetOffset(sec.Addr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get offset for %s.%s: %v", sec.Seg, sec.Name, err)
+		}
+		dat, err := readExtent(f, uuid, off, sec.Size)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read cstrings in %s.%s: %v", sec.Seg, sec.Name, err)
+		}
+		strs = append(strs, matchCStrings(dat, sec.Addr, isTextConst, re)...)
+	}
+
+	return strs, nil
+}
+
+// readExtent reads size bytes at offset in the cache file uuid. The size comes from an image
+// header, so it reads the last byte first to prove that the file holds the extent before
+// allocating it.
+func readExtent(f *dyld.File, uuid types.UUID, offset, size uint64) ([]byte, error) {
+	if offset > math.MaxInt64 || size > math.MaxInt64-offset {
+		return nil, fmt.Errorf("size %#x at offset %#x exceeds the file offset range", size, offset)
+	}
+	if size > 0 {
+		if _, err := f.ReadBytesForUUID(uuid, int64(offset+size-1), 1); err != nil {
+			return nil, fmt.Errorf("size %#x at offset %#x exceeds the file: %w", size, offset, err)
+		}
+	}
+	return f.ReadBytesForUUID(uuid, int64(offset), size)
+}
+
+// matchCStrings returns the non-empty NUL-terminated strings in data that match re, where data
+// starts at address base. Trailing bytes without a terminator are ignored.
+func matchCStrings(data []byte, base uint64, asciiOnly bool, re *regexp.Regexp) []String {
+	var strs []String
+
+	for start := 0; ; {
+		n := bytes.IndexByte(data[start:], 0)
+		if n < 0 {
+			return strs
+		}
+		b := data[start : start+n]
+		if n > 0 && (!asciiOnly || isASCII(b)) && re.Match(b) {
+			strs = append(strs, String{Address: base + uint64(start), String: string(b)})
+		}
+		start += n + 1
+	}
+}
+
+// isASCII is utils.IsASCII for bytes, so that callers need not allocate a string.
+func isASCII(b []byte) bool {
+	for _, c := range b {
+		if (c < ' ' || c > '~') && c != '\t' && c != '\n' && c != '\r' {
+			return false
+		}
+	}
+	return true
+}
+
+// swiftStrings returns the matching Swift small string literals in m, ordered by address.
+func swiftStrings(m *macho.File, re *regexp.Regexp) []String {
+	info, err := m.GetObjCImageInfo()
+	if err != nil || info == nil || !info.HasSwift() {
+		return nil
+	}
+	found, err := mcmd.FindSwiftStrings(m)
+	if err != nil {
+		return nil
+	}
+	return matchSwiftStrings(found, re)
+}
+
+// matchSwiftStrings returns the entries of found that match re, ordered by address.
+func matchSwiftStrings(found map[uint64]string, re *regexp.Regexp) []String {
+	var strs []String
+
+	for addr, s := range found {
+		if re.MatchString(s) {
+			strs = append(strs, String{Address: addr, String: s})
+		}
+	}
+	slices.SortFunc(strs, func(a, b String) int {
+		return cmp.Or(cmp.Compare(a.Address, b.Address), cmp.Compare(a.String, b.String))
+	})
+
+	return strs
 }
 
 // GetWebkitVersion returns the WebKit version from a dyld_shared_cache file
