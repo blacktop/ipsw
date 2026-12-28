@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -21,6 +22,8 @@ import (
 	"testing"
 
 	"github.com/blacktop/go-plist"
+	"github.com/blacktop/ipsw/internal/testutil"
+	"github.com/blacktop/ipsw/pkg/aea"
 	"github.com/blacktop/ipsw/pkg/ota/pbzx"
 	"github.com/blacktop/ipsw/pkg/ota/ridiff"
 	"github.com/blacktop/ipsw/pkg/ota/types"
@@ -2214,5 +2217,130 @@ func TestNewOTARefusesCutNestedArchive(t *testing.T) {
 	_, err := NewOTA(bytes.NewReader(archive), int64(len(archive)))
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Errorf("error = %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
+// encryptOTA writes archive as an AEA file whose name holds label, and returns
+// its path and base64 key.
+func encryptOTA(t *testing.T, archive []byte, label string) (path, key string) {
+	t.Helper()
+	raw := bytes.Repeat([]byte{0xfb}, 32) // its base64 has characters a file name changes
+	dir := t.TempDir()
+	plain := filepath.Join(dir, "ota")
+	mustDo(t, os.WriteFile(plain, archive, 0o600))
+	mustDo(t, aea.Encrypt(plain, &aea.EncryptConfig{Output: dir, SymmetricKey: raw}))
+	key = base64.StdEncoding.EncodeToString(raw)
+	if label == "key" {
+		label = "[" + base64.URLEncoding.EncodeToString(raw) + "]"
+	}
+	path = filepath.Join(dir, "ota_"+label+".aea")
+	mustDo(t, os.Rename(plain+".aea", path))
+	return path, key
+}
+
+// noTempDir makes every use of the folder for temporary files fail.
+func noTempDir(t *testing.T) {
+	t.Helper()
+	testutil.SetTempDir(t, filepath.Join(t.TempDir(), "missing"))
+}
+
+// memberContents reads every member of a, raw and decoded.
+func memberContents(t *testing.T, a *AA) []string {
+	t.Helper()
+	var out []string
+	for _, file := range a.Files() {
+		if file.IsDir() {
+			out = append(out, file.Name())
+			continue
+		}
+		for _, decomp := range []bool{false, true} {
+			f, err := a.Open(file.Name(), decomp)
+			mustDo(t, err)
+			data, err := io.ReadAll(f)
+			mustDo(t, errors.Join(err, f.Close()))
+			out = append(out, fmt.Sprintf("%s %d %t %x", file.Name(), file.Size(), decomp, data))
+		}
+	}
+	return out
+}
+
+func TestOpenEncryptedInPlace(t *testing.T) {
+	members := []archiveMember{
+		{"AssetData/first", []byte("one")},
+		{"AssetData/packed", pbzxStream(t, []byte("payload"), false)},
+	}
+	for i := range 40 { // the archive takes more than one 1 MiB segment
+		data := bytes.Repeat([]byte{byte(i)}, 60_000)
+		members = append(members, archiveMember{fmt.Sprintf("AssetData/long%d", i), data})
+	}
+	for format, archive := range map[string][]byte{
+		"aa": appleArchive(members), "zip": zipMembers(t, zip.Deflate, members...),
+	} {
+		want, err := NewOTA(bytes.NewReader(archive), int64(len(archive)))
+		mustDo(t, err)
+		contents := memberContents(t, want)
+		for _, label := range []string{"explicit", "key"} {
+			t.Run(format+"/"+label, func(t *testing.T) {
+				name, key := encryptOTA(t, archive, label)
+				noTempDir(t)
+				conf := &Config{SymmetricKey: key}
+				if label == "key" {
+					conf = nil
+				}
+				a, err := Open(name, conf)
+				mustDo(t, err)
+				if got := memberContents(t, a); !slices.Equal(got, contents) {
+					t.Error("members differ from those of the plain OTA")
+				}
+				mustDo(t, a.Close())
+				if err := a.Close(); !errors.Is(err, os.ErrClosed) {
+					t.Errorf("second close = %v, want os.ErrClosed", err)
+				}
+			})
+		}
+	}
+}
+
+func openFileCount(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		t.Skipf("cannot count open files: %v", err)
+	}
+	return len(entries)
+}
+
+func TestOpenEncryptedFailures(t *testing.T) {
+	wrong := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	archive := appleArchive([]archiveMember{{"member", []byte("data")}})
+	for name, test := range map[string]struct {
+		archive    []byte
+		label, key string
+		phase      Phase
+	}{
+		"wrong key":            {archive, "", wrong, PhaseAEADecrypt},
+		"explicit before name": {archive, "key", wrong, PhaseAEADecrypt},
+		"key not base64":       {archive, "", "?", PhaseAEADecrypt},
+		"name not base64":      {archive, "[?]", "", PhaseAEADecrypt},
+		"no key":               {archive, "", "", PhaseAEADecrypt},
+		"not an OTA":           {[]byte("something else"), "key", "", PhaseOTAOpen},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, _ := encryptOTA(t, test.archive, test.label)
+			noTempDir(t)
+			before := openFileCount(t)
+			a, err := Open(path, &Config{SymmetricKey: test.key})
+			phase, ok := errors.AsType[*PhaseError](err)
+			if a != nil || !ok || phase.Phase != test.phase {
+				t.Fatalf("got %v, error %v, want phase %s", a, err, test.phase)
+			}
+			hint := strings.Contains(err.Error(), "try providing --key-val")
+			if hint != (test.phase == PhaseAEADecrypt) {
+				t.Errorf("unexpected message: %v", err)
+			}
+			if after := openFileCount(t); after != before {
+				t.Errorf("%d open files, want %d", after, before)
+			}
+		})
 	}
 }

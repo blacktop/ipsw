@@ -16,9 +16,9 @@ import (
 	"github.com/apex/log"
 	"github.com/blacktop/go-apfs/pkg/disk/dmg"
 	"github.com/blacktop/go-apfs/types"
+	"github.com/blacktop/ipsw/internal/atomicfile"
 	"github.com/blacktop/ipsw/internal/download"
 	"github.com/blacktop/ipsw/internal/explore"
-	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/aea"
 	"github.com/blacktop/ipsw/pkg/info"
 )
@@ -55,16 +55,15 @@ func (s dmgSearch) all(i *info.Info) ([]string, error) {
 	return artifacts, nil
 }
 
-// Only retry before walking. Explicit ranged requests must never download
-// or mount the whole image.
+// fallback searches a mounted copy of the image after err kept it from being
+// read in place. Explicit ranged requests must never download or mount the
+// whole image.
 func (s dmgSearch) fallback(name string, err error) ([]string, error) {
 	c := s.config
 	if c.Ranged {
 		return nil, err
 	}
-	if err != nil {
-		log.Debugf("Cannot open %s in place, trying a mount", name)
-	}
+	log.WithError(err).Debugf("Cannot read %s in place, trying a mount", name)
 	if s.local == nil {
 		return extractRemoteDMG(c, s.archive, name, s.dest, c.PemDB, s.pattern)
 	}
@@ -107,10 +106,6 @@ func imageSection(source sizedReader, member *zip.File) (*io.SectionReader, erro
 }
 
 func (s dmgSearch) extract(name string) ([]string, error) {
-	reader := explore.RegisteredImageReader()
-	if reader == nil && !s.config.Ranged {
-		return s.fallback(name, nil)
-	}
 	member, err := storedMember(s.archive, name)
 	if err != nil {
 		return s.fallback(name, err)
@@ -134,22 +129,67 @@ func (s dmgSearch) extract(name string) ([]string, error) {
 	if err != nil {
 		return s.fallback(name, err)
 	}
-	image, root, err := s.open(name, source, reader)
+	image, root, err := s.open(name, source)
 	if err != nil {
 		return s.fallback(name, err)
 	}
 	out, err := s.copyFiles(image, root)
-	return out, errors.Join(err, image.Close())
+	err = errors.Join(err, image.Close())
+	if s.mountable() && isSourceError(err) {
+		return s.fallback(name, err)
+	}
+	return out, err
 }
 
-func (s dmgSearch) open(
-	name string, source *io.SectionReader, reader explore.ImageReader,
-) (explore.Image, uint64, error) {
+// mountable reports whether an image that turns out to be unreadable during
+// the search may still be mounted.
+func (s dmgSearch) mountable() bool {
+	return !s.config.Ranged && explore.RegisteredImageReader() == nil
+}
+
+// sourceError is a failure to read the image, as opposed to one to write the
+// output, which a mount would not avoid.
+type sourceError struct{ error }
+
+func (e sourceError) Unwrap() error { return e.error }
+
+func fromSource(err error) error {
+	if err == nil {
+		return nil
+	}
+	return sourceError{err}
+}
+
+func isSourceError(err error) bool {
+	_, ok := errors.AsType[sourceError](err)
+	return ok
+}
+
+// sourceReader marks the errors of its reads, one of which is an end that comes
+// before all of left was read.
+type sourceReader struct {
+	io.Reader
+	left int64
+}
+
+func (r *sourceReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.left -= int64(n)
+	if err == io.EOF {
+		if r.left <= 0 {
+			return n, err
+		}
+		err = io.ErrUnexpectedEOF
+	}
+	return n, fromSource(err)
+}
+
+func (s dmgSearch) open(name string, source *io.SectionReader) (explore.Image, uint64, error) {
 	key, err := imageKey(s.config, source)
 	if err != nil {
 		return nil, 0, err
 	}
-	if reader != nil {
+	if reader := explore.RegisteredImageReader(); reader != nil {
 		image, root, err := reader.OpenImage(source, source.Size(), key)
 		if err == nil || !s.config.Ranged {
 			return image, root, err
@@ -195,24 +235,17 @@ func openRangedImage(section *io.SectionReader, key []byte, name string) (explor
 		source = reader
 		size = reader.Size()
 	}
-	// UDIF images remain random-access through go-apfs's bounded chunk cache.
 	if size >= 512 {
 		footer := make([]byte, 4)
 		if _, err := source.ReadAt(footer, size-512); err != nil {
 			return nil, err
 		}
 		if string(footer) == "koly" {
-			image, err := dmg.NewDMG(io.NewSectionReader(source, 0, size))
+			var err error
+			source, size, err = loadUDIF(io.NewSectionReader(source, 0, size))
 			if err != nil {
 				return nil, err
 			}
-			if err := image.Load(); err != nil {
-				return nil, err
-			}
-			source = image
-			// DMG reads are relative to its APFS partition; the whole-image size
-			// is an upper bound that the APFS reader clamps to the block count.
-			size = int64(image.GetSize())
 		}
 	}
 	image, err := explore.OpenAPFS(source, size)
@@ -220,6 +253,33 @@ func openRangedImage(section *io.SectionReader, key []byte, name string) (explor
 		return nil, fmt.Errorf("ranged APFS %s: %w", name, err)
 	}
 	return image, nil
+}
+
+// udifCacheBytes is the memory for decoded chunks of one image. It matches what
+// explore gives the only handle on an image. Larger chunks are read uncached.
+const udifCacheBytes = 64 << 20
+
+// loadUDIF opens the APFS partition of a UDIF image for random access. The size
+// is that of the whole image, an upper bound that the APFS reader clamps to the
+// block count. The cache budget has to be set before Load.
+func loadUDIF(source *io.SectionReader) (io.ReaderAt, int64, error) {
+	image, err := dmg.NewDMG(source)
+	if err != nil {
+		return nil, 0, err
+	}
+	for i := range image.Partitions {
+		image.Partitions[i].CacheBytes = udifCacheBytes
+	}
+	if err := image.Load(); err != nil {
+		return nil, 0, err
+	}
+	size := int64(image.GetSize())
+	// Without a GPT, as in cryptex images, a DMG reads its first partition but
+	// caches nothing. The partition itself does.
+	if _, err := image.Partition("Primary GPT Header"); err != nil && len(image.Partitions) > 0 {
+		return &image.Partitions[0], size, nil
+	}
+	return image, size, nil
 }
 
 // maxRangedDepth bounds walk recursion. macOS limits a path to 1024 bytes, so
@@ -232,6 +292,8 @@ type imageWalk struct {
 	pattern   *regexp.Regexp
 	matcher   *prefixMatcher
 	ranged    bool
+	mountable bool // give up on the first sourceError, for a mount
+	created   []string
 	visited   visitedPaths
 	root      *os.Root
 	artifacts []string
@@ -241,6 +303,7 @@ func (s dmgSearch) copyFiles(image explore.Image, id uint64) ([]string, error) {
 	w := imageWalk{
 		image: image, dest: s.dest, pattern: s.pattern,
 		matcher: newPrefixMatcher(s.pattern.String()), ranged: s.config.Ranged,
+		mountable: s.mountable(),
 	}
 	// A mounted search only creates the destination on its first match.
 	if w.ranged {
@@ -251,10 +314,36 @@ func (s dmgSearch) copyFiles(image explore.Image, id uint64) ([]string, error) {
 		w.visited = make(visitedPaths)
 	}
 	err := w.walk(&imageNode{entry: explore.ImageEntry{ID: id, Kind: explore.Folder}}, false)
+	if w.needsMount(err) {
+		err = errors.Join(err, w.discard())
+	}
 	if w.root != nil {
 		err = errors.Join(err, w.root.Close())
 	}
 	return w.artifacts, err
+}
+
+// needsMount reports whether err ends the search in favor of a mount.
+func (w *imageWalk) needsMount(err error) bool { return w.mountable && isSourceError(err) }
+
+// recordNew notes a file about to be written that does not exist yet.
+func (w *imageWalk) recordNew(name string) {
+	if _, err := w.root.Lstat(name); w.mountable && errors.Is(err, os.ErrNotExist) {
+		w.created = append(w.created, name)
+	}
+}
+
+// discard removes the files this search created. A copy from the mount could not
+// replace the ones that are read-only.
+func (w *imageWalk) discard() error {
+	var errs []error
+	for _, name := range w.created {
+		if err := w.root.Remove(name); !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	w.artifacts = nil
+	return errors.Join(errs...)
 }
 
 func (w *imageWalk) openRoot() error {
@@ -281,7 +370,7 @@ func (d *imageNode) child(entry explore.ImageEntry) (*imageNode, error) {
 		for p := d; p != nil; p = p.parent {
 			depth++
 			if depth > maxRangedDepth || p.entry.ID == entry.ID {
-				return nil, fmt.Errorf("disk image directory cycle or depth limit")
+				return nil, fromSource(errors.New("disk image directory cycle or depth limit"))
 			}
 		}
 	}
@@ -294,7 +383,7 @@ func (w *imageWalk) list(dir *imageNode) error {
 	}
 	entries, err := w.image.ReadDir(dir.entry.ID)
 	if err != nil {
-		return err
+		return fromSource(err)
 	}
 	if !w.ranged {
 		// Match filepath.Walk's lexical order, including the first visit via a link.
@@ -316,7 +405,7 @@ func (w *imageWalk) walk(dir *imageNode, linked bool) error {
 	}
 	for _, entry := range dir.entries {
 		if !validImageName(entry.Name) {
-			return fmt.Errorf("invalid image entry %q in %q", entry.Name, dir.name)
+			return fromSource(fmt.Errorf("invalid image entry %q in %q", entry.Name, dir.name))
 		}
 		if err := w.visit(dir, entry, linked); err != nil {
 			return err
@@ -355,6 +444,9 @@ func (w *imageWalk) visit(dir *imageNode, entry explore.ImageEntry, linked bool)
 // copies nested links themselves, once per path.
 func (w *imageWalk) follow(link *imageNode) error {
 	target, err := w.resolve(link)
+	if w.needsMount(err) {
+		return err
+	}
 	if err != nil {
 		log.WithError(err).Debugf("skipping link %s", link.name)
 		return nil
@@ -377,7 +469,7 @@ func (w *imageWalk) resolve(node *imageNode) (*imageNode, error) {
 		}
 		target, err := w.image.Readlink(node.entry.ID)
 		if err != nil {
-			return nil, err
+			return nil, fromSource(err)
 		}
 		if target == "" || path.IsAbs(target) {
 			return nil, fmt.Errorf("invalid relative image link %q", target)
@@ -451,7 +543,7 @@ func (w *imageWalk) copyMatch(entry explore.ImageEntry, name string) error {
 	}
 	stat, err := w.image.Stat(entry.ID)
 	if err != nil {
-		return fmt.Errorf("stat %s: %w", name, err)
+		return fromSource(fmt.Errorf("stat %s: %w", name, err))
 	}
 	if !stat.Mode.IsRegular() {
 		return nil
@@ -482,6 +574,9 @@ func (w *imageWalk) copyOrdinary(entry explore.ImageEntry, name string, mode os.
 	} else {
 		err = w.copyFile(entry.ID, name, mode)
 	}
+	if w.needsMount(err) {
+		return fmt.Errorf("copy %s: %w", name, err)
+	}
 	w.artifacts = recordCopy(w.artifacts, name, dst, err)
 	return nil
 }
@@ -489,31 +584,79 @@ func (w *imageWalk) copyOrdinary(entry explore.ImageEntry, name string, mode os.
 func (w *imageWalk) copyFile(id uint64, name string, mode os.FileMode) error {
 	file, size, err := w.image.Open(id)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", name, err)
+		return fromSource(fmt.Errorf("open %s: %w", name, err))
 	}
-	in := io.NewSectionReader(file, 0, size)
+	in := &sourceReader{Reader: io.NewSectionReader(file, 0, size), left: size}
 	if w.ranged {
 		if err := explore.WriteFile(w.root, name, mode, size, in); err != nil {
 			return fmt.Errorf("copy %s: %w", name, err)
 		}
 		return nil
 	}
-	n, err := utils.CopyReader(w.root.OpenFile, filepath.FromSlash(name), mode.Perm(), in)
-	if err == nil && n != size {
-		return io.ErrUnexpectedEOF
+	return w.replaceFile(filepath.FromSlash(name), mode.Perm(), in)
+}
+
+// replaceFile publishes in as name once it was read to its end, so that a
+// failed read leaves an earlier output as it was. Like a write in place, it
+// keeps the permissions of an existing file, refuses one that is read-only and
+// follows a link that stays below the destination.
+func (w *imageWalk) replaceFile(name string, mode os.FileMode, in io.Reader) error {
+	existing, err := w.root.OpenFile(name, os.O_WRONLY, 0)
+	if err == nil {
+		stat, err := existing.Stat()
+		if err == nil && !stat.Mode().IsRegular() {
+			_, err = io.Copy(existing, in) // a device or pipe has no bytes to keep
+			return errors.Join(err, existing.Close())
+		}
+		if err := errors.Join(err, existing.Close()); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	return err
+	target, err := w.followOutput(name)
+	if err != nil {
+		return err
+	}
+	w.recordNew(target)
+	return atomicfile.PublishRoot(w.root, target, mode, func(out *os.File) error {
+		_, err := io.Copy(out, in)
+		return err
+	})
+}
+
+// followOutput returns the name below the root that an output link leads to, or
+// name itself when it is not a link.
+func (w *imageWalk) followOutput(name string) (string, error) {
+	stat, err := w.root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return name, nil
+	}
+	if err != nil || stat.Mode()&os.ModeSymlink == 0 {
+		return name, err
+	}
+	dest, err := filepath.EvalSymlinks(w.dest)
+	if err != nil {
+		return "", err
+	}
+	target, err := atomicfile.Resolve(filepath.Join(dest, name))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Rel(dest, target)
 }
 
 func (w *imageWalk) copyLink(id uint64, name string) error {
 	target, err := w.image.Readlink(id)
 	if err != nil {
-		return err
+		return fromSource(err)
 	}
 	if leavesImage(name, target) {
 		return fmt.Errorf("link target %q outside image", target)
 	}
-	return w.root.Symlink(target, filepath.FromSlash(name))
+	name = filepath.FromSlash(name)
+	w.recordNew(name)
+	return w.root.Symlink(target, name)
 }
 
 // leavesImage reports whether a copy of the link name would lead out of the

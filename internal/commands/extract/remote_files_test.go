@@ -16,11 +16,8 @@ import (
 	"testing"
 	"time"
 
-	gplist "github.com/blacktop/go-plist"
 	"github.com/blacktop/ipsw/internal/explore"
 	"github.com/blacktop/ipsw/internal/testutil"
-	"github.com/blacktop/ipsw/pkg/aea"
-	"github.com/blacktop/ipsw/pkg/plist"
 )
 
 // rangedFixture is an otherwise unread 8 MiB volume with one small file.
@@ -32,118 +29,95 @@ func TestRangedRemoteFilesystem(t *testing.T) {
 	for _, encrypted := range []bool{false, true} {
 		t.Run(fmt.Sprint("aea=", encrypted), func(t *testing.T) {
 			payload := rangedFixture(t)
-			key := bytes.Repeat([]byte{5}, 32)
 			if encrypted {
-				dir := t.TempDir()
-				name := filepath.Join(dir, "system")
-				os.WriteFile(name, payload, 0600)
-				if err := aea.Encrypt(name, &aea.EncryptConfig{Output: dir, SymmetricKey: key}); err != nil {
-					t.Fatal(err)
-				}
-				var err error
-				payload, err = os.ReadFile(name + ".aea")
-				if err != nil {
-					t.Fatal(err)
-				}
+				payload = encryptImage(t, payload)
 			}
-			var archive bytes.Buffer
-			zw := zip.NewWriter(&archive)
-			w, err := zw.CreateHeader(&zip.FileHeader{Name: "system.dmg", Method: zip.Store})
-			if err != nil {
-				t.Fatal(err)
-			}
-			w.Write(payload)
-			metadata := testKernelInfo("kernelcache.release.n66")
-			metadata.Plists.BuildManifest.ProductBuildVersion = "99A1"
-			metadata.Plists.BuildManifest.BuildIdentities[0].Manifest["OS"] = plist.IdentityManifest{Info: map[string]any{"Path": "system.dmg"}}
-			manifest, err := gplist.Marshal(metadata.Plists.BuildManifest, gplist.XMLFormat)
-			if err != nil {
-				t.Fatal(err)
-			}
-			mw, err := zw.Create("BuildManifest.plist")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := mw.Write(manifest); err != nil {
-				t.Fatal(err)
-			}
-			if err := zw.Close(); err != nil {
-				t.Fatal(err)
-			}
-			data := archive.Bytes()
-			var downloaded atomic.Int64
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("ETag", `"fixture"`)
-				w.Header().Set("Accept-Ranges", "bytes")
-				if r.Method == "HEAD" {
-					w.Header().Set("Content-Length", fmt.Sprint(len(data)))
-					return
-				}
-				var start, end int
-				if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
-					t.Error(err)
-					w.WriteHeader(400)
-					return
-				}
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
-				w.WriteHeader(206)
-				downloaded.Add(int64(end - start + 1))
-				w.Write(data[start : end+1])
-			}))
-			defer server.Close()
-			destination := t.TempDir()
-			config := &Config{URL: server.URL, Ranged: true, DMGs: true, Pattern: ".*", Output: destination}
+			data := imageArchive(t, "system.dmg", payload)
+			config, downloaded := strictRangeSource(t, data)
 			defer config.Close()
+			config.Ranged, config.DMGs, config.Pattern = true, true, ".*"
+			config.Output = t.TempDir()
 			if encrypted {
-				config.AEAKey = base64.StdEncoding.EncodeToString(key)
+				config.AEAKey = base64.StdEncoding.EncodeToString(testAEAKey)
 			}
 			paths, err := Search(config)
-			if err != nil {
-				t.Fatal(err)
+			if err != nil || len(paths) != 1 {
+				t.Fatalf("outputs %v, error %v", paths, err)
 			}
-			if len(paths) != 1 {
-				t.Fatalf("outputs: %v", paths)
-			}
-			got, err := os.ReadFile(paths[0])
-			if err != nil || string(got) != "fixture" {
-				t.Fatal(string(got), err)
-			}
-			if info, err := os.Stat(paths[0]); err != nil || info.Mode().Perm() != 0755 {
-				t.Fatal(info, err)
-			}
+			checkRangedFixture(t, paths[0])
 			if !encrypted && downloaded.Load() > int64(len(data))/4 {
 				t.Fatalf("downloaded %d of %d bytes", downloaded.Load(), len(data))
 			}
-			// A pre-existing output symlink must never redirect writes outside the root.
-			outside := filepath.Join(t.TempDir(), "victim")
-			os.WriteFile(outside, []byte("unchanged"), 0600)
-			os.Remove(paths[0])
-			os.Symlink(outside, paths[0])
-			zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-			if err != nil {
-				t.Fatal(err)
-			}
-			search := dmgSearch{
-				config: config, archive: zr, dest: filepath.Dir(paths[0]),
-				pattern: regexp.MustCompile(`fixture`),
-			}
-			if _, err := search.extract("system.dmg"); err != nil {
-				t.Fatal(err)
-			}
-			got, _ = os.ReadFile(outside)
-			if string(got) != "unchanged" {
-				t.Fatal("followed output symlink")
-			}
-			// A rerun restores the image's permission bits on an existing output.
-			os.Chmod(paths[0], 0600)
-			if _, err := search.extract("system.dmg"); err != nil {
-				t.Fatal(err)
-			}
-			if info, err := os.Lstat(paths[0]); err != nil || info.Mode() != 0755 {
-				t.Fatal(info, err)
-			}
+			checkRangedRerun(t, config, data, paths[0])
 		})
 	}
+}
+
+// strictRangeSource serves data and fails the test on any request for its body
+// without a bounded range. It counts the bytes served.
+func strictRangeSource(t *testing.T, data []byte) (*Config, *atomic.Int64) {
+	t.Helper()
+	downloaded := new(atomic.Int64)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"fixture"`)
+		w.Header().Set("Accept-Ranges", "bytes")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+			return
+		}
+		var start, end int
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+		w.WriteHeader(http.StatusPartialContent)
+		downloaded.Add(int64(end - start + 1))
+		w.Write(data[start : end+1])
+	}))
+	t.Cleanup(server.Close)
+	return &Config{URL: server.URL}, downloaded
+}
+
+func mustDo(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// checkRangedFixture checks that name is a regular file with the image's bytes
+// and permission bits.
+func checkRangedFixture(t *testing.T, name string) {
+	t.Helper()
+	checkCopyBytes(t, map[string]string{name: "fixture"})
+	if info, err := os.Lstat(name); err != nil || info.Mode() != 0755 {
+		t.Fatal(info, err)
+	}
+}
+
+func checkRangedRerun(t *testing.T, config *Config, data []byte, name string) {
+	t.Helper()
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	mustDo(t, err)
+	search := dmgSearch{
+		config: config, archive: zr, dest: filepath.Dir(name),
+		pattern: regexp.MustCompile(`fixture`),
+	}
+	// A pre-existing output symlink must never redirect writes outside the root.
+	outside := filepath.Join(t.TempDir(), "victim")
+	mustDo(t, os.WriteFile(outside, []byte("unchanged"), 0600))
+	mustDo(t, os.Remove(name))
+	mustDo(t, os.Symlink(outside, name))
+	_, err = search.extract("system.dmg")
+	mustDo(t, err)
+	checkCopyBytes(t, map[string]string{outside: "unchanged"})
+	// A rerun restores the image's permission bits on an existing output.
+	mustDo(t, os.Chmod(name, 0600))
+	_, err = search.extract("system.dmg")
+	mustDo(t, err)
+	checkRangedFixture(t, name)
 }
 
 func TestRangedRejectsDeflatedDMG(t *testing.T) {

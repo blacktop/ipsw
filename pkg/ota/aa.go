@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -140,68 +141,82 @@ func NewOTA(r io.ReaderAt, size int64) (*AA, error) {
 
 // Open opens an OTA file with optional configuration
 // If conf is nil, default configuration is used (automatic key lookup)
+//
+// An AEA-encrypted OTA is read in place: only the parts that are used are
+// decrypted, and damage in the rest is not detected.
 func Open(name string, conf *Config) (*AA, error) {
-	// Use default config if nil
 	if conf == nil {
 		conf = &Config{}
 	}
-
-	if isAEA, err := magic.IsAEA(name); err != nil {
+	isAEA, err := magic.IsAEA(name)
+	if err != nil {
 		return nil, err
-	} else if isAEA { // check if file is AEA encrypted
-		var key string
-		if conf.SymmetricKey != "" {
-			key = conf.SymmetricKey
-		} else {
-			// Try to get key from filename (legacy behavior)
-			if keyFromName, err := getKeyFromName(name); err != nil {
-				// No key in filename - explicitly set empty to trigger automatic lookup
-				key = ""
-				log.Debug("No key in filename, will attempt automatic key lookup from AEA metadata")
-			} else {
-				key = keyFromName
-			}
-		}
-		// Call aea.Decrypt - if key is empty, it will attempt automatic lookup from AEA metadata
-		name, err = aea.Decrypt(&aea.DecryptConfig{
-			Input:     name,
-			Output:    os.TempDir(),
-			B64SymKey: key,
-			Proxy:     conf.Proxy,
-			Insecure:  conf.Insecure,
-		})
-		if err != nil {
-			return nil, wrapPhase(PhaseAEADecrypt, "", fmt.Errorf("failed to decrypt AEA: %v (try providing --key-val, --key-db, or ensure you're online for automatic key lookup)", err))
-		}
-		defer os.Remove(name)
 	}
 	f, err := os.Open(name)
 	if err != nil {
 		return nil, wrapPhase(PhaseOTAOpen, "", err)
 	}
+	a, err := openFile(f, isAEA, conf)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	a.f = f
+	return a, nil
+}
+
+func openFile(f *os.File, isAEA bool, conf *Config) (*AA, error) {
 	fi, err := f.Stat()
 	if err != nil {
-		f.Close()
 		return nil, wrapPhase(PhaseOTAOpen, "", err)
 	}
-	r := new(AA)
-	if r.isZip, err = magic.IsZip(name); err != nil {
-		f.Close()
-		return nil, wrapPhase(PhaseOTAOpen, "", err)
-	} else if r.isZip { // check if file is a zip
-		r.isZip = true
-		if err = r.initZip(f, fi.Size()); err != nil {
-			f.Close()
-			return nil, wrapPhase(PhaseOTAOpen, "", err)
+	var archive io.ReaderAt = f
+	size := fi.Size()
+	if isAEA {
+		plain, err := openAEA(f, size, conf)
+		if err != nil {
+			return nil, wrapPhase(PhaseAEADecrypt, "", fmt.Errorf(
+				"failed to decrypt AEA: %w (try providing --key-val, --key-db, "+
+					"or ensure you're online for automatic key lookup)", err))
 		}
-	} else {
-		if err = r.init(f, fi.Size()); err != nil {
-			f.Close()
-			return nil, wrapPhase(PhaseOTAOpen, "", err)
-		}
+		archive, size = plain, plain.Size()
 	}
-	r.f = f
-	return r, err
+	a, err := NewOTA(archive, size)
+	if err != nil {
+		return nil, wrapPhase(PhaseOTAOpen, "", err)
+	}
+	return a, nil
+}
+
+func openAEA(f *os.File, size int64, conf *Config) (*aea.Reader, error) {
+	key, err := symmetricKey(f, size, conf)
+	if err != nil {
+		return nil, err
+	}
+	return aea.NewReader(f, size, key)
+}
+
+// symmetricKey takes the key from conf, else from the file name, else looks it
+// up from the archive's metadata.
+func symmetricKey(f *os.File, size int64, conf *Config) ([]byte, error) {
+	encoded := conf.SymmetricKey
+	if encoded == "" {
+		// An error means that the name holds no key.
+		encoded, _ = getKeyFromName(f.Name())
+	}
+	if encoded != "" {
+		key, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode base64 sym key: %w", err)
+		}
+		return key, nil
+	}
+	log.Debug("No key in filename, will attempt automatic key lookup from AEA metadata")
+	metadata, err := aea.ReadMetadata(f, size)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read AEA metadata: %w", err)
+	}
+	return metadata.SymmetricKey(nil, "", conf.Proxy, conf.Insecure)
 }
 
 func (a *AA) Info() (*info.Info, error) {
