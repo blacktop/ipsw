@@ -1158,3 +1158,26 @@ func TestBuildPlistDiffComparesCase(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractIPSWKernelcachesReportsBothSides(t *testing.T) {
+	missing := func() Context {
+		return Context{
+			Folder: t.TempDir(),
+			Info:   &info.Info{Plists: &plist.Plists{BuildManifest: &plist.BuildManifest{}}},
+		}
+	}
+	d := &Diff{Old: missing(), New: missing()}
+	err := d.extractIPSWKernelcaches()
+	if err == nil {
+		t.Fatal("extraction without kernelcaches succeeded")
+	}
+	for _, side := range []string{"Old", "New"} {
+		want := side + " IPSW: selected device has no kernelcache"
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want %q", err, want)
+		}
+	}
+	if d.Old.Kernel.Path != "" || d.New.Kernel.Path != "" {
+		t.Fatalf("paths set after failure: %q, %q", d.Old.Kernel.Path, d.New.Kernel.Path)
+	}
+}

@@ -665,150 +665,106 @@ func DecryptIm4pData(data, iv, key []byte) ([]byte, error) {
 	return i.Data, nil
 }
 
+var (
+	reDeviceTreeIm4p = regexp.MustCompile(`.*DeviceTree.*im4p$`)
+	reDeviceTreeImg3 = regexp.MustCompile(`.*DeviceTree.*img3$`)
+)
+
 // Parse parses plist files in a local ipsw file
 func Parse(ipswPath string, keys ...string) (map[string]*DeviceTree, error) {
-	dt := make(map[string]*DeviceTree)
-
 	zr, err := zip.OpenReader(ipswPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open zip: %s", err)
 	}
 	defer zr.Close()
 
-	for _, f := range zr.File {
-		if regexp.MustCompile(`.*DeviceTree.*im4p$`).MatchString(f.Name) {
-			dtData := make([]byte, f.UncompressedSize64)
-			rc, err := f.Open()
-			if err != nil {
-				return nil, fmt.Errorf("failed to open %s: %v", f.Name, err)
-			}
-			_, err = io.ReadFull(rc, dtData)
-			rc.Close()
-			if err != nil {
-				return nil, fmt.Errorf("failed to read %s: %v", f.Name, err)
-			}
-			if len(keys) > 0 {
-				ivkey, err := hex.DecodeString(keys[0])
-				if err != nil {
-					return nil, fmt.Errorf("failed to decode --iv-key: %v", err)
-				}
-				data, err := DecryptIm4pData(dtData, ivkey[:aes.BlockSize], ivkey[aes.BlockSize:])
-				if err != nil {
-					return nil, fmt.Errorf("failed to decrypt Img4 DeviceTree: %w", err)
-				}
-				dt[filepath.Base(f.Name)], err = parseDeviceTree(bytes.NewReader(data))
-				if err != nil {
-					return nil, fmt.Errorf("failed to parse Img4 device tree data: %w", err)
-				}
-			} else {
-				dt[filepath.Base(f.Name)], err = ParseImg4Data(dtData)
-				if err != nil {
-					return nil, fmt.Errorf("failed to parse Img4 DeviceTree: %w", err)
-				}
-			}
-		} else if regexp.MustCompile(`.*DeviceTree.*img3$`).MatchString(f.Name) {
-			dtData := make([]byte, f.UncompressedSize64)
-			rc, _ := f.Open()
-			io.ReadFull(rc, dtData)
-			rc.Close()
-			if len(keys) > 0 {
-				ivkey, err := hex.DecodeString(keys[0])
-				if err != nil {
-					return nil, fmt.Errorf("failed to decode --iv-key: %v", err)
-				}
-				data, err := img3.Decrypt(dtData, ivkey[:aes.BlockSize], ivkey[aes.BlockSize:])
-				if err != nil {
-					return nil, fmt.Errorf("failed to decrypt Img3 DeviceTree: %w", err)
-				}
-				dt[filepath.Base(f.Name)], err = parseDeviceTree(bytes.NewReader(data))
-				if err != nil {
-					return nil, fmt.Errorf("failed to parse Img3 device tree data: %w", err)
-				}
-			} else {
-				dt[filepath.Base(f.Name)], err = ParseImg3Data(dtData)
-				if err != nil {
-					return nil, fmt.Errorf("failed to parse Img3 DeviceTree: %w", err)
-				}
-			}
-		}
-	}
-
-	return dt, nil
+	return ParseZipFiles(zr.File, keys...)
 }
 
 // ParseZipFiles parses DeviceTree in remote ipsw zip
-func ParseZipFiles(files []*zip.File, keys ...string) (dt map[string]*DeviceTree, err error) {
-
-	dt = make(map[string]*DeviceTree)
-
+func ParseZipFiles(files []*zip.File, keys ...string) (map[string]*DeviceTree, error) {
+	dt := make(map[string]*DeviceTree)
 	for _, f := range files {
-		if regexp.MustCompile(`.*DeviceTree.*im4p$`).MatchString(f.Name) {
-			dtData := make([]byte, f.UncompressedSize64)
-			rc, err := f.Open()
-			if err != nil {
-				return nil, fmt.Errorf("failed to open %s: %v", f.Name, err)
-			}
-			_, err = io.ReadFull(rc, dtData)
-			rc.Close()
-			if err != nil {
-				return nil, fmt.Errorf("failed to read %s: %v", f.Name, err)
-			}
-			if len(keys) > 0 {
-				ivkey, err := hex.DecodeString(keys[0])
-				if err != nil {
-					return nil, fmt.Errorf("failed to decode --iv-key: %v", err)
-				}
-				data, err := DecryptIm4pData(dtData, ivkey[:aes.BlockSize], ivkey[aes.BlockSize:])
-				if err != nil {
-					return nil, fmt.Errorf("failed to decrypt Img4 DeviceTree: %w", err)
-				}
-				dt[filepath.Base(f.Name)], err = parseDeviceTree(bytes.NewReader(data))
-				if err != nil {
-					return nil, fmt.Errorf("failed to parse Img4 device tree data: %w", err)
-				}
-			} else {
-				dt[filepath.Base(f.Name)], err = ParseImg4Data(dtData)
-				if err != nil {
-					return nil, fmt.Errorf("failed to parse Img4 DeviceTree: %w", err)
-				}
-			}
-		} else if regexp.MustCompile(`.*DeviceTree.*img3$`).MatchString(f.Name) {
-			dtData := make([]byte, f.UncompressedSize64)
-			rc, _ := f.Open()
-			io.ReadFull(rc, dtData)
-			rc.Close()
-			if len(keys) > 0 {
-				ivkey, err := hex.DecodeString(keys[0])
-				if err != nil {
-					return nil, fmt.Errorf("failed to decode --iv-key: %v", err)
-				}
-				data, err := img3.Decrypt(dtData, ivkey[:aes.BlockSize], ivkey[aes.BlockSize:])
-				if err != nil {
-					return nil, fmt.Errorf("failed to decrypt Img3 DeviceTree: %w", err)
-				}
-				dt[filepath.Base(f.Name)], err = parseDeviceTree(bytes.NewReader(data))
-				if err != nil {
-					return nil, fmt.Errorf("failed to parse Img3 device tree data: %w", err)
-				}
-			} else {
-				dt[filepath.Base(f.Name)], err = ParseImg3Data(dtData)
-				if err != nil {
-					return nil, fmt.Errorf("failed to parse Img3 DeviceTree: %w", err)
-				}
-			}
+		format, ok := deviceTreeFormatFor(f.Name)
+		if !ok {
+			continue
 		}
+		tree, err := parseZipMember(f, format, keys)
+		if err != nil {
+			return nil, err
+		}
+		dt[filepath.Base(f.Name)] = tree
 	}
-
 	return dt, nil
+}
+
+type deviceTreeFormat struct {
+	name    string
+	decrypt func(data, iv, key []byte) ([]byte, error)
+	parse   func(data []byte) (*DeviceTree, error)
+}
+
+func deviceTreeFormatFor(name string) (deviceTreeFormat, bool) {
+	if reDeviceTreeIm4p.MatchString(name) {
+		return deviceTreeFormat{"Img4", DecryptIm4pData, ParseImg4Data}, true
+	}
+	if reDeviceTreeImg3.MatchString(name) {
+		return deviceTreeFormat{"Img3", img3.Decrypt, ParseImg3Data}, true
+	}
+	return deviceTreeFormat{}, false
+}
+
+// readZipMember reads a member to its end, which verifies its checksum. The
+// buffer grows with the bytes present, not with the size the archive declares.
+func readZipMember(f *zip.File) ([]byte, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open %s: %w", f.Name, err)
+	}
+	defer func() { _ = rc.Close() }()
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s: %w", f.Name, err)
+	}
+	return data, nil
+}
+
+func parseZipMember(f *zip.File, format deviceTreeFormat, keys []string) (*DeviceTree, error) {
+	data, err := readZipMember(f)
+	if err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		tree, err := format.parse(data)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse %s DeviceTree: %w", format.name, err)
+		}
+		return tree, nil
+	}
+	ivkey, err := hex.DecodeString(keys[0])
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode --iv-key: %v", err)
+	}
+	if len(ivkey) <= aes.BlockSize {
+		return nil, fmt.Errorf("--iv-key holds %d bytes, want a %d byte IV followed by the key",
+			len(ivkey), aes.BlockSize)
+	}
+	plain, err := format.decrypt(data, ivkey[:aes.BlockSize], ivkey[aes.BlockSize:])
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt %s DeviceTree: %w", format.name, err)
+	}
+	tree, err := parseDeviceTree(bytes.NewReader(plain))
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse %s device tree data: %w", format.name, err)
+	}
+	return tree, nil
 }
 
 // Extract extracts DeviceTree(s) from ipsw
 func Extract(ipsw, destPath string) error {
 	_, err := utils.Unzip(ipsw, destPath, func(f *zip.File) bool {
-		if regexp.MustCompile(`.*DeviceTree.*im4p$`).MatchString(f.Name) {
-			return true
-		}
-		return regexp.MustCompile(`.*DeviceTree.*img3$`).MatchString(f.Name)
+		_, ok := deviceTreeFormatFor(f.Name)
+		return ok
 	})
 
 	if err != nil {

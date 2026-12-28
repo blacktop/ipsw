@@ -3,6 +3,8 @@ package kernelcache
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/binary"
 	stderrors "errors"
 	"fmt"
@@ -10,9 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apex/log"
@@ -25,6 +30,8 @@ import (
 	"github.com/blacktop/ipsw/pkg/info"
 	"github.com/blacktop/lzss"
 	"github.com/pkg/errors"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 // A CompressedCache represents an open compressed kernelcache file.
@@ -359,72 +366,198 @@ func ExtractWithInfo(i *info.Info, ipsw, destPath string, targets ...string) (ma
 	return extractKernelcaches(i, ipsw, destPath, targets)
 }
 
-// extractKernelcaches unzips the kernelcache entries selected by targetKCs (all
-// of them when targetKCs is empty), decompresses each im4p payload, and writes
-// the result under destPath. It returns each written path mapped to the devices
-// that kernelcache supports.
+// extractKernelcaches decompresses the kernelcache entries selected by
+// targetKCs (all of them when targetKCs is empty) and writes the results under
+// destPath. It returns each written path mapped to the devices that kernelcache
+// supports.
 func extractKernelcaches(i *info.Info, ipsw, destPath string, targetKCs []string) (map[string][]string, error) {
 	return extractKernelcachesWithCleanup(i, ipsw, destPath, targetKCs, os.RemoveAll)
 }
 
-func extractKernelcachesWithCleanup(i *info.Info, ipsw, destPath string, targetKCs []string, removeAll func(string) error) (_ map[string][]string, retErr error) {
-	tmpDIR, err := os.MkdirTemp("", "ipsw_extract_kcache")
+// Outputs are decoded into a staging directory and renamed into place only when
+// every member decoded, so a decoding failure publishes nothing; a rename that
+// fails leaves the outputs renamed before it. removeAll removes the staging
+// directory.
+func extractKernelcachesWithCleanup(i *info.Info, ipsw, destPath string, targetKCs []string,
+	removeAll func(string) error) (_ map[string][]string, retErr error) {
+	zr, err := zip.OpenReader(ipsw)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create temporary directory to store kernelcache: %v", err)
+		return nil, fmt.Errorf("failed to unzip kernelcache: %w", err)
+	}
+	defer func() { retErr = stderrors.Join(retErr, zr.Close()) }()
+
+	jobs := planKernelcacheJobs(i, zr.File, destPath, targetKCs)
+	stage, err := newKernelcacheStage(destPath, len(jobs))
+	if err != nil {
+		return nil, err
 	}
 	defer func() {
-		if err := removeAll(tmpDIR); err != nil {
+		if err := removeAll(stage); err != nil {
 			retErr = stderrors.Join(retErr, fmt.Errorf("failed to clean kernel extraction: %w", err))
 		}
 	}()
 
-	kcaches, err := utils.Unzip(ipsw, tmpDIR, func(f *zip.File) bool {
-		if !strings.Contains(f.Name, "kernelcache") {
-			return false
+	if err := stageKernelcaches(jobs, stage); err != nil {
+		return nil, err
+	}
+	return publishKernelcaches(jobs, stage)
+}
+
+type kernelcacheJob struct {
+	member  *zip.File
+	output  string
+	devices []string
+}
+
+// planKernelcacheJobs resolves every output name before any work starts. When
+// two members map to one output, only the last one is kept.
+func planKernelcacheJobs(i *info.Info, files []*zip.File, destPath string,
+	targetKCs []string) []kernelcacheJob {
+	var jobs []kernelcacheJob
+	slots := make(map[string]int)
+	for _, f := range files {
+		if !isSelectedKernelcache(f, targetKCs) {
+			continue
 		}
-		// If we have specific targets, only extract those
-		if len(targetKCs) > 0 {
-			return slices.Contains(targetKCs, f.Name)
+		base := filepath.Base(filepath.Clean(f.Name))
+		job := kernelcacheJob{
+			member:  f,
+			output:  filepath.Join(destPath, i.GetKernelCacheFileName(base)),
+			devices: i.GetDevicesForKernelCache(base),
 		}
-		return true
-	})
+		if at, ok := slots[job.output]; ok {
+			jobs[at] = job
+			continue
+		}
+		slots[job.output] = len(jobs)
+		jobs = append(jobs, job)
+	}
+	return jobs
+}
+
+func isSelectedKernelcache(f *zip.File, targetKCs []string) bool {
+	if !strings.Contains(f.Name, "kernelcache") || f.FileInfo().IsDir() {
+		return false
+	}
+	return len(targetKCs) == 0 || slices.Contains(targetKCs, f.Name)
+}
+
+// newKernelcacheStage creates the staging directory beside the outputs, so that
+// publishing is a rename. With nothing to write, destPath is left untouched.
+func newKernelcacheStage(destPath string, jobs int) (string, error) {
+	parent := ""
+	if jobs > 0 {
+		parent = filepath.Clean(destPath)
+		if err := os.MkdirAll(parent, 0750); err != nil {
+			return "", fmt.Errorf("failed to create output directory: %w", err)
+		}
+	}
+	stage, err := os.MkdirTemp(parent, ".ipsw-kcache-*")
 	if err != nil {
-		return nil, fmt.Errorf("failed to unzip kernelcache: %v", err)
+		return "", fmt.Errorf("failed to create temporary directory to store kernelcache: %w", err)
 	}
+	return stage, nil
+}
 
-	artifacts := make(map[string][]string)
-	for _, kcache := range kcaches {
-		fname := i.GetKernelCacheFileName(kcache)
-		fname = filepath.Join(destPath, fname)
-		fname = filepath.Clean(fname)
+func stagedPath(stage string, job int) string {
+	return filepath.Join(stage, strconv.Itoa(job))
+}
 
-		content, err := os.ReadFile(kcache)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to read Kernelcache")
-		}
+const (
+	// kernelcacheBudget bounds the estimated bytes of kernelcache work in
+	// flight. It only delays work: a member larger than the budget runs alone.
+	// The largest member in 19 IPSWs (iOS 6 to macOS 27) is 34.1 MB, which
+	// weighs 205 MB, so about five such members run at once.
+	kernelcacheBudget = 1 << 30
+	// kernelcacheWeight covers the member, its image of about four times the
+	// size, and one more copy of the member made while decoding.
+	kernelcacheWeight = 6
+)
 
-		kc, err := ParseImg4Data(content)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse im4p kernelcache data: %w", err)
-		}
-
-		dec, err := DecompressData(kc)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decompress kernelcache data: %v", err)
-		}
-
-		if err := os.MkdirAll(filepath.Dir(fname), 0750); err != nil {
-			return nil, fmt.Errorf("failed to create output directory: %v", err)
-		}
-		if err := os.WriteFile(fname, dec, 0660); err != nil {
-			return nil, fmt.Errorf("failed to write decompressed kernelcache: %v", err)
-		}
-		os.Remove(kcache)
-
-		artifacts[fname] = i.GetDevicesForKernelCache(kcache)
+func admissionWeight(size uint64) int64 {
+	if size >= kernelcacheBudget/kernelcacheWeight {
+		return kernelcacheBudget
 	}
+	return int64(size) * kernelcacheWeight
+}
 
+// stageKernelcaches decodes the jobs in parallel. It returns the error of the
+// first failing job in job order and starts no new work after a failure.
+func stageKernelcaches(jobs []kernelcacheJob, stage string) error {
+	budget := semaphore.NewWeighted(kernelcacheBudget)
+	errs := make([]error, len(jobs))
+	var failed atomic.Bool
+	var group errgroup.Group
+	group.SetLimit(runtime.GOMAXPROCS(0))
+	for n, job := range jobs {
+		weight := admissionWeight(job.member.UncompressedSize64)
+		if err := budget.Acquire(context.Background(), weight); err != nil {
+			errs[n] = fmt.Errorf("failed to schedule kernelcache %s: %w", job.member.Name, err)
+			break
+		}
+		if failed.Load() {
+			budget.Release(weight)
+			break
+		}
+		group.Go(func() error {
+			defer budget.Release(weight)
+			if errs[n] = stageKernelcache(job.member, stagedPath(stage, n)); errs[n] != nil {
+				failed.Store(true)
+			}
+			return nil
+		})
+	}
+	_ = group.Wait() // every worker reports through errs and returns nil
+	return cmp.Or(errs...)
+}
+
+func stageKernelcache(f *zip.File, path string) (retErr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			retErr = fmt.Errorf("failed to decompress kernelcache data %s: %v", f.Name, r)
+		}
+	}()
+	content, err := readZipFileExact(f)
+	if err != nil {
+		return fmt.Errorf("failed to unzip kernelcache: %w", err)
+	}
+	kc, err := ParseImg4Data(content)
+	if err != nil {
+		return fmt.Errorf("failed to parse im4p kernelcache data: %w", err)
+	}
+	dec, err := DecompressData(kc)
+	if err != nil {
+		return fmt.Errorf("failed to decompress kernelcache data: %w", err)
+	}
+	if err := os.WriteFile(path, dec, 0660); err != nil {
+		return fmt.Errorf("failed to write decompressed kernelcache: %w", err)
+	}
+	return nil
+}
+
+func publishKernelcaches(jobs []kernelcacheJob, stage string) (map[string][]string, error) {
+	artifacts := make(map[string][]string, len(jobs))
+	for n, job := range jobs {
+		if err := publishKernelcache(stagedPath(stage, n), job.output); err != nil {
+			return nil, fmt.Errorf("failed to write decompressed kernelcache: %w", err)
+		}
+		artifacts[job.output] = job.devices
+	}
 	return artifacts, nil
+}
+
+// publishKernelcache renames staged over output, keeping the permissions of a
+// file it replaces.
+func publishKernelcache(staged, output string) error {
+	if err := os.MkdirAll(filepath.Dir(output), 0750); err != nil {
+		return err
+	}
+	if fi, err := os.Stat(output); err == nil && fi.Mode().IsRegular() {
+		if err := os.Chmod(staged, fi.Mode().Perm()); err != nil {
+			return err
+		}
+	}
+	return os.Rename(staged, output)
 }
 
 // RemoteParse parses plist files in a remote ipsw file
@@ -483,22 +616,30 @@ func RemoteParseWithInfo(i *info.Info, zr *zip.Reader, destPath, device string) 
 	return artifacts, nil
 }
 
+// zipReadHint caps the buffer reserved from a member's declared size. A larger
+// member still reads in full: the buffer grows as its bytes arrive.
+const zipReadHint = 64 << 20
+
+// readZipFileExact reads a member to its end, which also verifies its checksum,
+// and requires the declared size.
 func readZipFileExact(f *zip.File) ([]byte, error) {
-	data := make([]byte, f.UncompressedSize64)
 	rc, err := f.Open()
 	if err != nil {
 		return nil, fmt.Errorf("failed to open kernelcache %s in zip: %v", f.Name, err)
 	}
-	if _, err := io.ReadFull(rc, data); err != nil {
-		if closeErr := rc.Close(); closeErr != nil {
-			return nil, fmt.Errorf("failed to read kernelcache %s: %v (close error: %v)", f.Name, err, closeErr)
-		}
-		return nil, fmt.Errorf("failed to read kernelcache %s: %v", f.Name, err)
+	hint := min(f.UncompressedSize64, zipReadHint) + bytes.MinRead
+	buf := bytes.NewBuffer(make([]byte, 0, hint))
+	_, err = buf.ReadFrom(rc)
+	if err == nil && uint64(buf.Len()) != f.UncompressedSize64 {
+		err = io.ErrUnexpectedEOF
 	}
-	if err := rc.Close(); err != nil {
-		return nil, fmt.Errorf("failed to close kernelcache %s: %v", f.Name, err)
+	if closeErr := rc.Close(); err == nil && closeErr != nil {
+		return nil, fmt.Errorf("failed to close kernelcache %s: %v", f.Name, closeErr)
 	}
-	return data, nil
+	if err != nil {
+		return nil, fmt.Errorf("failed to read kernelcache %s: %w", f.Name, err)
+	}
+	return buf.Bytes(), nil
 }
 
 func GetVersion(m *macho.File) (*Version, error) {

@@ -133,15 +133,60 @@ func funcBodiesFor(image string, m *macho.File) ([]imageFunc, error) {
 	if err != nil {
 		return nil, fmt.Errorf("collect functions for %s: %w", image, err)
 	}
+	code := codeReader{m: m, sections: make(map[*mtypes.Section][]byte)}
 	out := make([]imageFunc, 0, len(funcs))
 	for _, fn := range funcs {
-		data, err := m.GetFunctionData(fn)
+		data, err := code.function(fn)
 		if err != nil {
 			continue
 		}
 		out = append(out, imageFunc{image: image, body: FuncBody{Addr: fn.StartAddr, Code: data}})
 	}
 	return out, nil
+}
+
+// codeReader slices function bodies out of code sections that it reads once.
+type codeReader struct {
+	m        *macho.File
+	sections map[*mtypes.Section][]byte // nil data: the section cannot be read
+}
+
+// function returns the bytes of fn. A function that does not lie wholly inside
+// one readable code section is read on its own.
+func (r *codeReader) function(fn mtypes.Function) ([]byte, error) {
+	for _, sec := range r.m.Sections {
+		if !holdsFunction(sec, fn) {
+			continue
+		}
+		if data := r.section(sec); data != nil {
+			start, end := fn.StartAddr-sec.Addr, fn.EndAddr-sec.Addr
+			return data[start:end:end], nil
+		}
+		break
+	}
+	return r.m.GetFunctionData(fn)
+}
+
+func holdsFunction(sec *mtypes.Section, fn mtypes.Function) bool {
+	if !sec.Flags.IsPureInstructions() && !sec.Flags.IsSomeInstructions() {
+		return false
+	}
+	return fn.StartAddr < fn.EndAddr && fn.StartAddr >= sec.Addr && fn.EndAddr-sec.Addr <= sec.Size
+}
+
+func (r *codeReader) section(sec *mtypes.Section) []byte {
+	data, ok := r.sections[sec]
+	if !ok {
+		// Read through the same address path as a single function.
+		var err error
+		whole := mtypes.Function{StartAddr: sec.Addr, EndAddr: sec.Addr + sec.Size}
+		data, err = r.m.GetFunctionData(whole)
+		if err != nil {
+			data = nil
+		}
+		r.sections[sec] = data
+	}
+	return data
 }
 
 func functionsForScan(funcs []mtypes.Function, generate func() ([]mtypes.Function, error)) ([]mtypes.Function, error) {

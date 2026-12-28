@@ -840,31 +840,54 @@ func (d *Diff) unmountSystemOsDMGs() error {
 
 func (d *Diff) extractKernelcaches() error {
 	if d.Old.InputMode == inputModeOTA {
-		oldMember, newMember, err := selectOTAKernelcachePair(&d.Old, &d.New)
-		if err != nil {
-			return fmt.Errorf("failed to select OTA kernelcache pair: %w", err)
-		}
-		if err := extractOTAKernelcache(&d.Old, oldMember, d.Old.Folder); err != nil {
-			return fmt.Errorf("failed to extract 'Old' OTA kernelcache: %w", err)
-		}
-		if err := extractOTAKernelcache(&d.New, newMember, d.New.Folder); err != nil {
-			return fmt.Errorf("failed to extract 'New' OTA kernelcache: %w", err)
-		}
-		return nil
+		return d.extractOTAKernelcaches()
 	}
+	return d.extractIPSWKernelcaches()
+}
 
-	// Both explicit and implicit selection use manifest order. This avoids
-	// map iteration picking a different kernel for the same selected metadata.
-	var err error
-	d.Old.Kernel.Path, err = extractSelectedKernelcache(d.Old.Info, d.Old.IPSWPath, d.Old.Folder)
+func (d *Diff) extractOTAKernelcaches() error {
+	oldMember, newMember, err := selectOTAKernelcachePair(&d.Old, &d.New)
 	if err != nil {
-		return fmt.Errorf("Old IPSW: %w", err)
+		return fmt.Errorf("failed to select OTA kernelcache pair: %w", err)
 	}
-	d.New.Kernel.Path, err = extractSelectedKernelcache(d.New.Info, d.New.IPSWPath, d.New.Folder)
-	if err != nil {
-		return fmt.Errorf("New IPSW: %w", err)
+	if err := extractOTAKernelcache(&d.Old, oldMember, d.Old.Folder); err != nil {
+		return fmt.Errorf("failed to extract 'Old' OTA kernelcache: %w", err)
+	}
+	if err := extractOTAKernelcache(&d.New, newMember, d.New.Folder); err != nil {
+		return fmt.Errorf("failed to extract 'New' OTA kernelcache: %w", err)
 	}
 	return nil
+}
+
+// extractIPSWKernelcaches extracts both sides at once, unless they share an
+// output folder and New has to be written after Old. New.Kernel.Path is set
+// only when both sides succeed. Both explicit and implicit selection use
+// manifest order, so map iteration cannot pick a different kernel.
+func (d *Diff) extractIPSWKernelcaches() error {
+	var wg sync.WaitGroup
+	var newPath string
+	var newErr error
+	extractNew := func() {
+		newPath, newErr = extractSelectedKernelcache(d.New.Info, d.New.IPSWPath, d.New.Folder)
+		if newErr != nil {
+			newErr = fmt.Errorf("New IPSW: %w", newErr)
+		}
+	}
+	shared := d.Old.Folder == d.New.Folder
+	if !shared {
+		wg.Go(extractNew)
+	}
+	oldPath, oldErr := extractSelectedKernelcache(d.Old.Info, d.Old.IPSWPath, d.Old.Folder)
+	wg.Wait()
+	d.Old.Kernel.Path = oldPath
+	if oldErr != nil {
+		return errors.Join(fmt.Errorf("Old IPSW: %w", oldErr), newErr)
+	}
+	if shared {
+		extractNew()
+	}
+	d.New.Kernel.Path = newPath
+	return newErr
 }
 
 // ensureKernelcachePaths populates d.Old.Kernel.Path / d.New.Kernel.Path when

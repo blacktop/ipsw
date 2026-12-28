@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/apex/log"
 	"github.com/blacktop/ipsw/internal/utils"
@@ -28,9 +29,13 @@ var procsData []byte
 var ErrorCryptexNotFound = errors.New("cryptex not found")
 
 // Info in the info object
+// Plists and DeviceTrees must not change after the first kernelcache name or
+// device lookup, which caches what it reads from them.
 type Info struct {
 	Plists      *plist.Plists
 	DeviceTrees map[string]*devicetree.DeviceTree
+
+	kernels kernelCacheIndex
 }
 
 type processors struct {
@@ -77,27 +82,20 @@ func (p *ProcessorDB) GetProcessor(cpuid string) (*processors, error) {
 	return nil, fmt.Errorf("failed to find processor for '%s'", cpuid)
 }
 
-// getProcessors reads the processors from embedded JSON
-func getProcessor(cpuid string) (processors, error) {
-	var ps []processors
+var processorDB = sync.OnceValues(GetProcessorDB)
 
-	zr, err := gzip.NewReader(bytes.NewReader(procsData))
+// getProcessor looks up a processor in the embedded database, loaded once.
+func getProcessor(cpuid string) (processors, error) {
+	db, err := processorDB()
 	if err != nil {
 		return processors{}, err
 	}
-	defer zr.Close()
 
-	if err := json.NewDecoder(zr).Decode(&ps); err != nil {
-		return processors{}, fmt.Errorf("failed unmarshaling procs.gz data: %w", err)
+	p, err := db.GetProcessor(cpuid)
+	if err != nil {
+		return processors{}, err
 	}
-
-	for _, p := range ps {
-		if strings.EqualFold(p.CPUID, cpuid) {
-			return p, nil
-		}
-	}
-
-	return processors{}, fmt.Errorf("failed to find processor for %s", cpuid)
+	return *p, nil
 }
 
 func (i *Info) String() string {
@@ -628,34 +626,76 @@ func (i *Info) GetKernelCacheFileName(kc string) string {
 
 // GetDevicesForKernelCache returns a sorted array of devices that support the kernelcache
 func (i *Info) GetDevicesForKernelCache(kc string) []string {
-	var devices []string
 	if i.Plists == nil || i.Plists.BuildManifest == nil {
 		return nil
 	}
+	return slices.Clone(i.kernelCacheDevices(filepath.Base(kc)))
+}
 
-	for bconf, kcache := range i.Plists.BuildManifest.GetKernelCaches() {
-		if utils.StrSliceHas(kcache, filepath.Base(kc)) {
-			var matchedDeviceTree bool
-			for _, dtree := range i.DeviceTrees {
-				if dtree == nil {
-					continue
-				}
-				dt, err := dtree.Summary()
-				if err != nil {
-					continue
-				}
-				if strings.EqualFold(bconf, dt.BoardConfig) {
-					matchedDeviceTree = true
-					devices = append(devices, dt.ProductType)
-				}
-			}
-			if !matchedDeviceTree {
-				devices = append(devices, i.getDevicesForBuildIdentityKernelCache(filepath.Base(kc), bconf)...)
+// kernelCacheIndex holds the lookups behind kernelcache names. The maps are
+// built once and then only read; devices memoizes one list per basename.
+type kernelCacheIndex struct {
+	once     sync.Once
+	boards   map[string][]string // lowercase manifest path -> board configs
+	products map[string][]string // lowercase board config -> DeviceTree products
+	families map[string][]string // name without extension -> basenames
+	devices  sync.Map            // basename -> []string
+}
+
+func (i *Info) kernelCacheLookup() *kernelCacheIndex {
+	idx := &i.kernels
+	idx.once.Do(func() {
+		idx.products = i.deviceTreeProducts()
+		idx.boards = make(map[string][]string)
+		idx.families = make(map[string][]string)
+		for bconf, kcaches := range i.Plists.GetKernelCaches() {
+			for _, kc := range kcaches {
+				key := strings.ToLower(kc)
+				idx.boards[key] = append(idx.boards[key], bconf)
+				base := filepath.Base(kc)
+				prefix := strings.TrimSuffix(base, filepath.Ext(base))
+				idx.families[prefix] = utils.UniqueAppend(idx.families[prefix], base)
 			}
 		}
-	}
+	})
+	return idx
+}
 
-	return utils.SortDevices(utils.Unique(devices))
+func (i *Info) deviceTreeProducts() map[string][]string {
+	products := make(map[string][]string, len(i.DeviceTrees))
+	for _, dtree := range i.DeviceTrees {
+		if dtree == nil {
+			continue
+		}
+		dt, err := dtree.Summary()
+		if err != nil {
+			continue
+		}
+		board := strings.ToLower(dt.BoardConfig)
+		products[board] = append(products[board], dt.ProductType)
+	}
+	return products
+}
+
+// kernelCacheDevices returns the cached device list, which callers must not modify.
+func (i *Info) kernelCacheDevices(base string) []string {
+	idx := i.kernelCacheLookup()
+	if cached, ok := idx.devices.Load(base); ok {
+		if devices, ok := cached.([]string); ok {
+			return devices
+		}
+	}
+	var devices []string
+	for _, bconf := range idx.boards[strings.ToLower(base)] {
+		if products, ok := idx.products[strings.ToLower(bconf)]; ok {
+			devices = append(devices, products...)
+		} else {
+			devices = append(devices, i.getDevicesForBuildIdentityKernelCache(base, bconf)...)
+		}
+	}
+	devices = utils.SortDevices(utils.Unique(devices))
+	idx.devices.Store(base, devices)
+	return devices
 }
 
 // GetKernelCacheForDevice returns the kernelcache path(s) for a given device ProductType (e.g., "Mac16,8", "iPhone17,1")
@@ -746,25 +786,11 @@ func (i *Info) kernelCacheDeviceListCollides(kc string, devices []string) bool {
 	}
 
 	base := filepath.Base(kc)
+	// Different variants retain distinct prefixes after replacing the board suffix.
 	prefix := strings.TrimSuffix(base, filepath.Ext(base))
-	seen := make(map[string]struct{})
-	for _, kcaches := range i.Plists.BuildManifest.GetKernelCaches() {
-		for _, otherKC := range kcaches {
-			otherBase := filepath.Base(otherKC)
-			if otherBase == base {
-				continue
-			}
-			// Different variants retain distinct prefixes after replacing the board suffix.
-			if strings.TrimSuffix(otherBase, filepath.Ext(otherBase)) != prefix {
-				continue
-			}
-			if _, ok := seen[otherBase]; ok {
-				continue
-			}
-			seen[otherBase] = struct{}{}
-			if slices.Equal(devices, i.GetDevicesForKernelCache(otherBase)) {
-				return true
-			}
+	for _, other := range i.kernelCacheLookup().families[prefix] {
+		if other != base && slices.Equal(devices, i.kernelCacheDevices(other)) {
+			return true
 		}
 	}
 

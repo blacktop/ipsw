@@ -32,7 +32,10 @@ package pacx
 // edges are not.
 
 import (
-	"sort"
+	"cmp"
+	"runtime"
+	"slices"
+	"sync"
 
 	"github.com/blacktop/arm64-cgo/disassemble"
 	"github.com/blacktop/ipsw/pkg/xref"
@@ -74,6 +77,9 @@ type FuncBody struct {
 	Code []byte
 }
 
+// parallelFuncs is the function count below which one goroutine is used.
+const parallelFuncs = 256
+
 // BuildCallSiteIndex scans each function body for register-form BLRAA/BLRAB
 // calls and returns the (offset, hash) -> call-site index. A window <= 0 uses
 // DefaultCallSiteWindow. Per-key call sites are sorted for deterministic output.
@@ -81,14 +87,35 @@ func BuildCallSiteIndex(funcs []FuncBody, window int) CallSiteIndex {
 	if window <= 0 {
 		window = DefaultCallSiteWindow
 	}
+	workers := min(runtime.GOMAXPROCS(0), len(funcs))
+	if len(funcs) < parallelFuncs {
+		workers = 1
+	}
+	parts := make([]CallSiteIndex, workers)
+	var wg sync.WaitGroup
+	for w := 1; w < workers; w++ {
+		chunk := funcs[w*len(funcs)/workers : (w+1)*len(funcs)/workers]
+		wg.Go(func() { parts[w] = scanFuncs(chunk, window) })
+	}
+	idx := scanFuncs(funcs[:len(funcs)/workers], window)
+	wg.Wait()
+	for _, part := range parts[1:] {
+		for key, sites := range part {
+			idx[key] = append(idx[key], sites...)
+		}
+	}
+	idx.sortSites()
+	return idx
+}
+
+// scanFuncs indexes one run of functions. It reuses one decode buffer: scan
+// copies only scalar fields out of each decoded slice.
+func scanFuncs(funcs []FuncBody, window int) CallSiteIndex {
 	idx := make(CallSiteIndex)
-	// Reuse one decode buffer across functions; scan copies only scalar fields
-	// out of each decoded slice, so nothing outlives the iteration.
 	var dec xref.Scanner
 	for _, fb := range funcs {
 		idx.scan(dec.Decode(fb.Code, fb.Addr), fb.Addr, window)
 	}
-	idx.sortSites()
 	return idx
 }
 
@@ -98,15 +125,25 @@ func (idx CallSiteIndex) Sites(offset uint64, hash uint16) []CallSite {
 }
 
 func (idx CallSiteIndex) sortSites() {
-	for k := range idx {
-		sites := idx[k]
-		sort.Slice(sites, func(i, j int) bool {
-			if sites[i].Addr != sites[j].Addr {
-				return sites[i].Addr < sites[j].Addr
-			}
-			return sites[i].CallerFuncAddr < sites[j].CallerFuncAddr
-		})
+	for _, sites := range idx {
+		slices.SortFunc(sites, compareSites)
 	}
+}
+
+// compareSites orders by every field of CallSite, so equal sites are identical.
+func compareSites(a, b CallSite) int {
+	return cmp.Or(
+		cmp.Compare(a.Addr, b.Addr),
+		cmp.Compare(a.CallerFuncAddr, b.CallerFuncAddr),
+		cmp.Compare(keyRank(a.KeyB), keyRank(b.KeyB)),
+	)
+}
+
+func keyRank(keyB bool) int {
+	if keyB {
+		return 1
+	}
+	return 0
 }
 
 func (idx CallSiteIndex) scan(instrs []xref.Instruction, funcAddr uint64, window int) {

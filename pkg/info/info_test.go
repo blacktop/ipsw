@@ -3,6 +3,7 @@ package info
 import (
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/blacktop/ipsw/pkg/devicetree"
@@ -287,5 +288,89 @@ func TestAbbreviatedDevListToleratesMissingModelSeparator(t *testing.T) {
 	}
 	if got := getAbbreviatedDevList(devices); got != "iPhone1,1_iPhone1x" {
 		t.Fatalf("getAbbreviatedDevList() = %q", got)
+	}
+}
+
+func TestGetProcessorMatchesDatabase(t *testing.T) {
+	db, err := GetProcessorDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpuid := (*db)[0].CPUID
+	want, err := db.GetProcessor(cpuid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		got, err := getProcessor(strings.ToUpper(cpuid))
+		if err != nil || got.Name != want.Name || got.CPUISA != want.CPUISA {
+			t.Fatalf("getProcessor(%q) = %q, %v; want %q", cpuid, got.Name, err, want.Name)
+		}
+	}
+	if _, err := getProcessor("not-a-cpu"); err == nil {
+		t.Fatal("unknown processor was found")
+	}
+}
+
+func namingInfo() *Info {
+	const shared = "kernelcache.release.shared"
+	inf := &Info{
+		Plists:      &plist.Plists{BuildManifest: &plist.BuildManifest{}},
+		DeviceTrees: map[string]*devicetree.DeviceTree{},
+	}
+	inf.Plists.BuildIdentities = []plist.BuildIdentity{
+		testBuildIdentity("iPhone1,1", "a1ap", shared),
+		testBuildIdentity("iPhone1,2", "a2ap", shared),
+		testBuildIdentity("iPhone2,1", "b1ap", "kernelcache.release.solo"),
+		testBuildIdentity("iPhone2,1", "b1ap", "kernelcache.research.solo"),
+	}
+	// Only one board of the shared kernelcache has a DeviceTree.
+	inf.DeviceTrees["DeviceTree.a1ap"] = &devicetree.DeviceTree{"device-tree": devicetree.Properties{
+		"children": []devicetree.DeviceTree{}, "model": "iPhone9,9", "compatible": []string{"A1AP"},
+	}}
+	return inf
+}
+
+func TestKernelCacheNamesAreStableUnderConcurrentLookups(t *testing.T) {
+	want := map[string]string{
+		"kernelcache.release.shared": "kernelcache.release.iPhone1,2_iPhone9,9",
+		"kernelcache.release.solo":   "kernelcache.release.iPhone2,1",
+		"kernelcache.research.solo":  "kernelcache.research.iPhone2,1",
+		"kernelcache.release.absent": "kernelcache.release.absent",
+	}
+	inf := namingInfo()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for path, name := range want {
+				if got := inf.GetKernelCacheFileName("Firmware/" + path); got != name {
+					t.Errorf("GetKernelCacheFileName(%q) = %q, want %q", path, got, name)
+				}
+				devices := inf.GetDevicesForKernelCache(path)
+				if len(devices) > 0 {
+					devices[0] = "changed"
+				}
+			}
+		})
+	}
+	wg.Wait()
+	devices := inf.GetDevicesForKernelCache("kernelcache.release.shared")
+	if !slices.Equal(devices, []string{"iPhone1,2", "iPhone9,9"}) {
+		t.Fatalf("devices = %v after callers changed their copies", devices)
+	}
+}
+
+func TestForDeviceDoesNotInheritKernelCacheLookups(t *testing.T) {
+	inf := namingInfo()
+	const shared = "kernelcache.release.shared"
+	if got := inf.GetDevicesForKernelCache(shared); len(got) != 2 {
+		t.Fatalf("devices = %v, want two", got)
+	}
+	selected, err := inf.ForDevice("iPhone1,2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := selected.GetDevicesForKernelCache(shared); !slices.Equal(got, []string{"iPhone1,2"}) {
+		t.Fatalf("selected devices = %v, want iPhone1,2", got)
 	}
 }
