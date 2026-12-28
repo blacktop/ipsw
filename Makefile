@@ -38,8 +38,8 @@ _require-sandbox:
 	}
 
 # GoReleaser links prebuilt offline-engine archives; IPSW_FP_MANIFEST names their manifest.
-IPSW_FP_MANIFEST ?= $(HOME)/Library/Caches/ipsw-fp/engine/current/manifest.json
-export IPSW_FP_REPLAY ?= $(HOME)/Library/Caches/ipsw-fp/replay.json
+IPSW_FP_MANIFEST ?= $(HOME)/Developer/Data/ipsw/engine/current/manifest.json
+export IPSW_FP_REPLAY ?= $(HOME)/Developer/Data/ipsw/replay.json
 GORELEASER := hack/goreleaser/with-engine run "$(IPSW_FP_MANIFEST)" goreleaser
 
 .PHONY: _require-engine
@@ -79,6 +79,7 @@ release: _require-sandbox _require-engine ## Build, test and publish the NEXT_VE
 	  exit 1; \
 	}
 	@tag=$(RELEASE_TAG); echo " > Creating Release $$tag"; \
+	python3 -c 'import json, pathlib, sys; s = json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8")).get("source"); print(" > Release manifest:", ", ".join(f"{k}={str(v)[:8]}" for k, v in sorted(s.items()))) if isinstance(s, dict) and s else None' "$(RELEASE_MANIFEST)" && \
 	$(RELEASE) build $$tag "$(RELEASE_MANIFEST)" && \
 	hack/goreleaser/test-engine run dist && \
 	$(RELEASE) publish $$tag "$(RELEASE_MANIFEST)"
