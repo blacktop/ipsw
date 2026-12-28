@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/MakeNowJust/heredoc/v2"
 	"github.com/apex/log"
@@ -315,7 +316,7 @@ func extractFromCache(dscPath string, dylibs []string, o extractOptions) error {
 		}
 	}
 
-	extraction := cacheExtraction{f: f, folder: folder, o: o}
+	extraction := newCacheExtraction(f, folder, o)
 	if o.all {
 		return extraction.extractAll(dscPath)
 	}
@@ -339,6 +340,29 @@ type cacheExtraction struct {
 	f      *dyld.File
 	folder string
 	o      extractOptions
+	// stubs returns the stub islands, which are the same for each image. The
+	// result is shared and must not be changed.
+	stubs func() ([]macho.Symbol, error)
+}
+
+func newCacheExtraction(f *dyld.File, folder string, o extractOptions) cacheExtraction {
+	return cacheExtraction{f: f, folder: folder, o: o, stubs: stubSymbols(f.GetStubIslands)}
+}
+
+// stubSymbols returns the stub islands in address order, which is a total order
+// as each address maps to one name. They are loaded on the first call only.
+func stubSymbols(load func() (map[uint64]string, error)) func() ([]macho.Symbol, error) {
+	return sync.OnceValues(func() ([]macho.Symbol, error) {
+		islands, err := load()
+		if err != nil {
+			return nil, err
+		}
+		stubs := make([]macho.Symbol, 0, len(islands))
+		for _, addr := range slices.Sorted(maps.Keys(islands)) {
+			stubs = append(stubs, macho.Symbol{Name: islands[addr], Value: addr})
+		}
+		return stubs, nil
+	})
 }
 
 func (c cacheExtraction) extractAll(dscPath string) error {
@@ -461,14 +485,9 @@ func (c cacheExtraction) symbols(
 	}
 	if c.o.stubs {
 		log.Info("Adding Stub Islands symbols")
-		stubIslands, err := c.f.GetStubIslands()
+		stubs, err := c.stubs()
 		if err != nil {
 			return nil, err
-		}
-		// Each address maps to one name, so address order is a total order.
-		stubs := make([]macho.Symbol, 0, len(stubIslands))
-		for _, addr := range slices.Sorted(maps.Keys(stubIslands)) {
-			stubs = append(stubs, macho.Symbol{Name: stubIslands[addr], Value: addr})
 		}
 		syms = appendNewSymbols(syms, m, stubs)
 	}
@@ -493,6 +512,8 @@ func appendNewSymbols(syms []macho.Symbol, m *macho.File, added []macho.Symbol) 
 			seen[nameAt{sym.Name, sym.Value}] = struct{}{}
 		}
 	}
+	sections := newSymbolSections(m.Sections)
+	syms = slices.Grow(syms, len(added))
 	for _, sym := range added {
 		key := nameAt{sym.Name, sym.Value}
 		if _, ok := seen[key]; ok {
@@ -500,15 +521,47 @@ func appendNewSymbols(syms []macho.Symbol, m *macho.File, added []macho.Symbol) 
 		}
 		seen[key] = struct{}{}
 		sym.Type, sym.Sect, sym.Desc = types.N_ABS, 0, 0
-		for idx, sec := range m.Sections {
-			if idx < math.MaxUint8 && sec.Addr <= sym.Value && sym.Value-sec.Addr < sec.Size {
-				sym.Type, sym.Sect = types.N_SECT, uint8(idx+1)
-				break
-			}
+		if sect := sections.find(sym.Value); sect != 0 {
+			sym.Type, sym.Sect = types.N_SECT, sect
 		}
 		syms = append(syms, sym)
 	}
 	return syms
+}
+
+// symbolSections are the sections of an image that a symbol can refer to, and
+// the first and last address in any of them.
+type symbolSections struct {
+	sections    []*types.Section
+	first, last uint64
+}
+
+func newSymbolSections(sections []*types.Section) symbolSections {
+	s := symbolSections{sections[:min(len(sections), math.MaxUint8)], math.MaxUint64, 0}
+	for _, sec := range s.sections {
+		if sec.Size == 0 {
+			continue
+		}
+		last := sec.Addr + sec.Size - 1
+		if last < sec.Addr {
+			last = math.MaxUint64
+		}
+		s.first, s.last = min(s.first, sec.Addr), max(s.last, last)
+	}
+	return s
+}
+
+// find returns the number of the section that holds addr, or 0 if none does.
+func (s symbolSections) find(addr uint64) uint8 {
+	if addr < s.first || addr > s.last {
+		return 0
+	}
+	for idx, sec := range s.sections {
+		if sec.Addr <= addr && addr-sec.Addr < sec.Size {
+			return uint8(idx + 1)
+		}
+	}
+	return 0
 }
 
 // objcSymbols names a dylib's ObjC protocols, classes, categories and methods

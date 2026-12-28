@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -881,6 +883,110 @@ func ForEachMachoSlicesStrict(folder string, handler func(string, []*macho.File)
 	})
 }
 
+// Im4pPair is an im4p member of two IPSWs. The side of an IPSW without it is nil.
+type Im4pPair struct {
+	Name     string
+	Old, New *zip.File
+}
+
+// PairIm4ps matches the im4p members of two IPSWs by name, in name order.
+func PairIm4ps(oldFiles, newFiles []*zip.File) []Im4pPair {
+	pairs := make(map[string]Im4pPair)
+	for _, member := range listIm4ps(oldFiles) {
+		pairs[member.name] = Im4pPair{Name: member.name, Old: member.file}
+	}
+	for _, member := range listIm4ps(newFiles) {
+		pair := pairs[member.name]
+		pair.Name, pair.New = member.name, member.file
+		pairs[member.name] = pair
+	}
+	return slices.SortedFunc(maps.Values(pairs), func(a, b Im4pPair) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+}
+
+// Unchanged reports whether both IPSWs have the member with the same bytes.
+func (p Im4pPair) Unchanged() (bool, error) {
+	if p.Old == nil || p.New == nil || p.Old.CRC32 != p.New.CRC32 ||
+		p.Old.UncompressedSize64 != p.New.UncompressedSize64 {
+		return false, nil
+	}
+	// Different bytes can have the same checksum.
+	same, err := equalMembers(p.Old, p.New)
+	if err != nil {
+		return false, fmt.Errorf("failed to compare im4p file %s: %w", p.Name, err)
+	}
+	return same, nil
+}
+
+var errDifferent = errors.New("different content")
+
+// equalMembers compares two members of the same declared size.
+func equalMembers(a, b *zip.File) (bool, error) {
+	ra, err := a.Open()
+	if err != nil {
+		return false, err
+	}
+	defer ra.Close()
+	rb, err := b.Open()
+	if err != nil {
+		return false, err
+	}
+	defer rb.Close()
+	_, err = io.Copy(&matchWriter{want: rb}, ra)
+	if errors.Is(err, errDifferent) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	// Reads up to the end, which is where the checksum is verified.
+	rest, err := io.Copy(io.Discard, rb)
+	return rest == 0 && err == nil, err
+}
+
+// matchWriter fails with errDifferent unless it is given the bytes of want.
+type matchWriter struct {
+	want io.Reader
+	buf  []byte
+}
+
+func (w *matchWriter) Write(p []byte) (int, error) {
+	w.buf = slices.Grow(w.buf[:0], len(p))[:len(p)]
+	if _, err := io.ReadFull(w.want, w.buf); err != nil {
+		return 0, err
+	}
+	if !bytes.Equal(p, w.buf) {
+		return 0, errDifferent
+	}
+	return len(p), nil
+}
+
+type im4pMember struct {
+	name string
+	file *zip.File
+}
+
+// listIm4ps returns the im4p members in archive order. Of members with the same
+// name the last one counts, as if they were extracted over each other.
+func listIm4ps(files []*zip.File) []im4pMember {
+	var members []im4pMember
+	index := make(map[string]int)
+	for _, f := range files {
+		if filepath.Ext(f.Name) != ".im4p" || f.FileInfo().IsDir() {
+			continue
+		}
+		name := filepath.ToSlash(filepath.Clean(f.Name))
+		if at, ok := index[name]; ok {
+			members[at].file = f
+			continue
+		}
+		index[name] = len(members)
+		members = append(members, im4pMember{name, f})
+	}
+	return members
+}
+
 // ForEachIm4pInIPSW walks the IPSW and calls the handler for each im4p
 // firmware Mach-O file found. skippedUnsupportedExclave is called for Exclave
 // app bundles that parse as a known but unsupported bundle type.
@@ -889,153 +995,130 @@ func ForEachIm4pInIPSW(
 	handler func(string, *macho.File) error,
 	skippedUnsupportedExclave func(string),
 ) error {
-	tmpDIR, err := os.MkdirTemp("", "ipsw_extract_im4p")
+	r, err := zip.OpenReader(ipswPath)
 	if err != nil {
-		return fmt.Errorf("failed to create temporary directory to store im4ps: %v", err)
+		return fmt.Errorf("failed to open IPSW: %w", err)
 	}
-	defer os.RemoveAll(tmpDIR)
-
-	im4ps, err := extractIM4PsInIPSW(ipswPath, tmpDIR)
-	if err != nil {
-		return fmt.Errorf("failed to unzip im4p: %v", err)
-	}
-
-	for _, im4pFile := range im4ps {
-		if reArmFwIm4p.MatchString(im4pFile.path) {
-			im4p, err := img4.OpenPayload(im4pFile.path)
-			if err != nil {
-				return fmt.Errorf("failed to open im4p file %s: %v", im4pFile.name, err)
-			}
-			im4pData, err := im4p.GetData()
-			if err != nil {
-				return fmt.Errorf("failed to get data from im4p file %s: %v", im4pFile.name, err)
-			}
-			ftab, err := ftab.Parse(bytes.NewReader(im4pData))
-			if err != nil {
-				return fmt.Errorf("failed to parse ftab: %v", err)
-			}
-			for _, entry := range ftab.Entries {
-				data, err := io.ReadAll(entry)
-				if err != nil {
-					return fmt.Errorf("failed to read ftab entry: %v", err)
-				}
-				if m, err := macho.NewFile(bytes.NewReader(data)); err == nil {
-					name := FirmwareMemberKey(im4pFile.name, "agx_"+filepath.Base(string(entry.Tag[:])))
-					if err := handler(name, m); err != nil {
-						return fmt.Errorf("failed to handle macho %s: %w", name, err)
-					}
-				}
-			}
-			ftab.Close()
-		} else if reExclaveBundleIm4p.MatchString(im4pFile.path) {
-			im4p, err := img4.OpenPayload(im4pFile.path)
-			if err != nil {
-				return fmt.Errorf("failed to open im4p file %s: %v", im4pFile.name, err)
-			}
-			data, err := im4p.GetData()
-			if err != nil {
-				return fmt.Errorf("failed to get data from im4p file %s: %v", im4pFile.name, err)
-			}
-			im4pName := im4pFile.name
-			outDir := filepath.Join(tmpDIR, "exclave", filepath.FromSlash(im4pName))
-			out, err := fwcmd.ExtractExclaveCores(data, outDir)
-			if err != nil {
-				if errors.Is(err, fwcmd.ErrUnsupportedExclaveAppBundleType) {
-					if skippedUnsupportedExclave != nil {
-						skippedUnsupportedExclave(im4pName)
-					}
-					log.WithError(err).Warnf("skipping unsupported exclave apps FW %s", im4pName)
-					continue
-				}
-				return fmt.Errorf("failed to split exclave apps FW %s: %w", im4pName, err)
-			}
-			for _, f := range out {
-				if m, err := macho.Open(f); err == nil {
-					name := FirmwareMemberKey(im4pName, "exclave_"+filepath.Base(f))
-					if err := handler(name, m); err != nil {
-						return fmt.Errorf("failed to handle macho %s: %w", f, err)
-					}
-					m.Close()
-				}
-			}
-		} else {
-			im4p, err := img4.OpenPayload(im4pFile.path)
-			if err != nil {
-				return fmt.Errorf("failed to open im4p file %s: %v", im4pFile.name, err)
-			}
-			data, err := im4p.GetData()
-			if err != nil {
-				return fmt.Errorf("failed to get data from im4p file %s: %v", im4pFile.name, err)
-			}
-			if m, err := macho.NewFile(bytes.NewReader(data)); err == nil {
-				name := FirmwareMemberKey(im4pFile.name, "")
-				if err := handler(name, m); err != nil {
-					return fmt.Errorf("failed to handle macho %s: %w", name, err)
-				}
-				m.Close()
-			} else {
-				log.Debugf("failed to parse %s data as macho: %v", im4pFile.name, err)
-			}
+	defer r.Close()
+	for _, member := range listIm4ps(r.File) {
+		err := ForEachMachoInIm4p(member.name, member.file, handler, skippedUnsupportedExclave)
+		if err != nil {
+			return err
 		}
 	}
-
 	return nil
 }
 
-type im4pExtraction struct {
-	name string
-	path string
-}
-
-func extractIM4PsInIPSW(ipswPath, dest string) ([]im4pExtraction, error) {
-	r, err := zip.OpenReader(ipswPath)
+// ForEachMachoInIm4p calls handler for each Mach-O in one im4p member of an
+// IPSW, with a key that starts with the member's name. See ForEachIm4pInIPSW
+// for skippedUnsupportedExclave. Different members can be read concurrently.
+func ForEachMachoInIm4p(
+	name string, f *zip.File,
+	handler func(string, *macho.File) error,
+	skippedUnsupportedExclave func(string),
+) error {
+	data, err := readIm4p(f)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("failed to read im4p file %s: %w", name, err)
 	}
-	defer r.Close()
-
-	if err := os.MkdirAll(dest, 0o750); err != nil {
-		return nil, err
+	switch {
+	case reArmFwIm4p.MatchString(name):
+		return forEachFtabMacho(name, data, handler)
+	case reExclaveBundleIm4p.MatchString(name):
+		err := forEachExclaveMacho(name, data, handler)
+		if !errors.Is(err, fwcmd.ErrUnsupportedExclaveAppBundleType) {
+			return err
+		}
+		if skippedUnsupportedExclave != nil {
+			skippedUnsupportedExclave(name)
+		}
+		log.WithError(err).Warnf("skipping unsupported exclave apps FW %s", name)
+		return nil
 	}
-
-	var out []im4pExtraction
-	for _, f := range r.File {
-		if filepath.Ext(f.Name) != ".im4p" || f.FileInfo().IsDir() {
-			continue
-		}
-		name := filepath.ToSlash(filepath.Clean(f.Name))
-		path, err := utils.SanitizeArchivePath(dest, filepath.FromSlash(name))
-		if err != nil {
-			return nil, err
-		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-			return nil, err
-		}
-		if err := extractZipMember(f, path); err != nil {
-			return nil, err
-		}
-		utils.Indent(log.Debug, 2)(fmt.Sprintf("Extracted %s from %s", path, filepath.Base(ipswPath)))
-		out = append(out, im4pExtraction{name: name, path: path})
+	m, err := macho.NewFile(bytes.NewReader(data))
+	if err != nil {
+		log.Debugf("failed to parse %s data as macho: %v", name, err)
+		return nil
 	}
-	return out, nil
+	return handleFirmwareMacho(FirmwareMemberKey(name, ""), m, handler)
 }
 
-func extractZipMember(f *zip.File, path string) error {
+// readIm4p returns the decompressed payload of an im4p member.
+func readIm4p(f *zip.File) ([]byte, error) {
 	rc, err := f.Open()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rc.Close()
-
-	of, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
+	data, err := io.ReadAll(rc)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := io.Copy(of, rc); err != nil {
-		_ = of.Close()
-		return err
+	im4p, err := img4.ParsePayload(data)
+	if err != nil {
+		return nil, err
 	}
-	return of.Close()
+	return im4p.GetData()
+}
+
+func forEachFtabMacho(name string, data []byte, handler func(string, *macho.File) error) error {
+	table, err := ftab.Parse(bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("failed to parse ftab %s: %w", name, err)
+	}
+	defer table.Close()
+	for _, entry := range table.Entries {
+		data, err := io.ReadAll(entry)
+		if err != nil {
+			return fmt.Errorf("failed to read ftab entry of %s: %w", name, err)
+		}
+		m, err := macho.NewFile(bytes.NewReader(data))
+		if err != nil {
+			continue // not every entry is a Mach-O
+		}
+		key := FirmwareMemberKey(name, "agx_"+filepath.Base(string(entry.Tag[:])))
+		if err := handleFirmwareMacho(key, m, handler); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// forEachExclaveMacho splits the bundle into a temporary folder of its own.
+func forEachExclaveMacho(
+	name string, data []byte, handler func(string, *macho.File) error,
+) (err error) {
+	dir, err := os.MkdirTemp("", "ipsw_extract_im4p")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary directory for %s: %w", name, err)
+	}
+	defer func() { err = withCleanup(err, os.RemoveAll(dir)) }()
+	files, err := fwcmd.ExtractExclaveCores(data, dir)
+	if err != nil {
+		return fmt.Errorf("failed to split exclave apps FW %s: %w", name, err)
+	}
+	for _, file := range files {
+		m, err := macho.Open(file)
+		if err != nil {
+			continue // not every file is a Mach-O
+		}
+		key := FirmwareMemberKey(name, "exclave_"+filepath.Base(file))
+		if err := handleFirmwareMacho(key, m, handler); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// handleFirmwareMacho closes m after the call.
+func handleFirmwareMacho(
+	key string, m *macho.File, handler func(string, *macho.File) error,
+) error {
+	defer m.Close()
+	if err := handler(key, m); err != nil {
+		return fmt.Errorf("failed to handle macho %s: %w", key, err)
+	}
+	return nil
 }
 
 // ForEachPlistInIPSWForDevice selects the product type or board before scanning IPSW volumes.

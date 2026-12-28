@@ -23,6 +23,7 @@ package dyld
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -31,6 +32,7 @@ import (
 	"strings"
 
 	"github.com/apex/log"
+	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/pkg/fixupchains"
 	"github.com/blacktop/go-macho/pkg/swift"
 	mcmd "github.com/blacktop/ipsw/internal/commands/macho"
@@ -184,6 +186,22 @@ var MachoCmd = &cobra.Command{
 				images = append(images, image)
 			}
 
+			extraction := machoExtraction{
+				f: f,
+				// default to folder of shared cache
+				folder: cmp.Or(extractPath, filepath.Dir(dscPath)),
+				all:    dumpALL,
+				force:  forceExtract,
+			}
+			var root *os.Root
+			if extractDylib {
+				root, err = utils.OpenFolder(extraction.folder, os.ModePerm)
+				if err != nil {
+					return fmt.Errorf("failed to open output folder %s: %w", extraction.folder, err)
+				}
+				defer root.Close()
+			}
+
 			for _, image := range dyld.FreeEach(images) {
 				if dumpALL {
 					log.WithField("name", image.Name).Debug("Image")
@@ -202,49 +220,8 @@ var MachoCmd = &cobra.Command{
 				}
 
 				if extractDylib {
-					folder := filepath.Dir(dscPath) // default to folder of shared cache
-					if len(extractPath) > 0 {
-						folder = extractPath
-					}
-					fname := filepath.Join(folder, filepath.Base(image.Name)) // default to NOT full dylib path
-					if dumpALL {
-						fname = filepath.Join(folder, image.Name)
-					}
-
-					if _, err := os.Stat(fname); os.IsNotExist(err) || forceExtract {
-						var dcf *fixupchains.DyldChainedFixups
-						if m.HasDyldChainedFixups() {
-							dcf, err = m.DyldChainedFixups()
-							if err != nil {
-								return fmt.Errorf("failed to parse fixups from in memory MachO: %v", err)
-							}
-						}
-
-						image.ParseLocalSymbols(false)
-
-						// cc, err := m.GetObjCClasses()
-						// if err != nil {
-						// 	return err
-						// }
-						// for _, c := range cc {
-						// 	fmt.Println(c)
-						// }
-
-						err = dyld.ExportMacho(m, fname, dcf, m.GetBaseAddress(), image.GetLocalSymbolsAsMachoSymbols())
-						if err != nil {
-							return fmt.Errorf("failed to export entry MachO %s; %v", image.Name, err)
-						}
-
-						if err := rebaseMachO(f, image, fname); err != nil {
-							return fmt.Errorf("failed to rebase macho via cache slide info: %v", err)
-						}
-						if !dumpALL {
-							log.Infof("Created %s", fname)
-						}
-					} else {
-						if !dumpALL {
-							log.Warnf("dylib already exists: %s", fname)
-						}
+					if err := extraction.extract(root, image, m); err != nil {
+						return err
 					}
 					continue
 				}
@@ -606,4 +583,52 @@ func reexportLibraryName(importedLibraries []string, ordinal uint64) (string, er
 		return "", fmt.Errorf("re-export ordinal %d outside imported library table with %d entries", ordinal, len(importedLibraries))
 	}
 	return importedLibraries[int(ordinal)-1], nil
+}
+
+// machoExtraction writes images of an open cache below folder.
+type machoExtraction struct {
+	f      *dyld.File
+	folder string
+	all    bool
+	force  bool
+}
+
+// extract writes the image unless it is extracted already. root is the open folder.
+func (e machoExtraction) extract(root *os.Root, image *dyld.CacheImage, m *macho.File) error {
+	name, exists, err := findOutput(root, image.Name, e.all)
+	if err != nil {
+		return fmt.Errorf("failed to extract dylib %q: %w", image.Name, err)
+	}
+	fname := filepath.Join(e.folder, name)
+	if exists && !e.force {
+		if !e.all {
+			log.Warnf("dylib already exists: %s", fname)
+		}
+		return nil
+	}
+	if err := e.write(image, m, fname); err != nil {
+		return err
+	}
+	if !e.all {
+		log.Infof("Created %s", fname)
+	}
+	return nil
+}
+
+func (e machoExtraction) write(image *dyld.CacheImage, m *macho.File, fname string) (err error) {
+	var dcf *fixupchains.DyldChainedFixups
+	if m.HasDyldChainedFixups() {
+		if dcf, err = m.DyldChainedFixups(); err != nil {
+			return fmt.Errorf("failed to parse fixups from in memory MachO: %v", err)
+		}
+	}
+	_ = image.ParseLocalSymbols(false) // many caches have no local symbols to add
+	syms := image.GetLocalSymbolsAsMachoSymbols()
+	if err := dyld.ExportMacho(m, fname, dcf, m.GetBaseAddress(), syms); err != nil {
+		return fmt.Errorf("failed to export entry MachO %s; %v", image.Name, err)
+	}
+	if err := rebaseMachO(e.f, image, fname); err != nil {
+		return fmt.Errorf("failed to rebase macho via cache slide info: %v", err)
+	}
+	return nil
 }

@@ -51,6 +51,83 @@ func TestAppendNewSymbols(t *testing.T) {
 	}
 }
 
+func TestSymbolSections(t *testing.T) {
+	const top = ^uint64(0)
+	many := make([]*types.Section, 300)
+	for i := range many {
+		many[i] = &types.Section{Addr: uint64(i) * 0x10, Size: 0x10}
+	}
+	for _, tt := range []struct {
+		name     string
+		sections []*types.Section
+		want     map[uint64]uint8
+	}{
+		{"none", nil, map[uint64]uint8{0: 0, 1: 0, top: 0}},
+		{"empty section", []*types.Section{{Addr: 0x10}}, map[uint64]uint8{0: 0, 0x10: 0}},
+		{"gap and overlap", []*types.Section{
+			{Addr: 0x40, Size: 0x10}, {Addr: 0x5},
+			{Addr: 0x10, Size: 0x10}, {Addr: 0x18, Size: 0x10},
+		}, map[uint64]uint8{0xf: 0, 0x10: 3, 0x1f: 3, 0x20: 4, 0x28: 0, 0x40: 1, 0x4f: 1, 0x50: 0}},
+		{"end of memory", []*types.Section{{Addr: top - 1, Size: 0x10}},
+			map[uint64]uint8{0: 0, top - 2: 0, top - 1: 1, top: 1}},
+		{"past the last number", many,
+			map[uint64]uint8{0: 1, 254*0x10 + 0xf: 255, 255 * 0x10: 0, 299 * 0x10: 0}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sections := newSymbolSections(tt.sections)
+			for addr, want := range tt.want {
+				if got := sections.find(addr); got != want {
+					t.Errorf("find(%#x) = %d, want %d", addr, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestStubsAreLoadedOnce(t *testing.T) {
+	loads := 0
+	c := cacheExtraction{
+		o: extractOptions{stubs: true, noLocals: true},
+		stubs: stubSymbols(func() (map[uint64]string, error) {
+			loads++
+			return map[uint64]string{0x9000: "_fake_c", 0x1010: "_fake_a", 0x2010: "_fake_b"}, nil
+		}),
+	}
+	for _, text := range []uint64{0x1000, 0x2000, 0x1000} {
+		m := &macho.File{Sections: []*types.Section{{Addr: text, Size: 0x100}}}
+		got, err := c.symbols(nil, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []macho.Symbol{
+			{Name: "_fake_a", Value: 0x1010, Type: types.N_ABS},
+			{Name: "_fake_b", Value: 0x2010, Type: types.N_ABS},
+			{Name: "_fake_c", Value: 0x9000, Type: types.N_ABS},
+		}
+		for i := range want {
+			if want[i].Value == text+0x10 {
+				want[i].Type, want[i].Sect = types.N_SECT, 1
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("symbols of the image at %#x = %+v, want %+v", text, got, want)
+		}
+	}
+	if loads != 1 {
+		t.Errorf("loaded the stub islands %d times", loads)
+	}
+}
+
+func TestStubsError(t *testing.T) {
+	c := cacheExtraction{
+		o:     extractOptions{stubs: true, noLocals: true},
+		stubs: stubSymbols(func() (map[uint64]string, error) { return nil, os.ErrInvalid }),
+	}
+	if _, err := c.symbols(nil, &macho.File{}); !errors.Is(err, os.ErrInvalid) {
+		t.Errorf("symbols() = %v, want %v", err, os.ErrInvalid)
+	}
+}
+
 func TestSelectImages(t *testing.T) {
 	fake := &dyldpkg.CacheImage{Name: "/usr/lib/libfake.dylib"}
 	first := &dyldpkg.CacheImage{Name: "/first/libsame.dylib"}

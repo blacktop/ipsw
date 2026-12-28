@@ -1,8 +1,10 @@
 package macho
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/gob"
@@ -15,16 +17,21 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	"github.com/apex/log"
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/ipsw/internal/search"
 	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/signature"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 // hashStreamBufSize is the streaming read size, and also the point at which
@@ -1473,82 +1480,196 @@ func DiffMounts(oldRoots, newRoots []MountRoot, conf *DiffConfig) (*MachoDiff, e
 	return diff, nil
 }
 
-// DiffFirmwares diffs two IPSW's im4p firmware Mach-Os. Old-side DiffInfo
-// is cached on disk to keep peak heap bounded.
+const (
+	// im4pMemory is how many bytes may be used at once to decode im4p members.
+	// A larger member is decoded alone. The largest in a macOS 27.3 or iOS 27.3.1
+	// IPSW is 34 MiB, so three of them fit. With twice as much, a diff of macOS
+	// 27.2 and 27.3 is not clearly faster (3 to 4 s).
+	im4pMemory = 1 << 29
+	// im4pMemoryFactor is the memory to decode a member, relative to its size:
+	// the member, its payload as parsed, and that decompressed. All payloads of
+	// macOS 27.3 together decompress to 1.5 times the size of their members.
+	im4pMemoryFactor = 4
+)
+
+// DiffFirmwares diffs two IPSW's im4p firmware Mach-Os. Members that are the
+// same in both are not decoded, and the others are decoded concurrently.
 func DiffFirmwares(oldIPSW, newIPSW string, conf *DiffConfig) (*MachoDiff, error) {
+	oldZip, err := zip.OpenReader(oldIPSW)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open 'Old' IPSW: %w", err)
+	}
+	defer oldZip.Close()
+	newZip, err := zip.OpenReader(newIPSW)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open 'New' IPSW: %w", err)
+	}
+	defer newZip.Close()
+
+	pairs := search.PairIm4ps(oldZip.File, newZip.File)
 	diff := &MachoDiff{
 		Updated: make(map[string]string),
 	}
-	cacheDir, err := os.MkdirTemp("", "ipsw_firmware_diff_cache")
-	if err != nil {
-		return nil, err
+	unchanged := 0
+	for _, result := range diffIm4ps(pairs, conf) {
+		if result.err != nil {
+			return nil, result.err
+		}
+		if result.unchanged {
+			unchanged++
+		}
+		diff.New = append(diff.New, result.New...)
+		diff.Removed = append(diff.Removed, result.Removed...)
+		maps.Copy(diff.Updated, result.Updated)
 	}
-	defer os.RemoveAll(cacheDir)
-
-	prevKeys := make(map[string]bool) // value==true => already matched
-	oldSkippedExclaveMembers := make(map[string]struct{})
-	if err := search.ForEachIm4pInIPSW(oldIPSW, func(path string, m *macho.File) error {
-		prevKeys[path] = false
-		return WriteCachedDiffInfo(cacheDir, path, GenerateDiffInfo(m, conf))
-	}, func(member string) {
-		oldSkippedExclaveMembers[member] = struct{}{}
-	}); err != nil {
-		return nil, fmt.Errorf("failed to parse firmwares in 'Old' IPSW: %v", err)
-	}
-
-	newSkippedExclaveMembers := make(map[string]struct{})
-	if err := search.ForEachIm4pInIPSW(newIPSW, func(path string, m *macho.File) error {
-		matched, ok := prevKeys[path]
-		if !ok {
-			if generatedExclaveKeyFromSkippedBundle(path, oldSkippedExclaveMembers) {
-				return nil
-			}
-			diff.New = append(diff.New, path)
-			return nil
-		}
-
-		// If we've already matched this old entry earlier in the walk,
-		// skip duplicate occurrences (avoid false-New classification).
-		if matched {
-			return nil
-		}
-
-		oldInfo, err := ReadCachedDiffInfo(cacheDir, path)
-		if err != nil {
-			return err
-		}
-		newInfo := GenerateDiffInfo(m, conf)
-		if newInfo.Equivalent(*oldInfo, conf) {
-			prevKeys[path] = true
-			return nil
-		}
-		formatted, err := FormatUpdatedDiff(oldInfo, newInfo, conf)
-		if err != nil {
-			return err
-		}
-		if formatted != "" {
-			diff.Updated[path] = formatted
-		}
-		prevKeys[path] = true
-		return nil
-	}, func(member string) {
-		newSkippedExclaveMembers[member] = struct{}{}
-	}); err != nil {
-		return nil, fmt.Errorf("failed to parse firmwares in 'New' IPSW: %v", err)
-	}
-
-	for path, matched := range prevKeys {
-		if !matched {
-			if generatedExclaveKeyFromSkippedBundle(path, newSkippedExclaveMembers) {
-				continue
-			}
-			diff.Removed = append(diff.Removed, path)
-		}
-	}
+	log.Debugf("Skipped %d unchanged of %d im4p files", unchanged, len(pairs))
 	sort.Strings(diff.New)
 	sort.Strings(diff.Removed)
 
 	return diff, nil
+}
+
+// im4pResult is the outcome of an im4p member.
+type im4pResult struct {
+	MachoDiff
+	unchanged bool
+	err       error
+}
+
+// diffIm4ps returns the results in the order of pairs. No more members are
+// started after a failure. As they start in order, the first error in the
+// results is always the same one.
+func diffIm4ps(pairs []search.Im4pPair, conf *DiffConfig) []im4pResult {
+	results := make([]im4pResult, len(pairs))
+	memory := semaphore.NewWeighted(im4pMemory)
+	var failed atomic.Bool
+	var group errgroup.Group
+	group.SetLimit(runtime.GOMAXPROCS(0))
+	for idx, pair := range pairs {
+		if failed.Load() {
+			break
+		}
+		group.Go(func() error {
+			results[idx] = diffIm4p(pair, conf, memory)
+			if results[idx].err != nil {
+				failed.Store(true)
+			}
+			return nil
+		})
+	}
+	_ = group.Wait() // the errors are in results
+	return results
+}
+
+// diffIm4p turns a panic, which a malformed Mach-O can cause in the parser, into
+// an error: the caller of the diff could not recover from it in a goroutine. The
+// value of the panic can hold internals of a reader and is not shown.
+func diffIm4p(
+	pair search.Im4pPair, conf *DiffConfig, memory *semaphore.Weighted,
+) (result im4pResult) {
+	defer func() {
+		if recover() != nil {
+			err := fmt.Errorf("failed to diff %s: reading it caused a panic", pair.Name)
+			result = im4pResult{err: err}
+		}
+	}()
+	unchanged, err := pair.Unchanged()
+	if err != nil || unchanged {
+		return im4pResult{unchanged: unchanged, err: err}
+	}
+	need := im4pMemoryNeed(pair)
+	if err := memory.Acquire(context.Background(), need); err != nil {
+		return im4pResult{err: err}
+	}
+	defer memory.Release(need)
+	differ := im4pDiffer{
+		conf:       conf,
+		old:        make(map[string]*DiffInfo),
+		matched:    make(map[string]bool),
+		oldSkipped: make(map[string]struct{}),
+		newSkipped: make(map[string]struct{}),
+		diff:       MachoDiff{Updated: make(map[string]string)},
+	}
+	err = differ.run(pair)
+	return im4pResult{MachoDiff: differ.diff, err: err}
+}
+
+// im4pMemoryNeed counts the larger side, as they are decoded one after the other.
+func im4pMemoryNeed(pair search.Im4pPair) int64 {
+	var size uint64
+	for _, side := range []*zip.File{pair.Old, pair.New} {
+		if side != nil {
+			size = max(size, side.UncompressedSize64)
+		}
+	}
+	return int64(min(size, im4pMemory/im4pMemoryFactor) * im4pMemoryFactor)
+}
+
+// im4pDiffer diffs the Mach-Os in the two sides of an im4p member.
+type im4pDiffer struct {
+	conf    *DiffConfig
+	old     map[string]*DiffInfo
+	matched map[string]bool
+	// exclave bundles whose Mach-Os are not known
+	oldSkipped map[string]struct{}
+	newSkipped map[string]struct{}
+	diff       MachoDiff
+}
+
+func (d *im4pDiffer) run(pair search.Im4pPair) error {
+	if pair.Old != nil {
+		err := search.ForEachMachoInIm4p(pair.Name, pair.Old, d.remember,
+			func(member string) { d.oldSkipped[member] = struct{}{} })
+		if err != nil {
+			return fmt.Errorf("failed to parse firmwares in 'Old' IPSW: %w", err)
+		}
+	}
+	if pair.New != nil {
+		err := search.ForEachMachoInIm4p(pair.Name, pair.New, d.compare,
+			func(member string) { d.newSkipped[member] = struct{}{} })
+		if err != nil {
+			return fmt.Errorf("failed to parse firmwares in 'New' IPSW: %w", err)
+		}
+	}
+	for key := range d.old {
+		if !d.matched[key] && !generatedExclaveKeyFromSkippedBundle(key, d.newSkipped) {
+			d.diff.Removed = append(d.diff.Removed, key)
+		}
+	}
+	return nil
+}
+
+// remember keeps an old Mach-O for compare. The last one of a key counts.
+func (d *im4pDiffer) remember(key string, m *macho.File) error {
+	d.old[key] = GenerateDiffInfo(m, d.conf)
+	return nil
+}
+
+// compare diffs a new Mach-O with the old one of that key.
+func (d *im4pDiffer) compare(key string, m *macho.File) error {
+	oldInfo, ok := d.old[key]
+	if !ok {
+		if !generatedExclaveKeyFromSkippedBundle(key, d.oldSkipped) {
+			d.diff.New = append(d.diff.New, key)
+		}
+		return nil
+	}
+	if d.matched[key] {
+		return nil // only the first one of a key counts
+	}
+	d.matched[key] = true
+	newInfo := GenerateDiffInfo(m, d.conf)
+	if newInfo.Equivalent(*oldInfo, d.conf) {
+		return nil
+	}
+	formatted, err := FormatUpdatedDiff(oldInfo, newInfo, d.conf)
+	if err != nil {
+		return err
+	}
+	if formatted != "" {
+		d.diff.Updated[key] = formatted
+	}
+	return nil
 }
 
 func generatedExclaveKeyFromSkippedBundle(path string, skippedMembers map[string]struct{}) bool {
