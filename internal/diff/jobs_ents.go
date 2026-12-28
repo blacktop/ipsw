@@ -17,8 +17,8 @@ import (
 )
 
 // entsJob diffs entitlement databases per IPSW OS volume. It participates
-// in the shared per-volume Mach-O walk via [MachoWalkTask] so the
-// code-signature blob extraction piggybacks on the same walk that feeds
+// in the shared per-volume Mach-O scan via [MachoPairTask] so the
+// code-signature blob extraction piggybacks on the same scan that feeds
 // machosJob — one filesystem traversal, one Mach-O open per binary.
 //
 // Per-volume entitlement maps are partitioned by side and folded by
@@ -39,7 +39,10 @@ type entsJob struct {
 	hydrated map[string]string
 }
 
-var _ CacheableTask = (*entsJob)(nil)
+var (
+	_ CacheableTask = (*entsJob)(nil)
+	_ MachoPairTask = (*entsJob)(nil)
+)
 
 func newEntitlementsJob(d *Diff) *entsJob {
 	return &entsJob{
@@ -62,7 +65,7 @@ func (j *entsJob) Needs(typ string) bool {
 }
 
 // BeginVolume initializes the per-volume entitlement buckets so the
-// per-side handler closures can write into stable map references.
+// pair handler can write into stable map references.
 func (j *entsJob) BeginVolume(typ string) error {
 	label := volumeLabel(typ)
 	trackVolumeOnce(&j.volumes, label)
@@ -75,24 +78,32 @@ func (j *entsJob) BeginVolume(typ string) error {
 	return nil
 }
 
-// MachoHandler returns the per-binary closure for the requested side. The
-// closure inlines the per-binary code-signature blob extraction from
-// ent.GetDatabase: plain entitlements with DER fallback, plus launch
-// constraints (self/parent/responsible) when present.
-func (j *entsJob) MachoHandler(typ string, side Side) MachoScanHandler {
+// PairHandler returns the per-binary closure. It inlines the per-binary
+// code-signature blob extraction from ent.GetDatabase: plain entitlements with
+// DER fallback, plus launch constraints (self/parent/responsible) when present.
+// A binary that is the same on both sides is in neither bucket, which the
+// rendered diff does not show: it has only differences.
+func (j *entsJob) PairHandler(typ string) MachoPairHandler {
 	label := volumeLabel(typ)
-	var bucket map[string]string
-	switch side {
-	case SideOld:
-		bucket = j.prevByVolume[label]
-	case SideNew:
-		bucket = j.nextByVolume[label]
-	default:
-		return nil
-	}
-	return func(path string, m *macho.File) error {
-		bucket[path] = extractMachoEntitlements(path, m)
-		return nil
+	prev, next := j.prevByVolume[label], j.nextByVolume[label]
+	return func(path string, before, after *macho.File) (func(), error) {
+		// The commit may wait for its turn, so it must not hold on to the files.
+		inOld, inNew := before != nil, after != nil
+		var oldEnts, newEnts string
+		if inOld {
+			oldEnts = extractMachoEntitlements(path, before)
+		}
+		if inNew {
+			newEnts = extractMachoEntitlements(path, after)
+		}
+		return func() {
+			if inOld {
+				prev[path] = oldEnts
+			}
+			if inNew {
+				next[path] = newEnts
+			}
+		}, nil
 	}
 }
 

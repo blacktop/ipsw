@@ -4,6 +4,7 @@ import (
 	"context"
 	"html/template"
 
+	"github.com/blacktop/go-macho"
 	"github.com/blacktop/ipsw/internal/diff/storage"
 	"github.com/blacktop/ipsw/internal/search"
 )
@@ -82,20 +83,25 @@ type CacheableTask interface {
 	persistTo(scope storage.Scope, store storage.Store) error
 }
 
-// MountTask is the subset of Task that needs per-volume mount roots.
-type MountTask interface {
+// VolumeTask is what all tasks that read the mounted volumes have in common.
+type VolumeTask interface {
 	Task
 	// Needs reports whether this task wants the given volume type
 	// ("fs", "sys", "app", "exc").
 	Needs(typ string) bool
-	// ProcessVolume runs once per applicable volume after both sides are
-	// mounted. Implementations scan both roots, store per-volume diff
-	// results internally, and release raw scan data before returning.
-	ProcessVolume(typ, oldRoot, newRoot string) error
 	// Finalize is called once after every applicable volume has been
 	// processed (or skipped). Implementations aggregate per-volume
 	// results into the final shape consumers expect.
 	Finalize() error
+}
+
+// MountTask is the subset of Task that needs per-volume mount roots.
+type MountTask interface {
+	VolumeTask
+	// ProcessVolume runs once per applicable volume after both sides are
+	// mounted. Implementations scan both roots, store per-volume diff
+	// results internally, and release raw scan data before returning.
+	ProcessVolume(typ, oldRoot, newRoot string) error
 }
 
 // VolumeTreeTask is optionally implemented by [MountTask]s that select files by
@@ -107,29 +113,50 @@ type VolumeTreeTask interface {
 	ProcessTrees(typ string, before, after volumeTree) error
 }
 
-// MachoWalkTask is a mount-scoped Task that participates in the shared
-// per-volume Mach-O walk. The orchestrator collects handlers from every
-// active task and feeds each Mach-O to all of them before moving on.
-type MachoWalkTask interface {
-	Task
-	// Needs reports whether this task wants the given volume type.
-	Needs(typ string) bool
+// MachoVolumeTask is a mount-scoped Task that is fed the Mach-Os of each volume
+// pair along with the others of its kind, so that every file is opened once. It
+// is either a [MachoPairTask] or a [MachoWalkTask].
+type MachoVolumeTask interface {
+	VolumeTask
 	// BeginVolume initializes per-volume state or cache buckets.
 	BeginVolume(typ string) error
+	// EndVolume runs after both sides have been scanned; tasks perform
+	// fold/removal checks here. An error discards the volume like one of the
+	// scan (see MachoVolumeAborter).
+	EndVolume(typ string) error
+}
+
+// MachoPairHandler compares the two versions of a Mach-O. A side where the path
+// is absent or not a Mach-O is nil, but never both. Calls run in parallel, so it
+// must not change shared state: it returns a func that does, or nil if there is
+// nothing to record. These run one at a time, in the order of the files, after
+// both files were closed.
+type MachoPairHandler func(path string, before, after *macho.File) (commit func(), err error)
+
+// MachoPairTask is a [MachoVolumeTask] that compares one path at a time. It is
+// not told of a Mach-O that has the same bytes on both sides. Tasks may
+// implement MachoSelector() search.MachoSliceSelector to choose their FAT slice.
+type MachoPairTask interface {
+	MachoVolumeTask
+	// PairHandler returns the handler for the given volume. Returning nil
+	// opts out of the volume.
+	PairHandler(typ string) MachoPairHandler
+}
+
+// MachoWalkTask is a [MachoVolumeTask] that sees every Mach-O of the old side,
+// then every one of the new side, one after the other.
+type MachoWalkTask interface {
+	MachoVolumeTask
 	// MachoHandler returns the handler that consumes Mach-Os for the
 	// given volume and side. Returning nil opts out of that side for
 	// this volume.
 	MachoHandler(typ string, side Side) MachoScanHandler
-	// EndVolume runs after both sides have been walked; tasks perform
-	// fold/removal checks here.
-	EndVolume(typ string) error
-	// Finalize is called once after every volume has been processed.
-	Finalize() error
 }
 
-// MachoVolumeAborter is optionally implemented by [MachoWalkTask]s that keep
-// per-volume state which must be discarded after a handler failure. The
-// orchestrator calls it before suppressing the task's EndVolume hook.
+// MachoVolumeAborter is optionally implemented by [MachoVolumeTask]s that keep
+// per-volume state which must be discarded after a failure. The orchestrator
+// calls it when the task fails in the scan, which suppresses its EndVolume hook,
+// or in one of its own volume hooks.
 type MachoVolumeAborter interface {
 	AbortVolume(typ string)
 }

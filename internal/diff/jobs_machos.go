@@ -6,8 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -18,15 +16,14 @@ import (
 )
 
 // machosJob diffs Mach-Os across all four IPSW OS volumes. The job
-// participates in the shared per-volume Mach-O walk via [MachoWalkTask],
-// emitting a per-binary handler for each side that the orchestrator fans
-// out alongside other tasks (entsJob, future signatures/strings jobs).
+// participates in the shared per-volume Mach-O scan via [MachoPairTask],
+// alongside other tasks (entsJob, future signatures/strings jobs).
 //
-// All scan state is held on disk per volume via mcmd.WriteCachedDiffInfo,
-// so peak heap stays bounded regardless of how many binaries each volume
-// contains. The previous in-memory mode (controlled by --low-memory=false)
-// was removed because it pushed peak heap into double-digit GB on a
-// realistic IPSW pair, which prevented running the diff in CI.
+// Both versions of a binary are parsed, compared and dropped together, so peak
+// heap stays bounded regardless of how many binaries each volume contains. An
+// earlier mode that held the DiffInfo of a whole side pushed peak heap into
+// double-digit GB on a realistic IPSW pair, which prevented running the diff in
+// CI.
 type machosJob struct {
 	d    *Diff
 	conf *mcmd.DiffConfig
@@ -35,38 +32,26 @@ type machosJob struct {
 	// deterministically.
 	volumes []string
 
-	// cacheDir is the root that holds a sub-directory per volume; each
-	// volume's sub-dir holds one gob-encoded DiffInfo file per binary.
-	cacheDir string
-
-	// volumeCacheDirs maps volume label to its per-binary DiffInfo cache
-	// directory. Populated by BeginVolume so the per-side handler closures
-	// can locate the right bucket without re-deriving paths.
-	volumeCacheDirs map[string]string
-
-	// prevKeysByVolume tracks which old-side paths were matched by a new-side
-	// counterpart. Unmatched entries become Removed at Finalize.
-	prevKeysByVolume map[string]map[string]bool
-
 	// diffByVolume accumulates the rendered diff for each volume.
 	diffByVolume map[string]*mcmd.MachoDiff
 
 	// hydrated holds the per-volume MachoDiff result loaded from a cache hit.
 	// Non-nil only on the hydrate path; Finalize publishes it directly to
 	// j.d.Machos and skips the volume fold. The orchestrator excludes a
-	// hydrated task from the volume walk, so the temp cacheDir stays empty.
+	// hydrated task from the volume walk.
 	hydrated map[string]*mcmd.MachoDiff
 }
 
-var _ CacheableTask = (*machosJob)(nil)
+var (
+	_ CacheableTask = (*machosJob)(nil)
+	_ MachoPairTask = (*machosJob)(nil)
+)
 
 func newMachosJob(d *Diff) *machosJob {
 	return &machosJob{
-		d:                d,
-		conf:             d.machoDiffConfig(),
-		volumeCacheDirs:  make(map[string]string),
-		diffByVolume:     make(map[string]*mcmd.MachoDiff),
-		prevKeysByVolume: make(map[string]map[string]bool),
+		d:            d,
+		conf:         d.machoDiffConfig(),
+		diffByVolume: make(map[string]*mcmd.MachoDiff),
 	}
 }
 
@@ -80,124 +65,67 @@ func (j *machosJob) Needs(typ string) bool {
 	return false
 }
 
-// Setup creates the on-disk cache dir that persists across every volume's
-// scan. It is removed in Finalize. The within-run per-binary DiffInfo state
-// lives in that temp dir, not the injected store; the store holds only the
-// persistent per-volume result rows written by persistTo.
-func (j *machosJob) Setup(storage.Store) error {
-	cacheDir, err := os.MkdirTemp("", "ipsw_macho_diff_cache")
-	if err != nil {
-		return fmt.Errorf("failed to create macho diff cache dir: %w", err)
-	}
-	j.cacheDir = cacheDir
-	return nil
-}
-
-// BeginVolume creates this volume's per-binary cache bucket and initializes
-// the per-side bookkeeping. Called by the orchestrator before any handler
-// runs for the volume.
+// BeginVolume initializes the volume's result. Called by the orchestrator
+// before the handler runs for the volume.
 func (j *machosJob) BeginVolume(typ string) error {
 	label := volumeLabel(typ)
 	trackVolumeOnce(&j.volumes, label)
-	volumeCacheDir := filepath.Join(j.cacheDir, label)
-	if err := os.MkdirAll(volumeCacheDir, 0o755); err != nil {
-		return fmt.Errorf("failed to create cache dir for %s: %w", label, err)
-	}
-	j.volumeCacheDirs[label] = volumeCacheDir
-	if j.prevKeysByVolume[label] == nil {
-		j.prevKeysByVolume[label] = make(map[string]bool)
-	}
 	if j.diffByVolume[label] == nil {
 		j.diffByVolume[label] = &mcmd.MachoDiff{Updated: make(map[string]string)}
 	}
 	return nil
 }
 
-// MachoHandler returns the per-binary closure for the requested side. The
-// old-side closure caches the DiffInfo to disk and records the path so we
-// can later detect removals; the new-side closure compares against the
-// cached old-side DiffInfo and folds Updated/New entries into the
-// per-volume MachoDiff.
-func (j *machosJob) MachoHandler(typ string, side Side) MachoScanHandler {
-	label := volumeLabel(typ)
-	volumeCacheDir := j.volumeCacheDirs[label]
-	prevKeys := j.prevKeysByVolume[label]
-	diff := j.diffByVolume[label]
-
-	switch side {
-	case SideOld:
-		return func(path string, m *macho.File) error {
-			prevKeys[path] = false
-			return mcmd.WriteCachedDiffInfo(volumeCacheDir, path, mcmd.GenerateDiffInfo(m, j.conf))
+// PairHandler returns the per-binary closure, which folds New, Removed and
+// Updated entries into the per-volume MachoDiff. Only the path of a new or
+// removed binary is reported, so no DiffInfo is generated for it.
+func (j *machosJob) PairHandler(typ string) MachoPairHandler {
+	diff := j.diffByVolume[volumeLabel(typ)]
+	return func(path string, before, after *macho.File) (func(), error) {
+		if before == nil {
+			return func() { diff.New = append(diff.New, path) }, nil
 		}
-	case SideNew:
-		return func(path string, m *macho.File) error {
-			matched, ok := prevKeys[path]
-			if !ok {
-				diff.New = append(diff.New, path)
-				return nil
-			}
-			if matched {
-				return nil
-			}
-			oldInfo, err := mcmd.ReadCachedDiffInfo(volumeCacheDir, path)
-			if err != nil {
-				return err
-			}
-			newInfo := mcmd.GenerateDiffInfo(m, j.conf)
-			if newInfo.Equivalent(*oldInfo, j.conf) {
-				prevKeys[path] = true
-				return nil
-			}
-			formatted, err := mcmd.FormatUpdatedDiff(oldInfo, newInfo, j.conf)
-			if err != nil {
-				return err
-			}
-			if formatted != "" {
-				diff.Updated[path] = formatted
-			}
-			prevKeys[path] = true
-			return nil
+		if after == nil {
+			return func() { diff.Removed = append(diff.Removed, path) }, nil
 		}
+		updated, err := j.compare(before, after)
+		if err != nil || updated == "" {
+			return nil, err
+		}
+		return func() { diff.Updated[path] = updated }, nil
 	}
+}
+
+// compare returns the rendered diff, or "" if there is nothing to report.
+func (j *machosJob) compare(before, after *macho.File) (string, error) {
+	oldInfo := mcmd.GenerateDiffInfo(before, j.conf)
+	newInfo := mcmd.GenerateDiffInfo(after, j.conf)
+	if newInfo.Equivalent(*oldInfo, j.conf) {
+		return "", nil
+	}
+	return mcmd.FormatUpdatedDiff(oldInfo, newInfo, j.conf)
+}
+
+// EndVolume sorts the removed paths, which come after all others in the order
+// of the scan. The new ones stay in the order of the new side's walk.
+func (j *machosJob) EndVolume(typ string) error {
+	slices.Sort(j.diffByVolume[volumeLabel(typ)].Removed)
 	return nil
 }
 
-// EndVolume is a no-op for machos: removed-path bookkeeping is folded in
-// Finalize so a partially-disabled volume still produces consistent output
-// for the remaining volumes.
-func (j *machosJob) EndVolume(typ string) error { return nil }
-
-// AbortVolume discards state for typ after a shared-walk handler failure. A
-// partially scanned old side cannot be finalized safely because unmatched keys
-// would be reported as removed even though the new-side comparison was skipped.
+// AbortVolume discards state for typ after a shared-scan handler failure: an
+// incomplete result must not be published.
 func (j *machosJob) AbortVolume(typ string) {
 	label := volumeLabel(typ)
-	delete(j.prevKeysByVolume, label)
 	delete(j.diffByVolume, label)
-	delete(j.volumeCacheDirs, label)
 	removeVolume(&j.volumes, label)
-	if j.cacheDir != "" {
-		_ = os.RemoveAll(filepath.Join(j.cacheDir, label))
-	}
 }
 
-// Finalize folds unmatched old-side paths into Removed and assembles
-// the per-volume MachoDiff map on the Diff.
-//
-// Setup creates the temp cacheDir unconditionally (it runs before the cache
-// hydration decision), so the cleanup defer must fire on BOTH paths or a
-// cache hit leaks the dir. On the cache-hit path (j.hydrated non-nil) the
-// orchestrator excluded the task from the volume walk, so there is no
-// per-volume scan state to fold: publish the hydrated result directly.
+// Finalize assembles the per-volume MachoDiff map on the Diff. On the cache-hit
+// path (j.hydrated non-nil) the orchestrator excluded the task from the volume
+// walk, so there is no per-volume scan state to fold: publish the hydrated
+// result directly.
 func (j *machosJob) Finalize() error {
-	defer func() {
-		if j.cacheDir != "" {
-			_ = os.RemoveAll(j.cacheDir)
-			j.cacheDir = ""
-		}
-	}()
-
 	if j.hydrated != nil {
 		j.d.Machos = j.hydrated
 		return nil
@@ -205,23 +133,12 @@ func (j *machosJob) Finalize() error {
 
 	out := make(map[string]*mcmd.MachoDiff, len(j.volumes))
 	for _, label := range j.volumes {
-		diff := j.diffByVolume[label]
-		if diff == nil {
-			continue
-		}
-		for path, matched := range j.prevKeysByVolume[label] {
-			if !matched {
-				diff.Removed = append(diff.Removed, path)
-			}
-		}
-		if machoDiffHasContent(diff) {
+		if diff := j.diffByVolume[label]; machoDiffHasContent(diff) {
 			out[label] = diff
 		}
 	}
 	j.d.Machos = out
-	j.prevKeysByVolume = nil
 	j.diffByVolume = nil
-	j.volumeCacheDirs = nil
 	return nil
 }
 
@@ -398,7 +315,8 @@ func machosCacheRowKey(label string) string { return label }
 // Hydrate rebuilds the per-volume MachoDiff result from a cache hit. Each row
 // is keyed by volume label and holds a gob-encoded *mcmd.MachoDiff. The
 // decoded map is stashed in j.hydrated for Finalize to publish; the volume
-// walk is skipped entirely by the orchestrator.
+// walk is skipped entirely by the orchestrator. Rows of earlier builds have the
+// removed paths in random order, so these are sorted as in EndVolume.
 func (j *machosJob) Hydrate(scope storage.Scope, store storage.Store) error {
 	out := make(map[string]*mcmd.MachoDiff)
 	err := store.Iter(scope, func(key string, decode func(v any) error) error {
@@ -406,6 +324,7 @@ func (j *machosJob) Hydrate(scope storage.Scope, store storage.Store) error {
 		if err := decode(&diff); err != nil {
 			return fmt.Errorf("machos: hydrate %s: %w", key, err)
 		}
+		slices.Sort(diff.Removed)
 		out[key] = &diff
 		return nil
 	})

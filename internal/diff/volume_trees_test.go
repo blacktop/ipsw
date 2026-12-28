@@ -457,12 +457,15 @@ func TestParseEntitlementsAfterFailedSecondPass(t *testing.T) {
 	if err := d.parseMachos(); err != nil || len(d.Ents) != 2 {
 		t.Fatalf("first pass: ents = %v, %v, want 2 volumes", d.Ents, err)
 	}
-	d.Old.Mount = d.New.Mount
+	for version, mounts := range []map[string]mount{d.Old.Mount, d.New.Mount} {
+		writeVersionedMacho(t, filepath.Join(mounts["filesystem"].MountPath, "tool"), version+1)
+	}
 	testutil.SetTempDir(t, filepath.Join(tmp, "missing"))
 	if err := d.parseMachos(); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("second pass = %v, want no folder for the cache", err)
+		t.Fatalf("second pass = %v, want no folder for the input of git diff", err)
 	}
 	testutil.SetTempDir(t, tmp)
+	d.Old.Mount = d.New.Mount
 	want := databaseEntitlementsDiff(t, d)
 	if len(want) != 0 {
 		t.Fatalf("fixture: equal sides differ: %v", want)

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -80,9 +82,9 @@ func (d *Diff) acquireStore() (storage.Store, func()) {
 //  1. Filters jobs to those that need the volume.
 //  2. Skips when no job wants it or neither side resolves it.
 //  3. Skips when the per-volume short-circuit reports the digests match.
-//  4. Mounts both sides at once, fans MachoWalkTasks out via a single
-//     shared [search.ForEachMachoInMountMulti] per side, then runs the
-//     remaining MountTasks sequentially on one shared listing per side.
+//  4. Mounts both sides at once and lists the files of each once. All
+//     MachoVolumeTasks share one scan of the listed Mach-Os, then the
+//     remaining MountTasks run sequentially.
 //  5. Releases the volume pair (release fires even on scan error).
 //
 // After the loop, Finalize is called on every job (whether it processed any
@@ -102,8 +104,7 @@ func runVolumeJobsAcrossSessions(
 
 	// A task whose Setup fails is dropped for the whole run: it never sees a
 	// volume and is not finalized. Running a half-initialized task produces
-	// garbage (e.g. machosJob with an empty cacheDir writes its per-binary
-	// cache into a relative path in the CWD; filesJob emits partial output).
+	// garbage (e.g. filesJob emits partial output).
 	failed := make(map[string]bool)
 	jobs = setupTasks(jobs, store, failed)
 
@@ -195,15 +196,10 @@ func setupTasks(jobs []Task, store storage.Store, failed map[string]bool) []Task
 	return out
 }
 
-// finalizeTask dispatches Finalize to whichever per-volume interface the
-// Task satisfies. MountTask and MachoWalkTask both declare Finalize
-// separately so we type-assert to the matching surface.
+// finalizeTask calls Finalize if t is a [VolumeTask].
 func finalizeTask(t Task) error {
-	if mw, ok := t.(MachoWalkTask); ok {
-		return mw.Finalize()
-	}
-	if mt, ok := t.(MountTask); ok {
-		return mt.Finalize()
+	if vt, ok := t.(VolumeTask); ok {
+		return vt.Finalize()
 	}
 	return nil
 }
@@ -218,17 +214,11 @@ func filterJobsByVolume(jobs []Task, typ string) []Task {
 	return out
 }
 
-// taskNeedsVolume reports whether a Task wants the given volume type by
-// dispatching through the richer per-volume interfaces. A Task that
-// implements neither MountTask nor MachoWalkTask never sees a volume.
+// taskNeedsVolume reports whether a Task wants the given volume type. One that
+// is not a [VolumeTask] never sees a volume.
 func taskNeedsVolume(t Task, typ string) bool {
-	if mw, ok := t.(MachoWalkTask); ok {
-		return mw.Needs(typ)
-	}
-	if mt, ok := t.(MountTask); ok {
-		return mt.Needs(typ)
-	}
-	return false
+	vt, ok := t.(VolumeTask)
+	return ok && vt.Needs(typ)
 }
 
 // volumeSide is one input of a volume pair.
@@ -308,7 +298,7 @@ func mountVolumePair(typ string, before, after volumeSide, fallback bool) (volum
 }
 
 // processVolumePair mounts the requested volume on both sides, runs the
-// MachoWalkTask fan-out plus any remaining MountTasks, then releases the
+// Mach-O scan plus any remaining MountTasks, then releases the
 // pair. Release fires even when a mount or task errors so we never leak a
 // mount, and it covers fallback mounts too.
 //
@@ -364,60 +354,79 @@ func sessionFallbackWanted(jobs []Task, typ string) bool {
 	return false
 }
 
-// runVolumeTasks dispatches MachoWalkTasks via a single shared Mach-O walk
-// per side, then runs any remaining MountTasks sequentially. A task that
-// implements both interfaces is treated as a MachoWalkTask.
+// runVolumeTasks feeds the MachoVolumeTasks from one shared scan, then runs any
+// remaining MountTasks sequentially. A task that implements both interfaces is
+// treated as a MachoVolumeTask.
 func runVolumeTasks(typ string, roots volumeRoots, jobs []Task) []error {
 	// Resolve every mount root to its filesystem root (<mount>/root on
-	// APFS-FUSE) once so the Mach-O walk and every MountTask key their entries
+	// APFS-FUSE) once so the Mach-O scan and every MountTask key their entries
 	// against the same path. Without it, MountTasks surface a spurious
 	// top-level "root/" volume. MountedFilesystemRoot is a no-op for roots
 	// already at the filesystem root.
 	roots = normalizeVolumeRoots(roots)
 
-	var machoTasks []MachoWalkTask
+	var machoTasks []MachoVolumeTask
 	var mountTasks []MountTask
+	listed := false
 	for _, j := range jobs {
-		if mw, ok := j.(MachoWalkTask); ok {
-			machoTasks = append(machoTasks, mw)
-		} else if mt, ok := j.(MountTask); ok {
-			mountTasks = append(mountTasks, mt)
-		} else {
-			log.Warnf("%s job is neither MachoWalkTask nor MountTask; skipping", j.Name())
+		switch task := j.(type) {
+		case MachoVolumeTask:
+			machoTasks = append(machoTasks, task)
+		case MountTask:
+			mountTasks = append(mountTasks, task)
+		default:
+			log.Warnf("%s job is neither MachoVolumeTask nor MountTask; skipping", j.Name())
 		}
+		listed = listed || readsListing(j)
 	}
-	errs := runMachoWalkTasks(typ, roots, machoTasks)
-	return append(errs, runMountTasks(typ, roots, mountTasks)...)
+	before, after := volumeTree{root: roots.old}, volumeTree{root: roots.new}
+	if listed {
+		runPair(before.list, after.list)
+	}
+	errs := runMachoTasks(typ, before, after, machoTasks)
+	return append(errs, runMountTasks(typ, roots, before, after, mountTasks)...)
 }
 
-// machoVolumeWalk is the shared Mach-O walk of one volume pair. A task that
+// readsListing reports whether t takes its files from a listed [volumeTree].
+func readsListing(t Task) bool {
+	switch t.(type) {
+	case MachoPairTask, VolumeTreeTask:
+		return true
+	}
+	return false
+}
+
+// machoVolumeWalk is the shared Mach-O scan of one volume pair. A task that
 // fails is disabled for the rest of the volume, both sides and EndVolume
 // included, so it never mixes in a half-populated old side.
 type machoVolumeWalk struct {
 	typ      string
-	tasks    []MachoWalkTask
+	tasks    []MachoVolumeTask
 	disabled map[string]bool
 	errs     []error
 }
 
-// runMachoWalkTasks walks each present root once for all tasks. Each returned
-// error starts with the name of the task it belongs to.
-func runMachoWalkTasks(typ string, roots volumeRoots, tasks []MachoWalkTask) []error {
+// runMachoTasks scans both sides at once for the paired tasks, which need them
+// listed, and walks one after the other for the rest. Each returned error starts
+// with the name of the task it belongs to.
+func runMachoTasks(typ string, before, after volumeTree, tasks []MachoVolumeTask) []error {
 	w := &machoVolumeWalk{typ: typ, tasks: tasks, disabled: make(map[string]bool, len(tasks))}
-	for _, mw := range tasks {
-		if err := mw.BeginVolume(typ); err != nil {
-			w.disable(mw.Name())
-			w.errs = append(w.errs, fmt.Errorf("%s: BeginVolume(%s): %w", mw.Name(), typ, err))
+	for _, task := range tasks {
+		if err := task.BeginVolume(typ); err != nil {
+			w.disable(task.Name())
+			w.errs = append(w.errs, fmt.Errorf("%s: BeginVolume(%s): %w", task.Name(), typ, err))
 		}
 	}
-	w.walk(roots.old, SideOld)
-	w.walk(roots.new, SideNew)
-	for _, mw := range tasks {
-		if w.disabled[mw.Name()] {
+	w.scanPairs(before, after)
+	w.walk(before.root, SideOld)
+	w.walk(after.root, SideNew)
+	for _, task := range tasks {
+		if w.disabled[task.Name()] {
 			continue
 		}
-		if err := mw.EndVolume(typ); err != nil {
-			w.errs = append(w.errs, fmt.Errorf("%s: EndVolume(%s): %w", mw.Name(), typ, err))
+		if err := task.EndVolume(typ); err != nil {
+			w.disable(task.Name())
+			w.errs = append(w.errs, fmt.Errorf("%s: EndVolume(%s): %w", task.Name(), typ, err))
 		}
 	}
 	return w.errs
@@ -425,9 +434,9 @@ func runMachoWalkTasks(typ string, roots volumeRoots, tasks []MachoWalkTask) []e
 
 func (w *machoVolumeWalk) disable(name string) {
 	w.disabled[name] = true
-	for _, mw := range w.tasks {
-		if mw.Name() == name {
-			abortMachoVolume(mw, w.typ)
+	for _, task := range w.tasks {
+		if task.Name() == name {
+			abortMachoVolume(task, w.typ)
 		}
 	}
 }
@@ -455,34 +464,35 @@ func (w *machoVolumeWalk) walk(root string, side Side) {
 }
 
 func (w *machoVolumeWalk) handlers(side Side) []search.NamedMachoScanHandler {
-	handlers := make([]search.NamedMachoScanHandler, 0, len(w.tasks))
-	for _, mw := range w.tasks {
-		if w.disabled[mw.Name()] {
+	var handlers []search.NamedMachoScanHandler
+	for _, task := range w.tasks {
+		mw, ok := task.(MachoWalkTask)
+		if !ok || w.disabled[task.Name()] {
 			continue
 		}
-		h := mw.MachoHandler(w.typ, side)
-		if h == nil {
-			continue
+		if h := mw.MachoHandler(w.typ, side); h != nil {
+			handlers = append(handlers, search.NamedMachoScanHandler{
+				Task: task.Name(), Handle: h, Select: machoSelector(task)})
 		}
-		handler := search.NamedMachoScanHandler{Task: mw.Name(), Handle: h}
-		if task, ok := mw.(interface {
-			MachoSelector() search.MachoSliceSelector
-		}); ok {
-			handler.Select = task.MachoSelector()
-		}
-		handlers = append(handlers, handler)
 	}
 	return handlers
 }
 
-func runMountTasks(typ string, roots volumeRoots, tasks []MountTask) []error {
-	before, after := volumeTree{root: roots.old}, volumeTree{root: roots.new}
-	if slices.ContainsFunc(tasks, func(mt MountTask) bool {
-		_, ok := mt.(VolumeTreeTask)
-		return ok
-	}) {
-		runPair(before.list, after.list)
+// machoSelector returns nil if t takes the default slice.
+func machoSelector(t Task) search.MachoSliceSelector {
+	if task, ok := t.(interface {
+		MachoSelector() search.MachoSliceSelector
+	}); ok {
+		return task.MachoSelector()
 	}
+	return nil
+}
+
+// runMountTasks hands the trees, whose roots are those of the volume, to the
+// tasks that take them.
+func runMountTasks(
+	typ string, roots volumeRoots, before, after volumeTree, tasks []MountTask,
+) []error {
 	var errs []error
 	for _, mt := range tasks {
 		var err error
@@ -510,16 +520,32 @@ type volumeTree struct {
 	err    error    // what ended the listing early
 }
 
-// list walks the root so that every later walk repeats the result.
+// hostVolumeFile is written by macOS some moments after it mounts a volume. A
+// listing may be too early to see it on one of the sides.
+const hostVolumeFile = ".fseventsd/fseventsd-uuid"
+
+// list walks the root so that every later walk repeats the result, which does
+// not have the [hostVolumeFile].
 func (t *volumeTree) list() {
 	if t.root == "" {
 		return
 	}
+	ignored := filepath.Join(t.root, hostVolumeFile)
 	t.err = search.WalkFilesInRoot(t.root, func(path string) error {
-		t.files = append(t.files, path)
+		if path != ignored {
+			t.files = append(t.files, path)
+		}
 		return nil
 	})
 	t.listed = true
+}
+
+// openRoot returns nil if there are no listed files to open.
+func (t volumeTree) openRoot() (*os.Root, error) {
+	if len(t.files) == 0 {
+		return nil, nil
+	}
+	return os.OpenRoot(t.root)
 }
 
 // walk is [search.WalkFilesInRoot] for the root: a listed tree replays its
@@ -555,8 +581,8 @@ func normalizeVolumeRoots(r volumeRoots) volumeRoots {
 	return r
 }
 
-func abortMachoVolume(mw MachoWalkTask, typ string) {
-	if aborter, ok := mw.(MachoVolumeAborter); ok {
+func abortMachoVolume(task MachoVolumeTask, typ string) {
+	if aborter, ok := task.(MachoVolumeAborter); ok {
 		aborter.AbortVolume(typ)
 	}
 }

@@ -816,21 +816,17 @@ func TestRunVolumeTasksAbortsMachoTaskOnHandlerFailure(t *testing.T) {
 func TestMachosJobAbortVolumeDropsPartialState(t *testing.T) {
 	d := &Diff{conf: &Config{}}
 	job := newMachosJob(d)
-	job.cacheDir = t.TempDir()
 	if err := job.BeginVolume("fs"); err != nil {
 		t.Fatalf("BeginVolume: %v", err)
 	}
 	label := volumeLabel("fs")
-	job.prevKeysByVolume[label]["/usr/bin/old"] = false
+	job.diffByVolume[label].Removed = append(job.diffByVolume[label].Removed, "/usr/bin/old")
 	job.diffByVolume[label].New = append(job.diffByVolume[label].New, "/usr/bin/new")
 
 	job.AbortVolume("fs")
 
 	if len(job.volumes) != 0 {
 		t.Fatalf("volumes = %v, want empty after abort", job.volumes)
-	}
-	if _, ok := job.prevKeysByVolume[label]; ok {
-		t.Fatalf("prevKeysByVolume still has %q after abort", label)
 	}
 	if _, ok := job.diffByVolume[label]; ok {
 		t.Fatalf("diffByVolume still has %q after abort", label)

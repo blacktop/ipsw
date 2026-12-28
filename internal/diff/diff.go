@@ -1217,7 +1217,7 @@ func (d *Diff) parseEntitlements() (map[string]string, error) {
 	job := newEntitlementsJob(d)
 	for _, name := range unionMountNames(oldMounts, newMounts) {
 		roots := volumeRoots{old: oldMounts[name].MountPath, new: newMounts[name].MountPath}
-		if errs := runMachoWalkTasks(name, roots, []MachoWalkTask{job}); len(errs) > 0 {
+		if errs := scanVolumeMachos(name, roots, []MachoVolumeTask{job}); len(errs) > 0 {
 			return nil, fmt.Errorf("failed to scan entitlements in %s: %w",
 				name, errors.Join(errs...))
 		}

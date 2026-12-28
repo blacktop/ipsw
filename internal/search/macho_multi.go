@@ -1,9 +1,13 @@
 package search
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"sync"
 
+	"github.com/apex/log"
 	"github.com/blacktop/go-macho"
 )
 
@@ -16,10 +20,22 @@ type MachoScanHandler func(path string, m *macho.File) error
 type MachoSliceSelector func(path string, slices []*macho.File) *macho.File
 
 func selectMachoSlice(path string, slices []*macho.File, selector ...MachoSliceSelector) *macho.File {
-	if len(selector) > 0 && selector[0] != nil {
-		return selector[0](path, slices)
+	if len(selector) > 0 {
+		return selector[0].Pick(path, slices)
 	}
-	return slices[len(slices)-1]
+	return MachoSliceSelector(nil).Pick(path, slices)
+}
+
+// Pick applies s, or takes the last slice if s is nil. No slices give nil.
+func (s MachoSliceSelector) Pick(path string, slices []*macho.File) *macho.File {
+	switch {
+	case len(slices) == 0:
+		return nil
+	case s != nil:
+		return s(path, slices)
+	default:
+		return slices[len(slices)-1]
+	}
 }
 
 // NamedMachoScanHandler binds a [MachoScanHandler] to a stable task name so
@@ -100,4 +116,95 @@ func ForEachMachoInMountMulti(root string, handlers []NamedMachoScanHandler) err
 		joined = append(joined, taskErrs[name])
 	}
 	return errors.Join(joined...)
+}
+
+// MachoFile is a file by the path that a walk of the root gave it. The zero
+// value is an absent file.
+type MachoFile struct {
+	Root *os.Root
+	Path string
+}
+
+// WithMachoPair opens the two versions of a file and calls handler with the
+// slices of each, which stay open until it returns. A version that is absent,
+// unreadable, not a Mach-O, or that a link has replaced since the walk (see
+// openMachoInRoot) has no slices. The handler is not called if neither has any,
+// or if both files have the same bytes: these are compared before either file is
+// parsed. The only errors are those that have to end a scan.
+func WithMachoPair(
+	before, after MachoFile, handler func(oldSlices, newSlices []*macho.File),
+) error {
+	oldFile, err := before.open()
+	if err != nil {
+		return err
+	}
+	defer oldFile.Close() // does nothing for a nil file
+	newFile, err := after.open()
+	if err != nil {
+		return err
+	}
+	defer newFile.Close()
+	if oldFile != nil && newFile != nil && sameContent(oldFile, newFile) {
+		return nil
+	}
+	oldSlices, newSlices := readableSlices(oldFile), readableSlices(newFile)
+	if oldSlices != nil || newSlices != nil {
+		handler(oldSlices, newSlices)
+	}
+	return nil
+}
+
+func (f MachoFile) open() (*os.File, error) {
+	if f.Path == "" {
+		return nil, nil
+	}
+	return openMachoInRoot(f.Root, f.Path)
+}
+
+// compareChunks has room for a chunk of each of two files.
+type compareChunks [2][256 << 10]byte
+
+var compareBuffers = sync.Pool{New: func() any { return new(compareChunks) }}
+
+// sameContent reports whether two files hold the same bytes. It looks at the
+// sizes first. Files that cannot be read to the end count as different, which
+// leaves it to the parser to judge them.
+func sameContent(a, b *os.File) bool {
+	size, err := commonSize(a, b)
+	if err != nil {
+		log.WithError(err).Debugf("cannot compare the sizes of %s and %s", a.Name(), b.Name())
+	}
+	if size < 0 {
+		return false
+	}
+	chunks := compareBuffers.Get().(*compareChunks)
+	defer compareBuffers.Put(chunks)
+	for offset := int64(0); offset < size; {
+		n := min(size-offset, int64(len(chunks[0])))
+		left, right := chunks[0][:n], chunks[1][:n]
+		_, errA := a.ReadAt(left, offset)
+		_, errB := b.ReadAt(right, offset)
+		if err := errors.Join(errA, errB); err != nil {
+			log.WithError(err).Debugf("cannot compare %s with %s", a.Name(), b.Name())
+			return false
+		}
+		if !bytes.Equal(left, right) {
+			return false
+		}
+		offset += n
+	}
+	return true
+}
+
+// commonSize returns -1 if the sizes differ or one is unknown.
+func commonSize(a, b *os.File) (int64, error) {
+	infoA, errA := a.Stat()
+	infoB, errB := b.Stat()
+	if err := errors.Join(errA, errB); err != nil {
+		return -1, err
+	}
+	if infoA.Size() != infoB.Size() {
+		return -1, nil
+	}
+	return infoA.Size(), nil
 }

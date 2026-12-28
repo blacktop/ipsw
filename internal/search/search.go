@@ -368,14 +368,21 @@ func pathInRoot(root, path string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// MountKey returns path without the mount point it starts with, so the same file
+// has the same key in every mount.
+func MountKey(mountPoint, path string) string {
+	if _, rest, ok := strings.Cut(path, mountPoint); ok {
+		return rest
+	}
+	return path
+}
+
 // handleMachoInMount opens every Mach-O slice in machoPath, trims the
 // mount-point prefix off the key, and calls handler. Shared by the *InIPSW and
 // *InMount macho walkers so they produce identical keys.
 func handleMachoInMount(mountPoint, machoPath string, handler func(string, []*macho.File) error) error {
 	return withMachoSlices(machoPath, func(slices []*macho.File) error {
-		if _, rest, ok := strings.Cut(machoPath, mountPoint); ok {
-			machoPath = rest
-		}
+		machoPath := MountKey(mountPoint, machoPath)
 		if err := handler(machoPath, slices); err != nil {
 			return fmt.Errorf("failed to handle macho %s: %w", machoPath, err)
 		}
@@ -402,23 +409,85 @@ func skipUnreadable(path string, err error) error {
 // withMachoSlices keeps every slice open until handler returns. It skips files
 // that are not Mach-Os, including recognized but malformed ones.
 func withMachoSlices(machoPath string, handler func([]*macho.File) error) error {
-	f, err := os.Open(machoPath)
-	if err != nil {
-		return skipUnreadable(machoPath, err)
+	f, err := openMacho(machoPath)
+	if err != nil || f == nil {
+		return err
 	}
 	defer f.Close()
-	ok, err := hasMachoMagic(f)
-	if err != nil {
-		return skipUnreadable(machoPath, err)
-	}
-	if !ok {
-		return nil
-	}
-	slices, _ := parseMachoSlices(f) // fails only for a malformed Mach-O
+	slices := readableSlices(f)
 	if slices == nil {
 		return nil
 	}
 	return handler(slices)
+}
+
+// readableSlices returns nil for no file and for a malformed Mach-O.
+func readableSlices(f *os.File) []*macho.File {
+	if f == nil {
+		return nil
+	}
+	slices, _ := parseMachoSlices(f) // fails only for a malformed Mach-O
+	return slices
+}
+
+// openMacho returns nil for a file that cannot be read or does not have the
+// magic of a Mach-O. It fails only when the scan has to stop (skipUnreadable).
+func openMacho(path string) (*os.File, error) {
+	f, err := os.Open(path)
+	return keepMacho(path, f, err)
+}
+
+// openMachoInRoot is openMacho for a path that a walk of the root gave earlier.
+// No link that replaced a part of it since can lead out of the root. The file
+// itself may not be a link at all, as a walk leaves these out.
+func openMachoInRoot(root *os.Root, path string) (*os.File, error) {
+	name, err := filepath.Rel(absOrSelf(root.Name()), absOrSelf(path))
+	if err != nil {
+		return nil, skipUnreadable(path, err)
+	}
+	f, err := root.Open(name)
+	f, err = keepMacho(path, f, err)
+	if f == nil {
+		return nil, err
+	}
+	if err := checkNotLink(root, name, f); err != nil {
+		f.Close()
+		return nil, skipUnreadable(path, err)
+	}
+	return f, nil
+}
+
+// checkNotLink fails unless f, which was opened by name, is what has that name.
+// An [os.Root] follows a link in the last part of a name even with O_NOFOLLOW.
+func checkNotLink(root *os.Root, name string, f *os.File) error {
+	entry, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	opened, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(entry, opened) {
+		return errors.New("replaced during the scan")
+	}
+	return nil
+}
+
+// keepMacho returns the result of opening path if it is a Mach-O (see openMacho).
+func keepMacho(path string, f *os.File, err error) (*os.File, error) {
+	if err != nil {
+		return nil, skipUnreadable(path, err)
+	}
+	ok, err := hasMachoMagic(f)
+	if ok {
+		return f, nil
+	}
+	f.Close()
+	if err != nil {
+		return nil, skipUnreadable(path, err)
+	}
+	return nil, nil
 }
 
 // hasMachoMagic is false for a file shorter than the magic.
@@ -626,10 +695,7 @@ func HandlePlistInMount(
 	if err != nil {
 		return fmt.Errorf("failed to read plist %s: %v", plistPath, err)
 	}
-	if _, rest, ok := strings.Cut(plistPath, mountPoint); ok {
-		plistPath = rest
-	}
-	return handlePlist(directory, plistPath, data, handler)
+	return handlePlist(directory, MountKey(mountPoint, plistPath), data, handler)
 }
 
 // handlePlistInImage is HandlePlistInMount for a file of an open disk image.
@@ -668,9 +734,7 @@ func handleFileInMount(mountPoint, directory, dmg, filePath string, handler func
 	if directory != "" && !strings.Contains(filePath, directory) {
 		return nil
 	}
-	if _, rest, ok := strings.Cut(filePath, mountPoint); ok {
-		filePath = rest
-	}
+	filePath = MountKey(mountPoint, filePath)
 	if err := handler(dmg, filePath); err != nil {
 		return fmt.Errorf("failed to handle file %s: %w", filePath, err)
 	}

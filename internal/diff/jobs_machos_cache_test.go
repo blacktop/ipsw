@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"reflect"
 	"testing"
 
 	mcmd "github.com/blacktop/ipsw/internal/commands/macho"
@@ -10,8 +11,7 @@ import (
 )
 
 // newMachosJobWithConf builds a machosJob whose render config is conf and whose
-// old/new Info are inserted for InputHash resolution. It does not run Setup so
-// no temp cacheDir is created.
+// old/new Info are inserted for InputHash resolution.
 func newMachosJobWithConf(conf *mcmd.DiffConfig, oldInfo, newInfo *info.Info) *machosJob {
 	d := &Diff{conf: &Config{}}
 	d.Old.Info = oldInfo
@@ -176,8 +176,7 @@ func TestMachosCacheRoundTrip(t *testing.T) {
 		t.Fatal("Hydrate left j.hydrated nil")
 	}
 
-	// Finalize on the hydrate path publishes the hydrated map without touching
-	// the (empty) temp cacheDir.
+	// Finalize on the hydrate path publishes the hydrated map.
 	if err := dst.Finalize(); err != nil {
 		t.Fatalf("Finalize: %v", err)
 	}
@@ -196,16 +195,28 @@ func TestMachosCacheRoundTrip(t *testing.T) {
 	}
 }
 
-func TestMachosHydratePathSkipsCacheDir(t *testing.T) {
-	// A hydrated job must not require a temp cacheDir: the orchestrator excludes
-	// it from the volume walk, so Setup's cacheDir stays empty and Finalize must
-	// not depend on it.
+// TestMachosHydrateSortsRemoved has a row of a build that did not sort.
+func TestMachosHydrateSortsRemoved(t *testing.T) {
+	oldInfo, newInfo := cacheTestInfos()
+	want := map[string]*mcmd.MachoDiff{"filesystem": {
+		New: []string{"/z/new", "/a/new"}, Removed: []string{"/a", "/m", "/z"},
+		Updated: map[string]string{"/edit": "diff"},
+	}}
+	row := *want["filesystem"]
+	row.Removed = []string{"/z", "/a", "/m"}
+	job := newMachosJobWithConf(baseMachoConf(), oldInfo, newInfo)
+	rerunFromCache(t, job, machosCacheRowKey("filesystem"), &row)
+	if !reflect.DeepEqual(job.d.Machos, want) {
+		t.Errorf("machos = %+v, want %+v", job.d.Machos["filesystem"], want["filesystem"])
+	}
+}
+
+func TestMachosHydratePathSkipsVolumes(t *testing.T) {
+	// The orchestrator excludes a hydrated job from the volume walk, so Finalize
+	// must not depend on a volume having begun.
 	j := newMachosJobWithConf(baseMachoConf(), nil, nil)
 	j.hydrated = map[string]*mcmd.MachoDiff{
 		volumeLabel("fs"): {New: []string{"/usr/bin/new"}},
-	}
-	if j.cacheDir != "" {
-		t.Fatalf("expected empty cacheDir on a job that never ran Setup, got %q", j.cacheDir)
 	}
 	if err := j.Finalize(); err != nil {
 		t.Fatalf("Finalize on hydrate path: %v", err)

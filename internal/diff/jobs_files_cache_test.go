@@ -1,6 +1,10 @@
 package diff
 
 import (
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/blacktop/ipsw/internal/diff/storage"
@@ -265,4 +269,90 @@ func TestFilesEmptyResultHydratesNonNil(t *testing.T) {
 	if fileDiffHasContent(dst.d.Files) {
 		t.Fatalf("Finalize published content on the empty hydrate branch: %+v", dst.d.Files)
 	}
+}
+
+func cacheTestInfos() (oldInfo, newInfo *info.Info) {
+	return testIPSWInfo(map[string]testManifestEntry{
+			"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
+		}), testIPSWInfo(map[string]testManifestEntry{
+			"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
+		})
+}
+
+// rerunFromCache finalizes the job in a run that finds the row in the cache.
+func rerunFromCache(t *testing.T, job CacheableTask, key string, row any) {
+	t.Helper()
+	oldInfo, newInfo := cacheTestInfos()
+	store := storage.NewMemoryStore()
+	scope, ok := taskScope(oldInfo, newInfo, job)
+	if !ok {
+		t.Fatal("no cache scope")
+	}
+	if err := errors.Join(store.Put(scope, key, row), store.MarkComplete(scope)); err != nil {
+		t.Fatal(err)
+	}
+	lc := newCacheLifecycle(oldInfo, newInfo, []Task{job}, store)
+	if active := lc.excludeHydrated([]Task{job}); len(active) != 0 {
+		t.Fatal("the completed row was not used")
+	}
+	if err := finalizeTask(job); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestFilesHydrateMatchesFreshRun has rows of a build that listed the file
+// macOS adds to a mount, which was there on one side.
+func TestFilesHydrateMatchesFreshRun(t *testing.T) {
+	stubZipListings(t, map[string][]zipMember{"old.ipsw": nil, "new.ipsw": nil})
+	const kept = "usr/.fseventsd/fseventsd-uuid"
+	for name, files := range map[string][]string{
+		"host file only": {hostVolumeFile}, "with others": {hostVolumeFile, kept},
+	} {
+		t.Run(name+" on the old side", func(t *testing.T) { wantFreshFiles(t, files, nil) })
+		t.Run(name+" on the new side", func(t *testing.T) { wantFreshFiles(t, nil, files) })
+	}
+}
+
+// wantFreshFiles compares a fresh run with one from the row of an earlier build.
+// The sides have the given files and one that is the same on both.
+func wantFreshFiles(t *testing.T, oldFiles, newFiles []string) {
+	t.Helper()
+	oldInfo, newInfo := cacheTestInfos()
+	roots := volumeRoots{old: t.TempDir(), new: t.TempDir()}
+	row := &FileDiff{
+		New:     map[string][]string{"filesystem": writeListed(t, roots.new, newFiles)},
+		Removed: map[string][]string{"filesystem": writeListed(t, roots.old, oldFiles)},
+	}
+	fresh := newFilesJobWithInfo(oldInfo, newInfo, "old.ipsw", "new.ipsw")
+	if errs := runVolumeTasks("fs", roots, []Task{fresh}); errs != nil {
+		t.Fatal(errs)
+	}
+	finalizeAll(t, []MountTask{fresh})
+	cached := newFilesJobWithInfo(oldInfo, newInfo, "old.ipsw", "new.ipsw")
+	rerunFromCache(t, cached, filesCacheRowKey, row)
+	got, want := filesJSON(t, cached.d.Files), filesJSON(t, fresh.d.Files)
+	if got != want || strings.Contains(got, `"/`+hostVolumeFile+`"`) {
+		t.Errorf("cached = %s\nfresh  = %s", got, want)
+	}
+}
+
+// writeListed writes the files and returns their paths in the volume. It also
+// writes the file that both sides have, which is not returned.
+func writeListed(t *testing.T, root string, files []string) (paths []string) {
+	t.Helper()
+	writeDiffTestFile(t, filepath.Join(root, "same"), "")
+	for _, file := range files {
+		writeDiffTestFile(t, filepath.Join(root, file), "uuid")
+		paths = append(paths, "/"+file)
+	}
+	return paths
+}
+
+func filesJSON(t *testing.T, diff *FileDiff) string {
+	t.Helper()
+	data, err := json.Marshal(newFilesRenderer(diff).JSON())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }

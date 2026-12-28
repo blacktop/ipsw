@@ -239,10 +239,10 @@ func walkFolderFiles(root string, fn func(relPath, absPath string) error) error 
 // consumers see the same structure across input modes. Keys are mount-relative
 // with a leading slash, the same as IPSW mode.
 //
-// The tasks in shared get every Mach-O of the same walk. A failure of any task
-// ends the scan, so shared tasks may be finalized only when the error is nil.
+// The tasks in shared take part in the same scan. A failure of any task ends it,
+// so shared tasks may be finalized only when the error is nil.
 func diffMachosInMounts(
-	oldMounts, newMounts map[string]mount, conf *mcmd.DiffConfig, shared ...MachoWalkTask,
+	oldMounts, newMounts map[string]mount, conf *mcmd.DiffConfig, shared ...MachoVolumeTask,
 ) (map[string]*mcmd.MachoDiff, error) {
 	out := make(map[string]*mcmd.MachoDiff)
 	for _, name := range unionMountNames(oldMounts, newMounts) {
@@ -256,26 +256,28 @@ func diffMachosInMounts(
 	return out, nil
 }
 
-// diffVolumeMachos runs one machosJob for one volume. The job keeps the old
-// side on disk, not in memory, and Finalize removes it before the next volume.
+// diffVolumeMachos runs one machosJob for one volume.
 func diffVolumeMachos(
-	name string, roots volumeRoots, conf *mcmd.DiffConfig, shared []MachoWalkTask,
+	name string, roots volumeRoots, conf *mcmd.DiffConfig, shared []MachoVolumeTask,
 ) (map[string]*mcmd.MachoDiff, error) {
 	result := &Diff{conf: &Config{}}
 	job := newMachosJob(result)
 	job.conf = conf
-	if err := job.Setup(nil); err != nil {
-		return nil, err
-	}
-	errs := runMachoWalkTasks(name, roots, append([]MachoWalkTask{job}, shared...))
+	errs := scanVolumeMachos(name, roots, append([]MachoVolumeTask{job}, shared...))
 	if err := errors.Join(append(errs, job.Finalize())...); err != nil {
 		return nil, err
 	}
 	for _, diff := range result.Machos {
 		slices.Sort(diff.New)
-		slices.Sort(diff.Removed)
 	}
 	return result.Machos, nil
+}
+
+// scanVolumeMachos lists both sides of a volume and runs the tasks on them.
+func scanVolumeMachos(name string, roots volumeRoots, tasks []MachoVolumeTask) []error {
+	before, after := volumeTree{root: roots.old}, volumeTree{root: roots.new}
+	runPair(before.list, after.list)
+	return runMachoTasks(name, before, after, tasks)
 }
 
 // unionMountNames returns the sorted union of two mount maps' keys.

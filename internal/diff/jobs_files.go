@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -207,7 +208,8 @@ const filesCacheRowKey = "files"
 // (a non-nil pointer) for Finalize to publish; the volume walk is skipped
 // entirely by the orchestrator. A zero-row hit (the empty-result case, where
 // persistTo wrote nothing) yields a non-nil *FileDiff with empty maps so
-// Finalize still takes the hydrate branch and publishes the empty result.
+// Finalize still takes the hydrate branch and publishes the empty result. Rows of
+// earlier builds can have the [hostVolumeFile], which a listing leaves out.
 func (j *filesJob) Hydrate(scope storage.Scope, store storage.Store) error {
 	out := &FileDiff{
 		New:     make(map[string][]string),
@@ -224,8 +226,23 @@ func (j *filesJob) Hydrate(scope storage.Scope, store storage.Store) error {
 	if err != nil {
 		return err
 	}
+	dropHostVolumeFile(out.New)
+	dropHostVolumeFile(out.Removed)
 	j.hydrated = out
 	return nil
+}
+
+// dropHostVolumeFile leaves nil for a bucket with nothing else, as Finalize does.
+func dropHostVolumeFile(buckets map[string][]string) {
+	for label, paths := range buckets {
+		paths = slices.DeleteFunc(paths, func(path string) bool {
+			return path == "/"+hostVolumeFile
+		})
+		if len(paths) == 0 {
+			paths = nil
+		}
+		buckets[label] = paths
+	}
 }
 
 // persistTo writes the per-bucket FileDiff from the freshly-computed result. It
