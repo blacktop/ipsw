@@ -164,10 +164,14 @@ image has no source-version load command.`,
 		}
 
 		if showSignature {
+			sigs, err := f.AllCodeSignatures()
+			if err != nil {
+				return err
+			}
 			fmt.Println("Code Signature")
 			fmt.Println("==============")
-			if f.CodeSignatures != nil {
-				for u, cs := range f.CodeSignatures {
+			if len(sigs) > 0 {
+				for u, cs := range sigs {
 					if f.IsDyld4 {
 						fmt.Printf("\n> SubCache %s\n\n", u)
 					}

@@ -95,8 +95,16 @@ type File struct {
 	ImageArray       map[uint32]*CImage
 	Closures         []*LaunchClosure
 
-	BranchPools    []uint64
-	CodeSignatures map[mtypes.UUID]codesignature
+	BranchPools []uint64
+
+	// CodeSignatures holds the signatures parsed so far, by cache file UUID. Open
+	// leaves it empty: CodeSignature and AllCodeSignatures fill it on demand and
+	// Close clears it. Use those methods, as reading the map directly races with
+	// them and misses every signature that nothing has asked for yet.
+	CodeSignatures       map[mtypes.UUID]codesignature
+	codeSignatureMu      sync.Mutex
+	codeSignatureRanges  map[mtypes.UUID]codeSignatureRange
+	codeSignaturesClosed bool
 
 	AddressToSymbol *A2STable
 
@@ -215,50 +223,133 @@ func getUUID(r io.ReaderAt) (mtypes.UUID, error) {
 	return header.UUID, nil
 }
 
-func readCacheCodeSignature(r io.ReaderAt, offset, length uint64, fileSize int64) (*codesign.CodeSignature, error) {
-	if fileSize >= 0 {
-		if offset > uint64(fileSize) {
-			return nil, fmt.Errorf("offset %#x exceeds file size %#x", offset, fileSize)
+// codeSignatureRange is where a cache header places its code signature. A zero
+// size means to the end of the file, and a negative fileSize means unknown.
+type codeSignatureRange struct {
+	offset, size uint64
+	fileSize     int64
+}
+
+// extent returns the number of bytes the signature may occupy.
+func (c codeSignatureRange) extent() (uint64, error) {
+	length := c.size
+	if c.fileSize >= 0 {
+		if c.offset > uint64(c.fileSize) {
+			return 0, fmt.Errorf("offset %#x exceeds file size %#x", c.offset, c.fileSize)
 		}
-		remaining := uint64(fileSize) - offset
+		remaining := uint64(c.fileSize) - c.offset
 		if length == 0 {
 			length = remaining
 		} else if length > remaining {
-			return nil, fmt.Errorf("size %#x exceeds remaining file size %#x", length, remaining)
+			return 0, fmt.Errorf("size %#x exceeds remaining file size %#x", length, remaining)
 		}
 	} else if length == 0 {
-		return nil, errors.New("zero code-signature size requires a reader with a known size")
+		return 0, errors.New("zero code-signature size requires a reader with a known size")
 	}
-	if offset > math.MaxInt64 || length > math.MaxInt64-offset {
-		return nil, errors.New("code-signature range overflows the reader")
+	if c.offset > math.MaxInt64 || length > math.MaxInt64-c.offset {
+		return 0, errors.New("code-signature range overflows the reader")
 	}
-	sr := io.NewSectionReader(r, int64(offset), int64(length))
+	return length, nil
+}
+
+// superBlobLength checks the superblob header against the range that holds it
+// and returns the length it declares. It does not read the blobs.
+func (c codeSignatureRange) superBlobLength(r io.ReaderAt) (uint64, error) {
+	extent, err := c.extent()
+	if err != nil {
+		return 0, err
+	}
 	var header cstypes.SbHeader
+	sr := io.NewSectionReader(r, int64(c.offset), int64(extent))
 	if err := binary.Read(sr, binary.BigEndian, &header); err != nil {
+		return 0, err
+	}
+	switch header.Magic {
+	case cstypes.MAGIC_EMBEDDED_SIGNATURE, cstypes.MAGIC_EMBEDDED_SIGNATURE_OLD:
+	default:
+		return 0, fmt.Errorf("invalid superblob magic %#x", header.Magic)
+	}
+	headerSize, length := uint64(binary.Size(header)), uint64(header.Length)
+	if length < headerSize || length > min(extent, math.MaxInt) {
+		return 0, fmt.Errorf("superblob length %#x exceeds signature extent %#x", length, extent)
+	}
+	if uint64(header.Count) > (length-headerSize)/uint64(binary.Size(cstypes.BlobIndex{})) {
+		return 0, errors.New("superblob index exceeds its declared length")
+	}
+	return length, nil
+}
+
+// parse reads the whole signature. The result owns its memory: the parser
+// copies what it keeps, so none of it points into a mapped cache file.
+func (c codeSignatureRange) parse(r io.ReaderAt) (*codesign.CodeSignature, error) {
+	length, err := c.superBlobLength(r)
+	if err != nil {
 		return nil, err
 	}
-	headerSize := uint64(binary.Size(header))
-	if header.Magic != cstypes.MAGIC_EMBEDDED_SIGNATURE && header.Magic != cstypes.MAGIC_EMBEDDED_SIGNATURE_OLD {
-		return nil, fmt.Errorf("invalid superblob magic %#x", header.Magic)
-	}
-	if uint64(header.Length) < headerSize || uint64(header.Length) > length || uint64(header.Length) > uint64(math.MaxInt) {
-		return nil, fmt.Errorf("superblob length %#x exceeds signature extent %#x", header.Length, length)
-	}
-	if uint64(header.Count) > (uint64(header.Length)-headerSize)/uint64(binary.Size(cstypes.BlobIndex{})) {
-		return nil, errors.New("superblob index exceeds its declared length")
-	}
 	if data, ok := mappedBytes(r); ok {
-		end := offset + uint64(header.Length)
+		end := c.offset + length
 		if end > uint64(len(data)) {
 			return nil, io.ErrUnexpectedEOF
 		}
-		return codesign.ParseCodeSignature(data[offset:end])
+		return codesign.ParseCodeSignature(data[c.offset:end])
 	}
-	data := make([]byte, int(header.Length))
-	if _, err := r.ReadAt(data, int64(offset)); err != nil {
+	data := make([]byte, length)
+	if _, err := r.ReadAt(data, int64(c.offset)); err != nil {
 		return nil, err
 	}
 	return codesign.ParseCodeSignature(data)
+}
+
+// CodeSignature returns the code signature of the cache file with the given
+// UUID: the main cache, a subcache or the symbols file. The first call parses it
+// and later calls return the same value, which stays valid after Close. Open
+// checks only the signature's header, so a malformed body is reported here.
+// It is safe for concurrent use.
+func (f *File) CodeSignature(uuid mtypes.UUID) (*codesign.CodeSignature, error) {
+	f.codeSignatureMu.Lock()
+	defer f.codeSignatureMu.Unlock()
+	return f.codeSignatureLocked(uuid)
+}
+
+// AllCodeSignatures returns the code signature of every cache file by UUID,
+// parsing those not parsed yet. The map is the caller's own; the signatures are
+// shared with CodeSignature. It is safe for concurrent use.
+func (f *File) AllCodeSignatures() (map[mtypes.UUID]*codesign.CodeSignature, error) {
+	f.codeSignatureMu.Lock()
+	defer f.codeSignatureMu.Unlock()
+	sigs := make(map[mtypes.UUID]*codesign.CodeSignature, len(f.codeSignatureRanges))
+	for uuid := range f.codeSignatureRanges {
+		sig, err := f.codeSignatureLocked(uuid)
+		if err != nil {
+			return nil, err
+		}
+		sigs[uuid] = sig
+	}
+	return sigs, nil
+}
+
+// codeSignatureLocked implements CodeSignature. The caller holds codeSignatureMu,
+// which also keeps Close from unmapping the file during the parse.
+func (f *File) codeSignatureLocked(uuid mtypes.UUID) (*codesign.CodeSignature, error) {
+	if f.codeSignaturesClosed {
+		return nil, fmt.Errorf("failed to read code signature of cache %s: %w", uuid, os.ErrClosed)
+	}
+	if sig := f.CodeSignatures[uuid]; sig != nil {
+		return sig, nil
+	}
+	location, ok := f.codeSignatureRanges[uuid]
+	if !ok {
+		return nil, fmt.Errorf("no code signature for cache %s", uuid)
+	}
+	sig, err := location.parse(f.r[uuid])
+	if err != nil {
+		return nil, fmt.Errorf("failed to read code signature of cache %s: %w", uuid, err)
+	}
+	if f.CodeSignatures == nil {
+		f.CodeSignatures = make(map[mtypes.UUID]codesignature)
+	}
+	f.CodeSignatures[uuid] = sig
+	return sig, nil
 }
 
 // readLegacyImageTextInfo recovers the text_info fields from load commands in
@@ -475,7 +566,8 @@ func (f *File) openCacheMember(name string, want mtypes.UUID) (int64, error) {
 
 // Close releases the address-to-symbol table, the string table copies held for
 // cache files that aren't mmap'd, the cached dylibs trie, the image segment
-// index, the slide-info tables, and every mapping Open created.
+// index, the slide-info tables, the parsed code signatures, and every mapping
+// Open created.
 // A File built with NewFile owns no mappings.
 func (f *File) Close() error {
 	f.imageSegmentsMu.Lock()
@@ -500,6 +592,10 @@ func (f *File) Close() error {
 	f.slideInfos = nil
 	f.slideInfosClosed = true
 	f.slideInfoMu.Unlock()
+	f.codeSignatureMu.Lock()
+	f.CodeSignatures = nil
+	f.codeSignaturesClosed = true
+	f.codeSignatureMu.Unlock()
 	for uuid, closer := range f.closers {
 		delete(f.closers, uuid)
 		delete(f.r, uuid) // a lookup after Close fails as a nil reader, not a fault
@@ -554,7 +650,7 @@ func newFile(r io.ReaderAt, size int64) (*File, error) {
 	f.Headers = make(map[mtypes.UUID]CacheHeader)
 	f.Mappings = make(map[mtypes.UUID]cacheMappings)
 	f.MappingsWithSlideInfo = make(map[mtypes.UUID]cacheMappingsWithSlideInfo)
-	f.CodeSignatures = make(map[mtypes.UUID]codesignature)
+	f.codeSignatureRanges = make(map[mtypes.UUID]codeSignatureRange)
 	f.r = make(map[mtypes.UUID]io.ReaderAt)
 	f.closers = make(map[mtypes.UUID]io.Closer)
 	f.AddressToSymbol = NewA2STable(0)
@@ -737,12 +833,12 @@ func (f *File) parseCache(r io.ReaderAt, uuid mtypes.UUID, size int64) error {
 		}
 	}
 
-	// Read dyld code signature.
-	csig, err := readCacheCodeSignature(r, hdr.CodeSignatureOffset, hdr.CodeSignatureSize, size)
-	if err != nil {
+	// Check the code signature's header; CodeSignature parses the rest on demand.
+	signature := codeSignatureRange{hdr.CodeSignatureOffset, hdr.CodeSignatureSize, size}
+	if _, err := signature.superBlobLength(r); err != nil {
 		return fmt.Errorf("failed to read code signature: %w", err)
 	}
-	f.CodeSignatures[uuid] = csig
+	f.codeSignatureRanges[uuid] = signature
 
 	// Read dyld local symbol entries.
 	if f.Headers[uuid].LocalSymbolsOffset != 0 {

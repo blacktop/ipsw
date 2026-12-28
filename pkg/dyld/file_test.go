@@ -11,8 +11,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/blacktop/go-macho/pkg/codesign"
+	cstypes "github.com/blacktop/go-macho/pkg/codesign/types"
 	mtypes "github.com/blacktop/go-macho/types"
 )
 
@@ -22,7 +25,8 @@ func TestReadCacheCodeSignatureBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, length := range []uint64{0, 12, 16} {
-		if _, err := readCacheCodeSignature(bytes.NewReader(data), 16, length, int64(len(data))); err != nil {
+		location := codeSignatureRange{16, length, int64(len(data))}
+		if _, err := location.parse(bytes.NewReader(data)); err != nil {
 			t.Errorf("valid extent %d: %v", length, err)
 		}
 	}
@@ -46,22 +50,259 @@ func TestReadCacheCodeSignatureBounds(t *testing.T) {
 			blob := bytes.Clone(data)
 			binary.BigEndian.PutUint32(blob[20:], tc.blobLength)
 			binary.BigEndian.PutUint32(blob[24:], tc.count)
-			if _, err := readCacheCodeSignature(bytes.NewReader(blob), tc.offset, tc.length, tc.size); err == nil {
+			location := codeSignatureRange{tc.offset, tc.length, tc.size}
+			if _, err := location.superBlobLength(bytes.NewReader(blob)); err == nil {
 				t.Fatal("accepted invalid code-signature extent")
 			}
 		})
 	}
-	cache := syntheticPrimaryBytes(t, layoutSelfContained, func(h *CacheHeader) { h.CodeSignatureSize = 0 })
+}
+
+func TestZeroSizeCodeSignature(t *testing.T) {
+	cache := syntheticPrimaryBytes(t, layoutSelfContained, func(h *CacheHeader) {
+		h.CodeSignatureSize = 0
+	})
 	f, err := NewFile(bytes.NewReader(cache))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if f.Headers[f.UUID].CodeSignatureSize != 0 || f.CodeSignatures[f.UUID] == nil {
-		t.Fatal("zero-size signature was not parsed without changing the header")
+	sig, err := f.CodeSignature(f.UUID)
+	if err != nil || sig == nil || f.Headers[f.UUID].CodeSignatureSize != 0 {
+		t.Fatalf("zero-size signature = %v, %v; want it parsed with the header unchanged", sig, err)
 	}
 	if _, err := NewFile(struct{ io.ReaderAt }{bytes.NewReader(cache)}); err == nil || !strings.Contains(err.Error(), "known size") {
 		t.Fatalf("unsized reader error = %v", err)
+	}
+}
+
+// signedCacheHashes are the code slot hashes signedCacheBytes stores.
+var signedCacheHashes = [][]byte{bytes.Repeat([]byte{0xa1}, 32), bytes.Repeat([]byte{0xb2}, 32)}
+
+// signedCacheBytes builds a main cache with one subcache entry, or that subcache
+// when id is 2, signed by a synthetic code directory with signedCacheHashes.
+func signedCacheBytes(t *testing.T, id byte) []byte {
+	t.Helper()
+	const identifier = "synthetic\x00"
+	directory := cstypes.CdEarliest{
+		Version:     cstypes.EARLIEST_VERSION,
+		IdentOffset: 44, HashOffset: 44 + uint32(len(identifier)),
+		NCodeSlots: uint32(len(signedCacheHashes)), HashSize: cstypes.HASH_SIZE_SHA256,
+		HashType: cstypes.HASHTYPE_SHA256, PageSize: 14,
+	}
+	body := []byte(identifier)
+	for _, hash := range signedCacheHashes {
+		body = append(body, hash...)
+	}
+	const indexEnd = 12 + 8 // superblob header and one index entry
+	length := directory.IdentOffset + uint32(len(body))
+	var blob bytes.Buffer
+	for _, part := range []any{
+		cstypes.SbHeader{
+			Magic: cstypes.MAGIC_EMBEDDED_SIGNATURE, Length: indexEnd + length, Count: 1,
+		},
+		cstypes.BlobIndex{Type: cstypes.CSSLOT_CODEDIRECTORY, Offset: indexEnd},
+		cstypes.BlobHeader{Magic: cstypes.MAGIC_CODEDIRECTORY, Length: length},
+		directory, body,
+	} {
+		if err := binary.Write(&blob, binary.BigEndian, part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	layout := layoutOneSubcache
+	if id == 2 {
+		layout = layoutSelfContained
+	}
+	var offset uint64
+	cache := syntheticPrimaryBytes(t, layout, func(h *CacheHeader) {
+		h.UUID[0] = id
+		offset = uint64(binary.Size(h)) + 0x100 // past the subcache entry
+		h.CodeSignatureOffset, h.CodeSignatureSize = offset, uint64(blob.Len())
+	})
+	return append(append(cache, make([]byte, offset-uint64(len(cache)))...), blob.Bytes()...)
+}
+
+// writeSignedCache writes a signed main cache and subcache, after letting mutate
+// change the subcache's bytes, and returns the main cache's path.
+func writeSignedCache(t *testing.T, mutate func([]byte)) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "dyld_shared_cache_arm64e")
+	sub := signedCacheBytes(t, 2)
+	if mutate != nil {
+		mutate(sub)
+	}
+	for name, data := range map[string][]byte{path: signedCacheBytes(t, 1), path + ".01": sub} {
+		if err := os.WriteFile(name, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path
+}
+
+func openSignedCache(t *testing.T) *File {
+	t.Helper()
+	f, err := Open(writeSignedCache(t, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+func checkSignedCacheHashes(t *testing.T, sig *codesign.CodeSignature) {
+	t.Helper()
+	if len(sig.CodeDirectories) != 1 || sig.CodeDirectories[0].ID != "synthetic" {
+		t.Fatalf("code directories = %+v", sig.CodeDirectories)
+	}
+	slots := sig.CodeDirectories[0].CodeSlots
+	if len(slots) != len(signedCacheHashes) {
+		t.Fatalf("got %d code slots; want %d", len(slots), len(signedCacheHashes))
+	}
+	for i, slot := range slots {
+		if !bytes.Equal(slot.Hash, signedCacheHashes[i]) {
+			t.Errorf("slot %d hash = %x; want %x", i, slot.Hash, signedCacheHashes[i])
+		}
+	}
+}
+
+func TestCodeSignaturesParseOnDemand(t *testing.T) {
+	f := openSignedCache(t)
+	if len(f.CodeSignatures) != 0 {
+		t.Fatalf("Open parsed %d code signatures", len(f.CodeSignatures))
+	}
+	sub, err := f.CodeSignature(mtypes.UUID{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSignedCacheHashes(t, sub)
+	if len(f.CodeSignatures) != 1 {
+		t.Fatalf("one lookup parsed %d code signatures", len(f.CodeSignatures))
+	}
+	all, err := f.AllCodeSignatures()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 || all[mtypes.UUID{2}] != sub {
+		t.Fatalf("AllCodeSignatures = %v; want both files and the cached subcache", all)
+	}
+	clear(all)
+	if len(f.CodeSignatures) != 2 {
+		t.Fatal("changing the returned map changed the cache")
+	}
+}
+
+func TestCodeSignatureUnknownUUID(t *testing.T) {
+	_, err := openSignedCache(t).CodeSignature(mtypes.UUID{9})
+	if err == nil || !strings.Contains(err.Error(), "no code signature for cache") {
+		t.Fatalf("unknown UUID error = %v", err)
+	}
+}
+
+func TestCodeSignatureConcurrent(t *testing.T) {
+	f := openSignedCache(t)
+	const callers = 8
+	var one, all [callers]*codesign.CodeSignature
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Go(func() {
+			sig, err := f.CodeSignature(f.UUID)
+			if err != nil {
+				t.Error(err)
+			}
+			one[i] = sig
+		})
+		wg.Go(func() {
+			sigs, err := f.AllCodeSignatures()
+			if err != nil {
+				t.Error(err)
+			}
+			all[i] = sigs[f.UUID]
+		})
+	}
+	wg.Wait()
+	if one[0] == nil {
+		t.Fatal("no signature")
+	}
+	for i := range callers {
+		if one[i] != one[0] || all[i] != one[0] {
+			t.Fatalf("caller %d got %p and %p; want %p", i, one[i], all[i], one[0])
+		}
+	}
+}
+
+func TestCodeSignatureAfterClose(t *testing.T) {
+	f := openSignedCache(t)
+	all, err := f.AllCodeSignatures()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The files are unmapped now, so a hash that aliased one would fault here.
+	for _, sig := range all {
+		checkSignedCacheHashes(t, sig)
+	}
+	if _, err := f.CodeSignature(f.UUID); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("CodeSignature after Close = %v", err)
+	}
+	if _, err := f.AllCodeSignatures(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("AllCodeSignatures after Close = %v", err)
+	}
+}
+
+// TestCodeSignatureRacingClose checks that a lookup running alongside Close
+// either finishes before the file is unmapped or reports the close.
+func TestCodeSignatureRacingClose(t *testing.T) {
+	f := openSignedCache(t)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if _, err := f.CodeSignature(f.UUID); err != nil && !errors.Is(err, os.ErrClosed) {
+				t.Error(err)
+			}
+		})
+	}
+	if err := f.Close(); err != nil {
+		t.Error(err)
+	}
+	wg.Wait()
+}
+
+func TestOpenChecksCodeSignatureHeader(t *testing.T) {
+	blobOffset := binary.Size(CacheHeader{}) + 0x100
+	for _, tc := range []struct {
+		name    string
+		mutate  func(blob []byte)
+		openErr string
+	}{
+		{"magic", func(b []byte) { b[0] = 0 }, "invalid superblob magic"},
+		{"length", func(b []byte) { b[4] = 0xff }, "exceeds signature extent"},
+		{"count", func(b []byte) { b[8] = 0xff }, "superblob index exceeds"},
+		{"body", func(b []byte) { b[20] = 0 }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeSignedCache(t, func(sub []byte) { tc.mutate(sub[blobOffset:]) })
+			if tc.openErr != "" {
+				mustFailOpen(t, path, tc.openErr)
+				return
+			}
+			// Open reads only the header; the first lookup reports a bad body.
+			f, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if _, err := f.CodeSignature(mtypes.UUID{2}); err == nil {
+				t.Error("CodeSignature accepted a malformed body")
+			}
+			if _, err := f.AllCodeSignatures(); err == nil {
+				t.Error("AllCodeSignatures accepted a malformed body")
+			}
+			if _, err := f.CodeSignature(f.UUID); err != nil {
+				t.Errorf("intact signature: %v", err)
+			}
+		})
 	}
 }
 

@@ -121,6 +121,16 @@ func TestGetDscPathsInMountStrictFailures(t *testing.T) {
 			writeStrictDscPrimary(t, main, layoutOneSubcache, types.Platform_macOS, 1)
 			writeSyntheticMember(t, main+".01", 2, declareMissingMapping)
 		}},
+		{"damaged signature", "failed to read code signature", func(t *testing.T, root string) {
+			main := filepath.Join(root, "main")
+			writeStrictDscPrimary(t, main, layoutOneSubcache, types.Platform_macOS, 1)
+			member := signedCacheBytes(t, 2)
+			// Keep the superblob header and index; zero the blob they locate.
+			clear(member[binary.Size(CacheHeader{})+0x100+20:])
+			if err := os.WriteFile(main+".01", member, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{"mismatched subcache", "mismatched or duplicate member UUID", func(t *testing.T, root string) {
 			main := filepath.Join(root, "main")
 			writeStrictDscPrimary(t, main, layoutOneSubcache, types.Platform_macOS, 1)

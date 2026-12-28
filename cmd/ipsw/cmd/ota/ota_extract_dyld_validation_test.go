@@ -141,3 +141,30 @@ func TestValidateDSCFamilySyntheticHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateDSCFamilyRejectsDamagedSignatureBody(t *testing.T) {
+	// The superblob header and its one index entry are intact, but the code
+	// directory they locate is zeros.
+	signature := []uint32{0xfade0cc0, 28, 1, 0, 20, 0, 0}
+	var header dyld.CacheHeader
+	copy(header.Magic[:], "dyld_v1arm64ex1")
+	header.UUID[0] = 1
+	header.MappingOffset = uint32(binary.Size(header))
+	header.CodeSignatureOffset = uint64(binary.Size(header))
+	header.CodeSignatureSize = uint64(binary.Size(signature))
+	var data bytes.Buffer
+	if err := binary.Write(&data, binary.LittleEndian, header); err != nil {
+		t.Fatal(err)
+	}
+	if err := binary.Write(&data, binary.BigEndian, signature); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "dyld_shared_cache_arm64e_x1")
+	if err := os.WriteFile(path, data.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := validateDSCFamily(path)
+	if err == nil || !strings.Contains(err.Error(), "failed to read code signature") {
+		t.Fatalf("damaged signature error = %v", err)
+	}
+}

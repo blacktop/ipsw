@@ -632,9 +632,12 @@ func GetInfo(f *dyld.File) (*Info, error) {
 		}
 	}
 
-	info.CodeSignature = make(map[string]codesign.CodeSignature)
-
-	for u, cs := range f.CodeSignatures {
+	sigs, err := f.AllCodeSignatures()
+	if err != nil {
+		return nil, err
+	}
+	info.CodeSignature = make(map[string]codesign.CodeSignature, len(sigs))
+	for u, cs := range sigs {
 		info.CodeSignature[u.String()] = *cs
 	}
 

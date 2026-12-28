@@ -191,7 +191,8 @@ func (opts dscOptions) validateFamilyOnDisk(familyPath string) error {
 	return nil
 }
 
-// validateDSCFamily opens the cache and every member its header declares.
+// validateDSCFamily opens the cache and every member its header declares, and
+// parses their code signatures, of which Open checks only the headers.
 // A failure to release the mappings afterwards does not make the family
 // unusable, so it is logged rather than reported as a validation error.
 func validateDSCFamily(path string) error {
@@ -199,10 +200,11 @@ func validateDSCFamily(path string) error {
 	if err != nil {
 		return err
 	}
+	_, sigErr := cache.AllCodeSignatures()
 	if err := cache.Close(); err != nil {
 		log.WithError(err).Warnf("failed to release %s after validation", path)
 	}
-	return nil
+	return sigErr
 }
 
 func newDSCReport() *dscReport {

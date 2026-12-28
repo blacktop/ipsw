@@ -199,13 +199,8 @@ func GetDscPathsInMountStrict(mountPoint string, driverKit, all bool) ([]string,
 		if header.FormatVersion.IsSimulator() {
 			return nil, fmt.Errorf("cache %s is a simulator cache", strictDscPath(mountPoint, name))
 		}
-		// Reuse Open's complete member parsing, UUID checks, and cleanup.
-		f, err := Open(name)
-		if err != nil {
+		if err := validateStrictDsc(name); err != nil {
 			return nil, fmt.Errorf("cache %s: %w", strictDscPath(mountPoint, name), err)
-		}
-		if err := f.Close(); err != nil {
-			return nil, fmt.Errorf("close cache %s: %w", strictDscPath(mountPoint, name), err)
 		}
 		if (driverKit && isDriverKit) || (!driverKit && (all || !isDriverKit)) {
 			matches = append(matches, name)
@@ -215,6 +210,20 @@ func GetDscPathsInMountStrict(mountPoint string, driverKit, all bool) ([]string,
 		return nil, fmt.Errorf("no system main dyld_shared_cache in %s: %w", mountPoint, ErrNoDscFound)
 	}
 	return matches, nil
+}
+
+// validateStrictDsc reuses Open's member parsing, UUID checks, and cleanup, and
+// parses the code signature bodies, of which Open checks only the headers.
+func validateStrictDsc(name string) error {
+	f, err := Open(name)
+	if err != nil {
+		return err
+	}
+	_, err = f.AllCodeSignatures()
+	if cerr := f.Close(); cerr != nil {
+		err = errors.Join(err, fmt.Errorf("close cache: %w", cerr))
+	}
+	return err
 }
 
 func strictDscPath(root, name string) string {
