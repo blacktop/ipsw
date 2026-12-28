@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -250,26 +251,14 @@ func TestOTAPatchRSRRejectsUnknownArch(t *testing.T) {
 func TestRsrPatcher(t *testing.T) {
 	const dir = "AssetData/payloadv2/image_patches/"
 	out := t.TempDir()
-	manifest := map[string]plist.IdentityManifest{
-		"Cryptex1,AppOS":    {Info: map[string]any{"Path": "app.dmg"}},
-		"Cryptex1,SystemOS": {Info: map[string]any{"Path": "system.dmg"}},
-	}
-	p := &rsrPatcher{
-		ota: rsrTestOTA(t, map[string]string{
-			dir + "cryptex-app":              "app",
-			dir + "cryptex-system-arm64e":    "base",
-			dir + "cryptex-system-arm64e.x1": "delta",
-		}),
-		info: &info.Info{Plists: &plist.Plists{BuildManifest: &plist.BuildManifest{
-			BuildIdentities: []plist.BuildIdentity{{Manifest: manifest}},
-		}}},
-		outFolder: out,
-		patched:   map[string]string{},
-	}
-	inputs := map[string]string{}
+	p := rsrTestPatcher(t, out, "app.dmg", "system.dmg", map[string]string{
+		dir + "cryptex-app":              "app",
+		dir + "cryptex-system-arm64e":    "base",
+		dir + "cryptex-system-arm64e.x1": "delta",
+	})
+	// Each image records the input it was patched against.
 	registerPatcher(t, func(input, _, output string, _ uint32) error {
-		inputs[output] = input
-		return nil
+		return os.WriteFile(output, []byte("patched on "+input), 0o600)
 	})
 
 	re := rsrSystemCryptexRE(nil)
@@ -283,11 +272,220 @@ func TestRsrPatcher(t *testing.T) {
 	}
 	base := filepath.Join(out, "SystemOS", "arm64e", "system.dmg")
 	want := map[string]string{
-		filepath.Join(out, "AppOS", "app.dmg"): "",
-		base:                                   "",
-		filepath.Join(out, "SystemOS", "arm64e_x1", "system.dmg"): base,
+		filepath.Join(out, "AppOS", "app.dmg"): "patched on ",
+		base:                                   "patched on ",
+		filepath.Join(out, "SystemOS", "arm64e_x1", "system.dmg"): "patched on " + base,
 	}
-	if !maps.Equal(inputs, want) {
-		t.Fatalf("patched %v, want %v", inputs, want)
+	if got := readTree(t, out); !maps.Equal(got, want) {
+		t.Fatalf("published %v, want %v", got, want)
+	}
+}
+
+// readTree returns the contents of every file below dir.
+func readTree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		files[path] = string(data)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// TestRsrPatcherKeepsOutputOnFailure pins that a failed patch leaves the image
+// of an earlier run as it was.
+func TestRsrPatcherKeepsOutputOnFailure(t *testing.T) {
+	const member = "AssetData/payloadv2/image_patches/cryptex-app"
+	out := t.TempDir()
+	dmg := filepath.Join(out, "AppOS", "x.dmg")
+	if err := os.Mkdir(filepath.Dir(dmg), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dmg, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := rsrTestPatcher(t, out, "x.dmg", "x.dmg", map[string]string{member: "patch"})
+	registerPatcher(t, func(_, _, output string, _ uint32) error {
+		return errors.Join(os.WriteFile(output, []byte("partial"), 0o600), errors.New("boom"))
+	})
+
+	checkError(t, p.patch(member, rsrSystemCryptexRE(nil)), "boom")
+	if got, want := readTree(t, out), map[string]string{dmg: "old"}; !maps.Equal(got, want) {
+		t.Fatalf("output folder = %v, want %v", got, want)
+	}
+}
+
+// TestRsrPatcherConfinesLateSymlink pins that a symlink put in the output folder
+// while the patch runs does not make the image land outside it.
+func TestRsrPatcherConfinesLateSymlink(t *testing.T) {
+	const member = "AssetData/payloadv2/image_patches/cryptex-app"
+	for _, tt := range []struct {
+		name, link, target, wantErr string
+	}{
+		{name: "folder", link: "AppOS", target: ".", wantErr: "failed to publish"},
+		{name: "image", link: "AppOS/x.dmg", target: "victim"},
+		{name: "dangling image", link: "AppOS/x.dmg", target: "new"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out, outside := linkOutside(t, nil)
+			p := rsrTestPatcher(t, out, "x.dmg", "x.dmg", map[string]string{member: "patch"})
+			link := filepath.Join(out, tt.link)
+			registerPatcher(t, func(_, _, output string, _ uint32) error {
+				// Only the folder case has something at link: the empty AppOS.
+				if err := os.Remove(link); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+				return errors.Join(
+					os.Symlink(filepath.Join(outside, tt.target), link),
+					os.WriteFile(output, []byte("image"), 0o600),
+				)
+			})
+
+			checkError(t, p.patch(member, rsrSystemCryptexRE(nil)), tt.wantErr)
+			checkOnlyVictim(t, outside)
+			if tt.wantErr == "" {
+				got, err := os.ReadFile(link)
+				if err != nil || string(got) != "image" {
+					t.Fatalf("image = %q, %v", got, err)
+				}
+			}
+		})
+	}
+}
+
+// TestRsrPatcherConfinesOutput pins that neither a manifest path nor a symlink
+// already in the output folder makes an image land outside it.
+func TestRsrPatcherConfinesOutput(t *testing.T) {
+	const dir = "AssetData/payloadv2/image_patches/"
+	members := []string{dir + "cryptex-app", dir + "cryptex-system-arm64e"}
+	abs := filepath.Join(t.TempDir(), "abs.dmg")
+	for _, tt := range []struct {
+		name  string
+		dmg   string
+		links map[string]string // link below the output folder -> target below outside
+		// wantErr is part of the refusal, when the test pins its message
+		wantErr string
+	}{
+		{name: "parent", dmg: "../../escape.dmg"},
+		{name: "sibling folder", dmg: "../other.dmg"},
+		{name: "absolute", dmg: abs},
+		{name: "empty", dmg: ""},
+		{name: "folder itself", dmg: "."},
+		{name: "NUL", dmg: "a\x00.dmg"},
+		{
+			name: "folder symlink", dmg: "x.dmg",
+			links: map[string]string{"AppOS": ".", "SystemOS": "."},
+		},
+		{
+			name: "image symlink", dmg: "x.dmg", wantErr: "is a symlink; remove it and retry",
+			links: map[string]string{"AppOS/x.dmg": "victim", "SystemOS/arm64e/x.dmg": "victim"},
+		},
+		{
+			name: "dangling image symlink", dmg: "x.dmg",
+			wantErr: "is a symlink; remove it and retry",
+			links:   map[string]string{"AppOS/x.dmg": "new", "SystemOS/arm64e/x.dmg": "new"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out, outside := linkOutside(t, tt.links)
+			p := rsrTestPatcher(t, out, tt.dmg, tt.dmg,
+				map[string]string{members[0]: "patch", members[1]: "patch"})
+			registerPatcher(t, func(_, _, output string, _ uint32) error {
+				return fmt.Errorf("patcher ran for %q", output)
+			})
+			for _, member := range members {
+				err := p.patch(member, rsrSystemCryptexRE(nil))
+				if err == nil || strings.Contains(err.Error(), "patcher ran") {
+					t.Fatalf("patch(%s) error = %v, want a refusal", member, err)
+				}
+				if tt.wantErr != "" {
+					checkError(t, err, tt.wantErr)
+				}
+			}
+			checkOnlyVictim(t, outside)
+		})
+	}
+}
+
+// TestRsrPatcherRefusesFolderOutput pins that a folder where the image goes is
+// refused before the patch is built.
+func TestRsrPatcherRefusesFolderOutput(t *testing.T) {
+	const member = "AssetData/payloadv2/image_patches/cryptex-app"
+	out := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(out, "AppOS", "x.dmg"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	p := rsrTestPatcher(t, out, "x.dmg", "x.dmg", map[string]string{member: "patch"})
+	registerPatcher(t, func(_, _, output string, _ uint32) error {
+		return fmt.Errorf("patcher ran for %q", output)
+	})
+
+	err := p.patch(member, rsrSystemCryptexRE(nil))
+	checkError(t, err, "is a folder; remove it and retry")
+}
+
+// linkOutside returns an output folder that holds links, and the folder beside
+// it that they point into, which holds one file, victim.
+func linkOutside(t *testing.T, links map[string]string) (out, outside string) {
+	t.Helper()
+	base := t.TempDir()
+	out, outside = filepath.Join(base, "out"), filepath.Join(base, "outside")
+	if err := os.Mkdir(outside, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "victim"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range links {
+		path := filepath.Join(out, link)
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside, target), path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out, outside
+}
+
+func checkOnlyVictim(t *testing.T, outside string) {
+	t.Helper()
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(outside, "victim"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || string(data) != "keep" {
+		t.Fatalf("outside folder changed: %v, victim = %q", entries, data)
+	}
+}
+
+// rsrTestPatcher returns a patcher of an OTA with members, whose manifest
+// names the two cryptex images.
+func rsrTestPatcher(
+	t *testing.T, out, appDMG, systemDMG string, members map[string]string,
+) *rsrPatcher {
+	t.Helper()
+	manifest := map[string]plist.IdentityManifest{
+		"Cryptex1,AppOS":    {Info: map[string]any{"Path": appDMG}},
+		"Cryptex1,SystemOS": {Info: map[string]any{"Path": systemDMG}},
+	}
+	return &rsrPatcher{
+		ota: rsrTestOTA(t, members),
+		info: &info.Info{Plists: &plist.Plists{BuildManifest: &plist.BuildManifest{
+			BuildIdentities: []plist.BuildIdentity{{Manifest: manifest}},
+		}}},
+		outFolder: out,
+		patched:   map[string]string{},
 	}
 }

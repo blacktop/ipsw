@@ -22,8 +22,10 @@ THE SOFTWARE.
 package ota
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -32,6 +34,7 @@ import (
 	"strings"
 
 	"github.com/apex/log"
+	"github.com/blacktop/ipsw/internal/atomicfile"
 	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/dyld"
 	"github.com/blacktop/ipsw/pkg/info"
@@ -110,6 +113,86 @@ func rsrInputDMG(inFolder, subdir string) (string, error) {
 	return matches[0], nil
 }
 
+// checkRSRManifestPath returns an error unless dmg names a file below the folder
+// it is joined to.
+func checkRSRManifestPath(dmg string) error {
+	if !filepath.IsLocal(dmg) || filepath.Clean(dmg) == "." || strings.ContainsRune(dmg, 0) {
+		return fmt.Errorf("manifest path %q is not inside the output folder", dmg)
+	}
+	return nil
+}
+
+// publishRSRImage has patch build the image the OTA manifest names dmg in a
+// private temp folder, publishes it below outFolder/subdir and returns its path.
+// patch gets that path, for messages, and the temp path to write. It is an error
+// for dmg to leave that folder, for a symlink on the way to leave outFolder, or
+// for the image itself to already be a symlink.
+func publishRSRImage(
+	outFolder, subdir, dmg string, patch func(out, tmpOut string) error,
+) (string, error) {
+	if err := checkRSRManifestPath(dmg); err != nil {
+		return "", err
+	}
+	root, err := utils.OpenFolder(outFolder, 0o750)
+	if err != nil {
+		return "", fmt.Errorf("failed to open output folder: %w", err)
+	}
+	defer root.Close()
+
+	name := filepath.Join(subdir, dmg)
+	out := filepath.Join(outFolder, name)
+	if err := prepareRSROutput(root, name, out); err != nil {
+		return "", err
+	}
+	tmp, err := os.MkdirTemp("", "rsr-patch-*")
+	if err != nil {
+		return "", fmt.Errorf("failed to create temp dir for %s: %w", out, err)
+	}
+	defer func() {
+		if err := os.RemoveAll(tmp); err != nil {
+			log.Warnf("failed to remove temp dir %s: %v", tmp, err)
+		}
+	}()
+	tmpOut := filepath.Join(tmp, filepath.Base(name))
+	if err := patch(out, tmpOut); err != nil {
+		return "", err
+	}
+	if err := atomicfile.PublishRoot(root, name, 0o644, copyFrom(tmpOut)); err != nil {
+		return "", fmt.Errorf("failed to publish %s: %w", out, err)
+	}
+	return out, nil
+}
+
+// prepareRSROutput creates the parent folder of name below root and refuses a
+// symlink or folder already at name. out is the path of name for messages.
+func prepareRSROutput(root *os.Root, name, out string) error {
+	if err := root.MkdirAll(filepath.Dir(name), 0o750); err != nil {
+		return fmt.Errorf("failed to create output folder for %s: %w", name, err)
+	}
+	switch fi, err := root.Lstat(name); {
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("failed to check output %s: %w", out, err)
+	case err == nil && fi.Mode()&fs.ModeSymlink != 0:
+		return fmt.Errorf("output %s is a symlink; remove it and retry", out)
+	case err == nil && fi.IsDir():
+		return fmt.Errorf("output %s is a folder; remove it and retry", out)
+	}
+	return nil
+}
+
+// copyFrom returns a writer of the contents of the file at src.
+func copyFrom(src string) func(*os.File) error {
+	return func(dst *os.File) error {
+		f, err := os.Open(src)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = f.Close() }() // read only
+		_, err = io.Copy(dst, f)
+		return err
+	}
+}
+
 // rsrDeltaBase returns the base image the delta cryptex member name patches,
 // and a cleanup func for any temp image it created. It reuses the base image
 // this invocation already wrote; otherwise it patches the base member into a
@@ -180,10 +263,6 @@ func patchRSRCryptex(o *otapkg.AA, name, out, inDMG string, patchVerbose uint32)
 	}
 	if err := pat.Close(); err != nil {
 		return fmt.Errorf("failed to close temp file for %s: %w", filepath.Base(name), err)
-	}
-
-	if err := os.MkdirAll(filepath.Dir(out), 0o750); err != nil {
-		return fmt.Errorf("failed to create output folder: %w", err)
 	}
 
 	if err := ridiff.RawImagePatch(inDMG, pat.Name(), out, patchVerbose); err != nil {
@@ -351,9 +430,11 @@ func (p *rsrPatcher) patchApp(name string) error {
 		}
 	}
 
-	out := filepath.Join(p.outFolder, "AppOS", appDMG)
-	log.Infof("Patching cryptex-app to %s", out)
-	return patchRSRCryptex(p.ota, name, out, inDMG, 0)
+	_, err = publishRSRImage(p.outFolder, "AppOS", appDMG, func(out, tmpOut string) error {
+		log.Infof("Patching cryptex-app to %s", out)
+		return patchRSRCryptex(p.ota, name, tmpOut, inDMG, 0)
+	})
+	return err
 }
 
 func (p *rsrPatcher) patchSystem(name, arch string) error {
@@ -384,9 +465,11 @@ func (p *rsrPatcher) patchSystem(name, arch string) error {
 		}
 	}
 
-	out := filepath.Join(p.outFolder, subdir, systemDMG)
-	log.Infof("Patching %s (%s) to %s", base, arch, out)
-	if err := patchRSRCryptex(p.ota, name, out, inDMG, 0); err != nil {
+	out, err := publishRSRImage(p.outFolder, subdir, systemDMG, func(out, tmpOut string) error {
+		log.Infof("Patching %s (%s) to %s", base, arch, out)
+		return patchRSRCryptex(p.ota, name, tmpOut, inDMG, 0)
+	})
+	if err != nil {
 		return err
 	}
 	p.patched[base] = out
