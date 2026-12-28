@@ -327,16 +327,41 @@ type CacheReader struct {
 
 // Free frees the underlying data so the GC can reclaim it.
 func (i *CacheImage) Free() {
-	i.m = nil
-	i.pm = nil
+	i.releaseParsed()
 	i.sinfo = nil
 	i.RangeEntries = nil
 	i.PatchableExports = nil
 	i.PatchableGOTs = nil
-	i.LocalSymbols = nil
-	i.PublicSymbols = nil
-	i.ObjC = objcInfo{}
 	i.Analysis = analysis{}
+}
+
+// releaseParsed drops what an .a2s build parses from the image: its Mach-Os, symbols
+// and ObjC tables. A later lookup parses them again. Unlike Free it keeps the patch
+// info and other analysis a caller may have loaded before the build.
+func (i *CacheImage) releaseParsed() {
+	i.m = nil
+	i.pm = nil
+	i.PublicSymbols = nil
+	i.LocalSymbols = nil
+	i.ObjC = objcInfo{}
+	i.Analysis.State.SetExports(false)
+	i.Analysis.State.SetPrivates(false)
+	i.Analysis.State.SetObjC(false)
+}
+
+// forEachImage runs parse on each image, stopping at the first error, and calls
+// done after each parse, including a failed one.
+func forEachImage(
+	images []*CacheImage, parse func(*CacheImage) error, done func(*CacheImage),
+) error {
+	for _, image := range images {
+		err := parse(image)
+		done(image)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // FreeEach yields the images like slices.All and frees each one when the loop
@@ -1235,75 +1260,102 @@ func (i *CacheImage) ResolveLocalSymbolNames(m *macho.File, demangleNames bool) 
 	}
 }
 
+// setName gives an address the name of a symbol that a parse found there. It does not
+// replace a name once an .a2s build has finished: parsing one image again does not
+// repeat the passes that chose the name.
+func (i *CacheImage) setName(addr uint64, name string) {
+	if i.cache.a2sBuilt && i.cache.AddressToSymbol.Has(addr) {
+		return
+	}
+	i.cache.AddressToSymbol.Set(addr, name)
+}
+
 // ParseLocalSymbols parses and caches, with the option to dump, all the local/private symbols for an image
 func (i *CacheImage) ParseLocalSymbols(dump bool) error {
-
-	if !i.Analysis.State.IsPrivatesDone() {
-
-		uuid, nlistBuf, size, err := i.localNlistBuffer()
-		if errors.Is(err, ErrNoLocals) {
-			i.Analysis.State.SetPrivates(true) // TODO: does this have any bad side-effects ?
-			return fmt.Errorf("failed to parse local syms for image %s: %w", filepath.Base(i.Name), err)
-		}
-		if err != nil {
-			return err
-		}
-		if len(nlistBuf) == 0 {
-			i.Analysis.State.SetPrivates(true)
-			return nil
-		}
-
-		// Read strings from string pool (reuse buffer across iterations)
-		strPoolBase := int64(i.cache.LocalSymInfo.StringsFileOffset)
-		strPoolSize := int64(i.cache.LocalSymInfo.StringsSize)
-		var (
-			strBuf  = make([]byte, 512)
-			s       string
-			readErr error
-		)
-
-		for off := 0; off < len(nlistBuf); off += size {
-			nlist := parseNlist(nlistBuf[off : off+size])
-
-			s, strBuf, readErr = readStringPool(i.cache.r[uuid], strPoolBase, strPoolSize, int64(nlist.Name), strBuf)
-			if readErr != nil {
-				log.Errorf("failed to read local symbol name for image %s: %v", filepath.Base(i.Name), readErr)
-				continue
-			}
-
-			i.cache.AddressToSymbol.Set(nlist.Value, s)
-			i.cache.Images[i.Index].LocalSymbols = append(i.cache.Images[i.Index].LocalSymbols, &CacheLocalSymbol64{
-				Name:         s,
-				Nlist64:      nlist,
-				FoundInDylib: i.Name,
-			})
-
-			if dump {
-				m, err := i.GetPartialMacho()
-				if err != nil {
-					return err
-				}
-				fmt.Println(CacheLocalSymbol64{
-					Name:         s,
-					Nlist64:      nlist,
-					Macho:        m,
-					FoundInDylib: filepath.Base(i.Name),
-				}.String(utils.ColorAllowed()))
-			}
-		}
-
-		sort.Slice(i.LocalSymbols, func(j, k int) bool {
-			return i.LocalSymbols[j].Name < i.LocalSymbols[k].Name
-		})
-
-		i.Analysis.State.SetPrivates(true)
+	if i.Analysis.State.IsPrivatesDone() {
+		return nil
 	}
 
+	uuid, nlistBuf, size, err := i.localNlistBuffer()
+	if errors.Is(err, ErrNoLocals) {
+		i.Analysis.State.SetPrivates(true) // TODO: does this have any bad side-effects ?
+		return fmt.Errorf("failed to parse local syms for image %s: %w", filepath.Base(i.Name), err)
+	}
+	if err != nil {
+		return err
+	}
+
+	// Read strings from string pool (reuse buffer across iterations)
+	strPoolBase := int64(i.cache.LocalSymInfo.StringsFileOffset)
+	strPoolSize := int64(i.cache.LocalSymInfo.StringsSize)
+	var (
+		strBuf  = make([]byte, 512)
+		s       string
+		readErr error
+	)
+
+	for off := 0; off < len(nlistBuf); off += size {
+		nlist := parseNlist(nlistBuf[off : off+size])
+
+		s, strBuf, readErr = readStringPool(
+			i.cache.r[uuid], strPoolBase, strPoolSize, int64(nlist.Name), strBuf)
+		if readErr != nil {
+			log.Errorf("failed to read local symbol name for image %s: %v",
+				filepath.Base(i.Name), readErr)
+			continue
+		}
+
+		i.setName(nlist.Value, s)
+		sym := &CacheLocalSymbol64{Name: s, Nlist64: nlist, FoundInDylib: i.Name}
+		i.cache.Images[i.Index].LocalSymbols = append(i.cache.Images[i.Index].LocalSymbols, sym)
+
+		if dump {
+			if err := i.dumpLocalSymbol(*sym); err != nil {
+				return err
+			}
+		}
+	}
+
+	sort.Slice(i.LocalSymbols, func(j, k int) bool {
+		return i.LocalSymbols[j].Name < i.LocalSymbols[k].Name
+	})
+
+	i.Analysis.State.SetPrivates(true)
 	return nil
 }
 
-// GetLocalSymbol returns the local symbol matching the given name
+func (i *CacheImage) dumpLocalSymbol(sym CacheLocalSymbol64) error {
+	m, err := i.GetPartialMacho()
+	if err != nil {
+		return err
+	}
+	sym.Macho = m
+	sym.FoundInDylib = filepath.Base(i.Name)
+	fmt.Println(sym.String(utils.ColorAllowed()))
+	return nil
+}
+
+// lockSymbols takes the cache's symbol lookup lock and returns its unlock function.
+// An image outside a cache has nothing to parse, so it needs no lock.
+func (i *CacheImage) lockSymbols() func() {
+	if i.cache == nil {
+		return func() {}
+	}
+	i.cache.symParseMu.Lock()
+	return i.cache.symParseMu.Unlock
+}
+
+// lockedPartialMacho is GetPartialMacho for a caller that does not hold the symbol
+// lookup lock. A lookup parses the image's Mach-Os too.
+func (i *CacheImage) lockedPartialMacho() (*macho.File, error) {
+	defer i.lockSymbols()()
+	return i.GetPartialMacho()
+}
+
+// GetLocalSymbol returns the local symbol matching the given name.
+// Lookups in the same cache may run concurrently.
 func (i *CacheImage) GetLocalSymbol(name string) (*CacheLocalSymbol64, error) {
+	defer i.lockSymbols()()
 	i.ParseLocalSymbols(false)
 
 	idx := sort.Search(len(i.LocalSymbols), func(idx int) bool { return i.LocalSymbols[idx].Name >= name })
@@ -1383,138 +1435,204 @@ func shouldPublishSymtabAddress(sym macho.Symbol) bool {
 
 // ParsePublicSymbols parses and caches, with the option to dump, all the exports, symtab and dyld_info symbols in the image/dylib
 func (i *CacheImage) ParsePublicSymbols(dump bool) error {
+	p := &publicSymbolParser{image: i}
+	if dump {
+		p.w = tabwriter.NewWriter(os.Stdout, 0, 0, 1, ' ', 0)
+	}
+	return p.parse()
+}
 
-	if i.Analysis.State.BeginExports() {
-		defer func() {
-			if !i.Analysis.State.IsExportsDone() {
-				i.Analysis.State.FinishExports(false)
-			}
-		}()
+type publicSymbolParser struct {
+	image *CacheImage
+	w     *tabwriter.Writer // if set, symbols are written here and not kept
+}
 
-		var w *tabwriter.Writer
-		if dump {
-			w = tabwriter.NewWriter(os.Stdout, 0, 0, 1, ' ', 0)
+func (p *publicSymbolParser) parse() error {
+	i := p.image
+	if !i.Analysis.State.BeginExports() {
+		return nil
+	}
+	defer func() {
+		if !i.Analysis.State.IsExportsDone() {
+			i.Analysis.State.FinishExports(false)
 		}
-		// try to parse exports from the cache's export trie or the dylib's LC_DYLD_EXPORTS_TRIE
-		if syms, err := i.cache.GetExportTrieSymbols(i); err == nil {
-			for _, sym := range syms {
-				if err := i.resolveReExport(&sym); err != nil {
-					return err
-				}
-				if dump {
-					fmt.Fprintf(w, "%s\n", sym)
-				} else {
-					if shouldPublishTrieAddress(sym) {
-						i.cache.AddressToSymbol.Set(sym.Address, sym.Name)
-					}
-					i.PublicSymbols = append(i.PublicSymbols, &Symbol{
-						Name:    sym.Name,
-						Address: sym.Address,
-						Type:    sym.Type(),
-						Kind:    EXPORT,
-					})
-				}
-			}
-			if dump {
-				w.Flush()
-			}
-		}
-		// try to parse the dylib's symbol table; stripped cache images may carry
-		// no LC_SYMTAB and are named by their export trie alone
-		m, err := i.GetMacho()
-		if err != nil {
+	}()
+
+	// try to parse exports from the cache's export trie or the dylib's LC_DYLD_EXPORTS_TRIE
+	if syms, err := i.cache.GetExportTrieSymbols(i); err == nil {
+		if err := p.addExports(syms, shouldPublishTrieAddress); err != nil {
 			return err
 		}
-		var symtabSyms []macho.Symbol
-		if m.Symtab != nil {
-			symtabSyms = m.Symtab.Syms
+	}
+	m, err := i.GetMacho()
+	if err != nil {
+		return err
+	}
+	p.addSymtab(m)
+	p.addBinds(m)
+	// try to parse LC_DYLD_INFO exports TODO: is this redundant???
+	if exports, err := m.GetExports(); err == nil {
+		every := func(trie.TrieExport) bool { return true }
+		if err := p.addExports(exports, every); err != nil {
+			return err
 		}
-		for _, sym := range symtabSyms {
-			if sym.Name == "<redacted>" {
-				continue
-			}
-			// TODO: Handle ReExports
-			var sec string
-			if sym.Sect > 0 && int(sym.Sect) <= len(m.Sections) {
-				sec = fmt.Sprintf("%s.%s", m.Sections[sym.Sect-1].Seg, m.Sections[sym.Sect-1].Name)
-			}
-			if dump {
-				fmt.Fprintf(w, "%#09x:\t(%s)\t%s\n", sym.Value, sym.Type.String(sec), sym.Name)
-			} else {
-				if shouldPublishSymtabAddress(sym) {
-					i.cache.AddressToSymbol.Set(sym.Value, sym.Name)
-				}
-				i.PublicSymbols = append(i.PublicSymbols, &Symbol{
-					Name:    sym.Name,
-					Address: sym.Value,
-					Type:    sym.Type.String(sec),
-					Kind:    SYMTAB,
-				})
-			}
-		}
-		if dump {
-			w.Flush()
-		}
-		// try to parse LC_DYLD_INFO binds
-		if binds, err := m.GetBindInfo(); err == nil {
-			for _, bind := range binds {
-				if dump {
-					fmt.Fprintf(w, "%#09x:\t(%s.%s|from %s)\t%s\n", bind.Start+bind.SegOffset, bind.Segment, bind.Section, bind.Dylib, bind.Name)
-				} else {
-					i.cache.AddressToSymbol.Set(bind.Start+bind.SegOffset, bind.Name)
-					i.PublicSymbols = append(i.PublicSymbols, &Symbol{
-						Name:    bind.Name,
-						Address: bind.Start + bind.SegOffset,
-						Type:    fmt.Sprintf("%s|%s", bind.Kind, bind.Dylib),
-						Kind:    BIND,
-					})
-				}
-			}
-			if dump {
-				w.Flush()
-			}
-		}
-		// try to parse LC_DYLD_INFO rebases TODO: this is slide info and not sym info
-		// if rebases, err := m.GetRebaseInfo(); err == nil {
-		// 	for _, rebase := range rebases {
-		// 		rebase.
-		// 	}
-		// }
-		// try to parse LC_DYLD_INFO exports TODO: is this redundant???
-		if exports, err := m.GetExports(); err == nil {
-			for _, export := range exports {
-				if err := i.resolveReExport(&export); err != nil {
-					return err
-				}
-				if dump {
-					fmt.Fprintf(w, "%s\n", export)
-				} else {
-					i.cache.AddressToSymbol.Set(export.Address, export.Name)
-					i.PublicSymbols = append(i.PublicSymbols, &Symbol{
-						Name:    export.Name,
-						Address: export.Address,
-						Type:    export.Type(),
-						Kind:    EXPORT,
-					})
-				}
-			}
-			if dump {
-				w.Flush()
-			}
-		}
-
-		sort.Slice(i.PublicSymbols, func(j, k int) bool {
-			return i.PublicSymbols[j].Name < i.PublicSymbols[k].Name
-		})
-
-		i.Analysis.State.FinishExports(true)
 	}
 
+	sort.Slice(i.PublicSymbols, func(j, k int) bool {
+		return i.PublicSymbols[j].Name < i.PublicSymbols[k].Name
+	})
+
+	i.Analysis.State.FinishExports(true)
 	return nil
 }
 
-// returns the public symbol matching the given name
+func (p *publicSymbolParser) keep(sym Symbol) {
+	p.image.PublicSymbols = append(p.image.PublicSymbols, &sym)
+}
+
+func (p *publicSymbolParser) flush() {
+	if p.w != nil {
+		p.w.Flush()
+	}
+}
+
+// addExports adds the exports, and names the addresses of those that publish accepts.
+func (p *publicSymbolParser) addExports(
+	exports []trie.TrieExport, publish func(trie.TrieExport) bool,
+) error {
+	for _, export := range exports {
+		if err := p.image.resolveReExport(&export); err != nil {
+			return err
+		}
+		if p.w != nil {
+			fmt.Fprintf(p.w, "%s\n", export)
+			continue
+		}
+		if publish(export) {
+			p.image.setName(export.Address, export.Name)
+		}
+		p.keep(Symbol{
+			Name: export.Name, Address: export.Address, Type: export.Type(), Kind: EXPORT,
+		})
+	}
+	p.flush()
+	return nil
+}
+
+// addSymtab adds the dylib's symbol table. Stripped cache images may carry no LC_SYMTAB
+// and are named by their export trie alone.
+func (p *publicSymbolParser) addSymtab(m *macho.File) {
+	if m.Symtab == nil {
+		return
+	}
+	for _, sym := range m.Symtab.Syms {
+		if sym.Name == "<redacted>" {
+			continue
+		}
+		// TODO: Handle ReExports
+		var sec string
+		if sym.Sect > 0 && int(sym.Sect) <= len(m.Sections) {
+			sec = fmt.Sprintf("%s.%s", m.Sections[sym.Sect-1].Seg, m.Sections[sym.Sect-1].Name)
+		}
+		if p.w != nil {
+			fmt.Fprintf(p.w, "%#09x:\t(%s)\t%s\n", sym.Value, sym.Type.String(sec), sym.Name)
+			continue
+		}
+		if shouldPublishSymtabAddress(sym) {
+			p.image.setName(sym.Value, sym.Name)
+		}
+		p.keep(Symbol{
+			Name: sym.Name, Address: sym.Value, Type: sym.Type.String(sec), Kind: SYMTAB,
+		})
+	}
+	p.flush()
+}
+
+// addBinds adds the LC_DYLD_INFO binds, if there are any.
+func (p *publicSymbolParser) addBinds(m *macho.File) {
+	binds, err := m.GetBindInfo()
+	if err != nil {
+		return
+	}
+	for _, bind := range binds {
+		addr := bind.Start + bind.SegOffset
+		if p.w != nil {
+			fmt.Fprintf(p.w, "%#09x:\t(%s.%s|from %s)\t%s\n",
+				addr, bind.Segment, bind.Section, bind.Dylib, bind.Name)
+			continue
+		}
+		p.image.setName(addr, bind.Name)
+		p.keep(Symbol{
+			Name: bind.Name, Address: addr, Type: fmt.Sprintf("%s|%s", bind.Kind, bind.Dylib),
+			Kind: BIND,
+		})
+	}
+	p.flush()
+}
+
+// addPublicNames names the addresses ParsePublicSymbols would, in the same order, but
+// builds no symbol list. It does not read LC_DYLD_INFO, which File.hasDyldInfo reports.
+func (i *CacheImage) addPublicNames() error {
+	if !i.Analysis.State.BeginExports() {
+		return nil
+	}
+	err := i.addExportNames()
+	if err == nil {
+		err = i.addSymtabNames()
+	}
+	i.Analysis.State.FinishExports(err == nil)
+	return err
+}
+
+func (i *CacheImage) addExportNames() error {
+	exports, err := i.cache.GetExportTrieSymbols(i)
+	if err != nil {
+		log.Debugf("no export trie names for %s: %v", filepath.Base(i.Name), err)
+		return nil // the symtab may still have names
+	}
+	for _, export := range exports {
+		target, err := i.reExportTarget(&export)
+		if err != nil {
+			return err
+		}
+		if target != nil {
+			// ParsePublicSymbols parses the target at this point, and the order decides
+			// which name an address keeps. An error comes back on the target's own turn.
+			_ = target.addPublicNames()
+		}
+		if shouldPublishTrieAddress(export) {
+			i.cache.AddressToSymbol.Set(export.Address, export.Name)
+		}
+	}
+	return nil
+}
+
+func (i *CacheImage) addSymtabNames() error {
+	m, err := i.GetMacho()
+	if err != nil {
+		return err
+	}
+	if m.Symtab == nil {
+		return nil
+	}
+	for _, sym := range m.Symtab.Syms {
+		if sym.Name != "<redacted>" && shouldPublishSymtabAddress(sym) {
+			i.cache.AddressToSymbol.Set(sym.Value, sym.Name)
+		}
+	}
+	return nil
+}
+
+// GetPublicSymbol returns the public symbol matching the given name.
+// Lookups in the same cache may run concurrently.
 func (i *CacheImage) GetPublicSymbol(name string) (*Symbol, error) {
+	defer i.lockSymbols()()
+	return i.getPublicSymbol(name)
+}
+
+// getPublicSymbol is GetPublicSymbol for a caller that already owns the symbols, such as
+// a parse resolving a re-export. In a re-export cycle the image may be half parsed.
+func (i *CacheImage) getPublicSymbol(name string) (*Symbol, error) {
 	if err := i.ParsePublicSymbols(false); err != nil {
 		return nil, err
 	}
@@ -1537,33 +1655,38 @@ func (i *CacheImage) GetPublicSymbol(name string) (*Symbol, error) {
 }
 
 func (i *CacheImage) resolveReExport(export *trie.TrieExport) error {
+	target, err := i.reExportTarget(export)
+	if err != nil || target == nil {
+		return err
+	}
+	if resym, err := target.getPublicSymbol(export.ReExport); err == nil {
+		export.Address = resym.Address
+	}
+	return nil
+}
+
+// reExportTarget returns the image a re-export takes its symbol from, and records
+// its name in the export. It returns nil if there is no other symbol to look up.
+func (i *CacheImage) reExportTarget(export *trie.TrieExport) (*CacheImage, error) {
 	if !export.Flags.ReExport() {
-		return nil
+		return nil, nil
 	}
 
 	m, err := i.GetPartialMacho()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	export.FoundInDylib, err = reexportLibraryName(m.ImportedLibraries(), export.Other)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if len(export.ReExport) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	reimg, err := i.cache.Image(export.FoundInDylib)
-	if err != nil {
-		return err
-	}
-	if resym, err := reimg.GetPublicSymbol(export.ReExport); err == nil {
-		export.Address = resym.Address
-	}
-
-	return nil
+	return i.cache.Image(export.FoundInDylib)
 }
 
 func reexportLibraryName(importedLibraries []string, ordinal uint64) (string, error) {
@@ -1619,11 +1742,12 @@ func (i *CacheImage) GetExport(symbol string) (*trie.TrieExport, error) {
 	return trie.ReadExport(r, symbol, i.LoadAddress)
 }
 
-// GetSymbol retuns a Symbol private or public matching a given name
+// GetSymbol returns a Symbol private or public matching a given name.
+// Lookups in the same cache may run concurrently.
 func (i *CacheImage) GetSymbol(name string) (*Symbol, error) {
 	// check local symbols
 	if lsym, err := i.GetLocalSymbol(name); err == nil {
-		m, err := i.GetPartialMacho()
+		m, err := i.lockedPartialMacho()
 		if err != nil {
 			return nil, err
 		}
@@ -1640,10 +1764,11 @@ func (i *CacheImage) GetSymbol(name string) (*Symbol, error) {
 		}, nil
 	}
 	// check public symbols
-	if sym, err := i.GetPublicSymbol(name); err == nil {
-		sym.Image = i.Name
-		return sym, nil
-	} else {
+	sym, err := i.GetPublicSymbol(name)
+	if err != nil {
 		return nil, err
 	}
+	found := *sym // other lookups return the same sym
+	found.Image = i.Name
+	return &found, nil
 }

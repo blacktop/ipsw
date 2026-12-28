@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -330,6 +331,7 @@ func (f *File) GetSymbolAddress(name string) (uint64, *CacheImage, error) {
 	var foundAddr uint64
 	var foundImage *CacheImage
 	var foundErr error
+	f.symParseMu.Lock()
 	f.AddressToSymbol.Range(func(addr uint64, sym string) bool {
 		if name == sym {
 			foundAddr = addr
@@ -338,6 +340,7 @@ func (f *File) GetSymbolAddress(name string) (uint64, *CacheImage, error) {
 		}
 		return true
 	})
+	f.symParseMu.Unlock()
 	if foundErr != nil {
 		return 0, nil, foundErr
 	}
@@ -363,7 +366,7 @@ func (f *File) GetSymbol(name string) (*Symbol, error) {
 	// search each image
 	for _, image := range f.Images {
 		if lsym, err := image.GetLocalSymbol(name); err == nil {
-			m, err := image.GetPartialMacho()
+			m, err := image.lockedPartialMacho()
 			if err != nil {
 				return nil, err
 			}
@@ -549,6 +552,79 @@ func (f *File) GetStubIslandTargets() (map[uint64]uint64, error) {
 	return stubs, nil
 }
 
+// createA2SCache names every address it can and saves the names to cacheFile. A later
+// pass overrides the names of an earlier one, so the pass order fixes the file's
+// contents. Only the names are kept; each image's parsed data is released as soon as
+// no later step reads it.
+func (f *File) createA2SCache(cacheFile string) error {
+	f.a2sBuilt = false // each pass must be able to replace names
+	log.Info("parsing public symbols...")
+	if err := f.addPublicSymbols(); err != nil {
+		utils.Indent(log.Warn, 2)(fmt.Sprintf("failed to parse all exported symbols: %v", err))
+	}
+	log.Info("parsing private symbols...")
+	err := forEachImage(f.Images, func(image *CacheImage) error {
+		return image.ParseLocalSymbols(false)
+	}, (*CacheImage).releaseParsed)
+	if errors.Is(err, ErrNoLocals) {
+		utils.Indent(log.Warn, 2)("cache does NOT contain local symbols")
+	} else if err != nil {
+		return err
+	}
+	if f.Headers[f.UUID].CacheType == CacheTypeUniversal {
+		log.Info("parsing stub islands...")
+		if err := f.addStubIslands(); err != nil {
+			return err
+		}
+	}
+	log.Info("parsing objc info...")
+	if err := f.parseAllObjc((*CacheImage).releaseParsed); err != nil {
+		utils.Indent(log.Error, 2)(fmt.Sprintf(
+			"failed to parse objc info: %v: Continuing on without it...", err))
+	}
+	f.a2sBuilt = true
+	return f.SaveAddrToSymMap(cacheFile)
+}
+
+// addPublicSymbols names the public symbols of every image. An image's full Mach-O is
+// not needed once its own symbols are named. The symbol lists, which only a cache with
+// LC_DYLD_INFO needs, are kept to the end of the pass: a re-export can look up a symbol
+// in any image.
+func (f *File) addPublicSymbols() error {
+	defer func() {
+		for _, image := range f.Images {
+			image.releaseParsed()
+		}
+	}()
+	parse := (*CacheImage).addPublicNames
+	if f.hasDyldInfo() {
+		parse = func(image *CacheImage) error { return image.ParsePublicSymbols(false) }
+	}
+	return forEachImage(f.Images, parse, func(image *CacheImage) { image.m = nil })
+}
+
+// hasDyldInfo reports whether any image may have LC_DYLD_INFO. Its binds and exports
+// name addresses too, and it names a re-export at the address found in another image.
+func (f *File) hasDyldInfo() bool {
+	return slices.ContainsFunc(f.Images, func(image *CacheImage) bool {
+		m, err := image.GetPartialMacho()
+		return err != nil || m.DyldInfo() != nil || m.DyldInfoOnly() != nil
+	})
+}
+
+// addStubIslands names each stub island after the symbol it jumps to.
+func (f *File) addStubIslands() error {
+	if err := f.ParseStubIslands(); err != nil {
+		return fmt.Errorf("failed to parse stub islands: %v", err)
+	}
+	for stub, target := range f.islandStubs {
+		if symName, ok := f.AddressToSymbol.Get(target); ok {
+			f.AddressToSymbol.Set(stub, symName+"_stub")
+		}
+	}
+	return nil
+}
+
 // OpenOrCreateA2SCache returns an address to symbol map if the cache file exists otherwise it will create a NEW one
 func (f *File) OpenOrCreateA2SCache(cacheFile string) error {
 	if _, err := os.Stat(cacheFile); os.IsNotExist(err) {
@@ -556,34 +632,7 @@ func (f *File) OpenOrCreateA2SCache(cacheFile string) error {
 		tempa2sfile := filepath.Join(os.TempDir(), f.UUID.String()+".a2s")
 		if _, err := os.Stat(tempa2sfile); os.IsNotExist(err) {
 			// neither cache file exists, so create a new one
-			log.Info("parsing public symbols...")
-			if err := f.ParsePublicSymbols(false); err != nil {
-				utils.Indent(log.Warn, 2)(fmt.Sprintf("failed to parse all exported symbols: %v", err))
-			}
-			log.Info("parsing private symbols...")
-			if err = f.ParseLocalSyms(false); err != nil {
-				if errors.Is(err, ErrNoLocals) {
-					utils.Indent(log.Warn, 2)("cache does NOT contain local symbols")
-				} else {
-					return err
-				}
-			}
-			if f.Headers[f.UUID].CacheType == CacheTypeUniversal {
-				log.Info("parsing stub islands...")
-				if err := f.ParseStubIslands(); err != nil {
-					return fmt.Errorf("failed to parse stub islands: %v", err)
-				}
-				for stub, target := range f.islandStubs {
-					if symName, ok := f.AddressToSymbol.Get(target); ok {
-						f.AddressToSymbol.Set(stub, symName+"_stub")
-					}
-				}
-			}
-			log.Info("parsing objc info...")
-			if err := f.ParseAllObjc(); err != nil {
-				utils.Indent(log.Error, 2)(fmt.Sprintf("failed to parse objc info: %v: Continuing on without it...", err))
-			}
-			return f.SaveAddrToSymMap(cacheFile)
+			return f.createA2SCache(cacheFile)
 		} else {
 			log.Warnf("found symbol cache in %s", tempa2sfile)
 			cacheFile = tempa2sfile

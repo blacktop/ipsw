@@ -107,6 +107,14 @@ type File struct {
 	codeSignaturesClosed bool
 
 	AddressToSymbol *A2STable
+	// symParseMu serializes symbol lookups: the first one in an image parses its
+	// symbols, which writes to AddressToSymbol and to any image it re-exports from.
+	// imageSegmentsMu may be taken while holding it, but not the other way round.
+	// ParsePublicSymbols and ParseLocalSymbols do not take it when called directly.
+	symParseMu sync.Mutex
+	// a2sBuilt is set once createA2SCache has named every address. Parsing an
+	// image's symbols again then only names addresses that have no name.
+	a2sBuilt bool
 
 	IsDyld4         bool
 	SymCacheLoaded  bool
