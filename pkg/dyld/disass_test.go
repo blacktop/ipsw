@@ -45,8 +45,8 @@ func TestIsFunctionStart(t *testing.T) {
 	// function starts at +0x100, +0x110 and +0x118 of the image, as deltas
 	starts := []byte{0x80, 0x02, 0x10, 0x08, 0}
 	image := objcSectionImage(t, "/usr/lib/libSynthetic.dylib", "__text", starts, 0x40)
-	image.m.Loads = append(image.m.Loads, &macho.FunctionStarts{LinkEditData: macho.LinkEditData{
-		Offset: 0x100, Size: uint32(len(starts))}})
+	image.m.Loads = append(image.m.Loads, &macho.FunctionStarts{
+		Offset: 0x100, Size: uint32(len(starts))})
 	f := &File{AddressToSymbol: NewA2STable(0), Images: []*CacheImage{image}}
 	f.AddressToSymbol.Set(0x100000110, "__ZN4Fake4initEv")
 	f.AddressToSymbol.Set(0x100000114, "_inside")

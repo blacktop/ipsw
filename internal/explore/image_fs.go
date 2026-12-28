@@ -213,7 +213,7 @@ type imageNode struct {
 
 // find follows a path from the root, and the links on it.
 func (f *ImageFS) find(name string) (*imageNode, error) {
-	root := &imageNode{ImageEntry: ImageEntry{ID: f.root, Kind: Folder}}
+	root := &imageNode{ID: f.root, Kind: Folder}
 	at, links := root, 0
 	for names := strings.Split(name, "/"); len(names) > 0; {
 		next, err := f.enter(at, names[0])
