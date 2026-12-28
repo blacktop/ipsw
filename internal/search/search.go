@@ -241,7 +241,17 @@ type rootWalker struct {
 // walk reads each entry with Lstat when it gets to it. The types that a folder
 // listing has (filepath.WalkDir) are not enough: a handler can replace a later
 // entry, and an entry can have a name but a path that nothing can open.
+//
+// A folder can have a path in the root and still be outside: the system follows
+// a link on the way to it. Such a folder is left out. The root itself never is,
+// as inImage is also false for a path that it cannot resolve.
 func (w *rootWalker) walk(dir string) error {
+	image := mountWalker{root: absOrSelf(w.root)}
+	info, err := os.Lstat(dir)
+	if err == nil && info.IsDir() && dir != w.root && !image.inImage(absOrSelf(dir)) {
+		log.Debugf("skipping folder that links lead out of the root to: %s", dir)
+		return nil
+	}
 	return filepath.Walk(dir, w.entry)
 }
 

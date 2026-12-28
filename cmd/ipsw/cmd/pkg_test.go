@@ -13,8 +13,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math/big"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -76,6 +79,62 @@ func TestExtractPkgReportsModifiedFile(t *testing.T) {
 				t.Errorf("got log %q, want warning: %t", got, test.want)
 			}
 		})
+	}
+}
+
+// extractTestPkg extracts a package with the file Bom, without its last cut bytes.
+func extractTestPkg(t *testing.T, output string, cut int) error {
+	t.Helper()
+	data := testPkgXar{names: []string{"Bom"}}.build(t)
+	data = data[:len(data)-cut] // The content of the file ends the archive.
+	pkg, err := xar.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return extractPkg(slices.Collect(maps.Values(pkg.Files)), "Bom", output, false)
+}
+
+func TestPkgExtractTruncatedMember(t *testing.T) {
+	output := t.TempDir()
+	dest := filepath.Join(output, "Bom")
+	check := func() {
+		t.Helper()
+		const want = `PKG/XAR file "Bom" is truncated: got 2 bytes, expected 3`
+		if err := extractTestPkg(t, output, 1); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("got error %v, want %q", err, want)
+		}
+	}
+	check()
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a partial file was left: %v", err)
+	}
+	// An equal partial file from before is no reason to accept the content.
+	if err := os.WriteFile(dest, []byte("Bo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "Bo" {
+		t.Errorf("got %q, %v, want the previous file", got, err)
+	}
+}
+
+func TestPkgExtractWholeMember(t *testing.T) {
+	output := t.TempDir()
+	for range 2 { // the second run compares with the file of the first
+		if err := extractTestPkg(t, output, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(output, "Bom")); err != nil || string(got) != "Bom" {
+		t.Errorf("got %q, %v, want the whole file", got, err)
+	}
+}
+
+// A file without a declared size is read up to its end.
+func TestPkgMemberReaderUndeclaredSize(t *testing.T) {
+	r := &pkgMemberReader{ReadCloser: io.NopCloser(strings.NewReader("data"))}
+	if got, err := io.ReadAll(r); err != nil || string(got) != "data" {
+		t.Errorf("got %q, %v", got, err)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -252,5 +253,92 @@ func TestDiffPairsBoundsWorkers(t *testing.T) {
 	}
 	if n := peak.Load(); n > maxDiffWorkers {
 		t.Errorf("ran %d diffs at once, want at most %d", n, maxDiffWorkers)
+	}
+}
+
+// recoverFrom returns what run panicked with on this goroutine.
+func recoverFrom(run func()) (value any) {
+	defer func() { value = recover() }()
+	run()
+	return nil
+}
+
+func explode() { panic("broken image") }
+
+// TestWorkerPanicReachesCaller has a second call that still runs when the first one panics.
+func TestWorkerPanicReachesCaller(t *testing.T) {
+	setProcs(t, 2)
+	var finished atomic.Bool
+	work := func(index uint32, running chan struct{}) {
+		if index == 0 {
+			<-running
+			explode()
+		}
+		close(running)
+		runtime.Gosched()
+		finished.Store(true)
+	}
+	for name, run := range map[string]func(running chan struct{}){
+		"diffPairs": func(running chan struct{}) {
+			_, _ = diffPairs(numberedPairs(2), func(pair imagePair) (string, error) {
+				work(pair.next.Index, running)
+				return "", nil
+			})
+		},
+		"scanImages": func(running chan struct{}) {
+			_, _ = scanImages(namedImages(2), func(img *dyld.CacheImage) ([]String, error) {
+				work(img.Index, running)
+				return nil, nil
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			finished.Store(false)
+			got := fmt.Sprint(recoverFrom(func() { run(make(chan struct{})) }))
+			if !strings.HasPrefix(got, "broken image\n") || !strings.Contains(got, "dsc.explode") {
+				t.Errorf("recovered %q, want the panic and its stack", got)
+			}
+			if !finished.Load() {
+				t.Error("did not wait for the call that was running")
+			}
+		})
+	}
+}
+
+func TestRunWorkersStopsAfterPanic(t *testing.T) {
+	setProcs(t, 4)
+	var started atomic.Int32
+	got := recoverFrom(func() {
+		_, _ = runWorkers(make([]int, 100), 4, func(int) (int, error) {
+			started.Add(1)
+			panic("broken")
+		})
+	})
+	if n := started.Load(); got == nil || n < 1 || n > 4 {
+		t.Errorf("recovered %v after %d calls, want a panic after 1 to 4", got, n)
+	}
+}
+
+// TestRunWorkersReportsFirstFailure has an error and a panic, in both orders.
+func TestRunWorkersReportsFirstFailure(t *testing.T) {
+	setProcs(t, 2)
+	broken := errors.New("broken")
+	for panicking := range 2 {
+		var both sync.WaitGroup
+		both.Add(2)
+		var err error
+		value := recoverFrom(func() {
+			_, err = runWorkers([]int{0, 1}, 2, func(item int) (int, error) {
+				both.Done()
+				both.Wait()
+				if item == panicking {
+					explode()
+				}
+				return 0, broken
+			})
+		})
+		if (value != nil) != (panicking == 0) || (err == broken) != (panicking == 1) {
+			t.Errorf("item %d panics: recovered %v, got error %v", panicking, value, err)
+		}
 	}
 }

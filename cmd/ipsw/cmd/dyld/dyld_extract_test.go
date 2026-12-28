@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/types"
@@ -149,5 +150,98 @@ func TestRebaseSegmentRefusesOtherLayouts(t *testing.T) {
 	}
 	if err := rebaseSegment(nil, nil, nil, cached, nil); err != nil {
 		t.Errorf("rebaseSegment() without rebases = %v", err)
+	}
+}
+
+func TestFindOutput(t *testing.T) {
+	const lib = "/usr/lib/libfake.dylib"
+	for _, tt := range []struct {
+		name, installPath string
+		all               bool
+		want              string // empty if the path is refused
+	}{
+		{"file name", lib, false, "libfake.dylib"},
+		{"install path", lib, true, "usr/lib/libfake.dylib"},
+		{"relative install path", "lib/libfake.dylib", true, "lib/libfake.dylib"},
+		{"inner parents", "/usr/bin/../lib/libfake.dylib", true, "usr/lib/libfake.dylib"},
+		{"file name after parents", "/../../libfake.dylib", false, "libfake.dylib"},
+		{"parents of the folder", "/../../libfake.dylib", true, ""},
+		{"late parents", "/usr/../../libfake.dylib", true, ""},
+		{"many slashes", "//../libfake.dylib", true, ""},
+		{"parent as file name", "/usr/lib/..", false, ""},
+		{"empty", "", true, ""},
+		{"empty file name", "", false, ""},
+		{"root", "/", true, ""},
+		{"folder itself", "/usr/..", true, ""},
+		{"NUL", "/usr/lib/lib\x00fake.dylib", true, ""},
+		{"NUL in file name", "/usr/lib/lib\x00fake.dylib", false, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, exists, err := findOutput(openTestRoot(t, t.TempDir()), tt.installPath, tt.all)
+			if (err == nil) != (tt.want != "") || got != filepath.FromSlash(tt.want) || exists {
+				t.Errorf("findOutput() = %q, %t, %v; want %q", got, exists, err, tt.want)
+			}
+		})
+	}
+}
+
+func openTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	return root
+}
+
+// linkedFolder returns a folder that has links in it and out of it.
+func linkedFolder(t *testing.T) string {
+	t.Helper()
+	outside, dir := t.TempDir(), t.TempDir()
+	if err := os.CopyFS(dir, fstest.MapFS{"real/old": {}}); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{
+		"inside": "real", "chain": "out", "out": outside, "up": "..",
+		"file": filepath.Join(outside, "file"), "dangling": "../missing",
+	} {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestFindOutputLinks(t *testing.T) {
+	root := openTestRoot(t, linkedFolder(t))
+	for name, exists := range map[string]bool{"/inside/old": true, "/inside/new": false} {
+		if _, got, err := findOutput(root, name, true); err != nil || got != exists {
+			t.Errorf("%s: got exists %t, %v; want %t", name, got, err, exists)
+		}
+	}
+	for _, name := range []string{"/out/new", "/chain/new", "/up/new", "/file", "/dangling"} {
+		if _, _, err := findOutput(root, name, true); err == nil {
+			t.Errorf("%s: a link out of the folder was accepted", name)
+		}
+	}
+}
+
+// The image has no cache to read, so extract must refuse its name first.
+func TestExtractRefusesPathOutsideFolder(t *testing.T) {
+	parent := t.TempDir()
+	for name, all := range map[string]bool{"/../escaped": true, "/usr/lib/..": false} {
+		c := cacheExtraction{
+			folder: filepath.Join(parent, "out"), o: extractOptions{all: all, force: true},
+		}
+		err := c.extract([]*dyldpkg.CacheImage{{Name: name}}, func(string, bool) {
+			t.Errorf("%s: extracted", name)
+		})
+		if err == nil || !strings.Contains(err.Error(), "not a path inside the output folder") {
+			t.Errorf("%s: extract() = %v, want a refused path", name, err)
+		}
+	}
+	if entries, err := os.ReadDir(parent); err != nil || len(entries) != 1 {
+		t.Errorf("found %v, %v beside the output folder", entries, err)
 	}
 }

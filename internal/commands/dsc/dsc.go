@@ -4,15 +4,12 @@ package dsc
 import (
 	"bytes"
 	"cmp"
-	"context"
 	"fmt"
 	"math"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/apex/log"
 	"github.com/blacktop/go-macho"
@@ -846,40 +843,13 @@ func GetStringsRegex(f *dyld.File, pattern string) ([]String, error) {
 const maxStringWorkers = 8
 
 // scanImages runs scan on every image concurrently and joins the results in image order.
-// On failure it stops starting scans and returns the error of the first failing image.
 func scanImages(
 	images []*dyld.CacheImage, scan func(*dyld.CacheImage) ([]String, error),
 ) ([]String, error) {
-	results := make([][]String, len(images))
-	errs := make([]error, len(images))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	slots := make(chan struct{}, min(runtime.GOMAXPROCS(0), maxStringWorkers))
-	var wg sync.WaitGroup
-	for idx, img := range images {
-		slots <- struct{}{}
-		// A failing scan cancels before it releases its slot, so check only once a slot is held.
-		if ctx.Err() != nil {
-			break
-		}
-		wg.Go(func() {
-			defer func() { <-slots }()
-			results[idx], errs[idx] = scan(img)
-			if errs[idx] != nil {
-				cancel()
-			}
-		})
+	results, err := runWorkers(images, maxStringWorkers, scan)
+	if err != nil {
+		return nil, err
 	}
-	wg.Wait()
-	// Started scans always finish, so every image before a failing one has been scanned and the
-	// first error by index does not depend on scheduling.
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	return slices.Concat(results...), nil
 }
 

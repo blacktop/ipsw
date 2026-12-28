@@ -32,6 +32,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/MakeNowJust/heredoc/v2"
 	"github.com/apex/log"
@@ -39,6 +40,7 @@ import (
 	"github.com/blacktop/go-macho/pkg/fixupchains"
 	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/ipsw/internal/profile"
+	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/dyld"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -370,18 +372,23 @@ func (c cacheExtraction) extractAll(dscPath string) error {
 // done, with whether it was created.
 func (c cacheExtraction) extract(
 	images []*dyld.CacheImage, done func(fname string, created bool),
-) error {
+) (err error) {
+	root, err := utils.OpenFolder(c.folder, os.ModePerm)
+	if err != nil {
+		return fmt.Errorf("failed to open output folder %s: %w", c.folder, err)
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
 	for _, image := range dyld.FreeEach(images) {
+		name, exists, err := findOutput(root, image.Name, c.o.all)
+		if err != nil {
+			return fmt.Errorf("failed to extract dylib %q: %w", image.Name, err)
+		}
 		m, err := image.GetMacho()
 		if err != nil {
 			return err
 		}
-		fname := filepath.Join(c.folder, filepath.Base(image.Name)) // default to NOT full dylib path
-		if c.o.all {
-			fname = filepath.Join(c.folder, image.Name)
-		}
-		_, err = os.Stat(fname)
-		create := os.IsNotExist(err) || c.o.force
+		fname := filepath.Join(c.folder, name)
+		create := !exists || c.o.force
 		if create {
 			if err := c.write(image, m, fname); err != nil {
 				return err
@@ -390,6 +397,25 @@ func (c cacheExtraction) extract(
 		done(fname, create)
 	}
 	return nil
+}
+
+// findOutput returns the path below root that an image is written to, and whether
+// it exists. Without fullPath that is only its file name. The cache is not trusted:
+// it fails if the install path, or a link that is already in root, leads out of root.
+func findOutput(root *os.Root, installPath string, fullPath bool) (string, bool, error) {
+	name := installPath
+	if !fullPath {
+		name = filepath.Base(installPath)
+	}
+	name = filepath.Clean(strings.TrimLeft(filepath.FromSlash(name), string(filepath.Separator)))
+	if name == "." || !filepath.IsLocal(name) || strings.ContainsRune(name, 0) {
+		return "", false, fmt.Errorf("%q is not a path inside the output folder", name)
+	}
+	_, err := root.Stat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return name, false, nil
+	}
+	return name, err == nil, err
 }
 
 func (c cacheExtraction) write(image *dyld.CacheImage, m *macho.File, fname string) error {

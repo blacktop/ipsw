@@ -291,6 +291,64 @@ func TestWalkFilesInRootFromFollowsNestedSymlinkDirs(t *testing.T) {
 	}
 }
 
+// TestWalkFilesInMountLinksThroughLinks has links whose path stays in the root,
+// but that lead through another link, in the root or out of it.
+func TestWalkFilesInMountLinksThroughLinks(t *testing.T) {
+	host := writeNodes(t, map[string]*fakeNode{"/folder/secret": {data: "x"}})
+	root := writeNodes(t, map[string]*fakeNode{
+		"/hop": linkTo("alias"), "/alias": linkTo(host), "/link": linkTo("hop/folder"),
+		"/Fake.framework/Versions/A/Res/file": {data: "x"},
+		"/Fake.framework/Versions/Current":    linkTo("A"),
+		"/Fake.framework/Res":                 linkTo("Versions/Current/Res"),
+	})
+	want := []string{
+		"/Fake.framework/Versions/Current/Res/file", "/Fake.framework/Versions/A/Res/file",
+	}
+	if got := mountedPaths(t, root); !slices.Equal(got, want) {
+		t.Errorf("walked %q, want %q", got, want)
+	}
+
+	// A walk can also start in a folder behind such a link, or have a relative root.
+	if err := WalkFilesInRootFrom(root, filepath.Join(root, "alias", "folder"),
+		func(path string) error {
+			t.Errorf("walked %s from a start out of the root", path)
+			return nil
+		}); err != nil {
+		t.Error(err)
+	}
+	t.Chdir(root)
+	if got := mountedPaths(t, "Fake.framework"); len(got) != len(want) {
+		t.Errorf("walked %q in a relative root, want %d files", got, len(want))
+	}
+}
+
+// TestWalkFilesBelowClosedFolder has a relative root that can be read, although
+// a folder above it does not let its absolute path be resolved.
+func TestWalkFilesBelowClosedFolder(t *testing.T) {
+	if os.Geteuid() <= 0 {
+		t.Skip("needs permission bits that bind the user") // not root, nor Windows
+	}
+	closed := filepath.Join(t.TempDir(), "closed")
+	root := filepath.Join(closed, "root")
+	mustWrite(t, filepath.Join(root, "folder", "file"), "x")
+	t.Chdir(root)
+	if err := os.Chmod(closed, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(closed, 0o700) })
+	want := []string{filepath.Join("folder", "file")}
+	for _, strict := range []bool{false, true} {
+		var got []string
+		err := walkFilesInRootFrom(".", ".", strict, func(path string) error {
+			got = append(got, path)
+			return nil
+		})
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("strict=%t: walked %q, %v, want %q", strict, got, err, want)
+		}
+	}
+}
+
 // TestHandleFileInMount checks mount-relative key trimming, the dmg label, and
 // the directory filter.
 func TestHandleFileInMount(t *testing.T) {

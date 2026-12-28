@@ -141,6 +141,33 @@ func openPkgFile(file *xar.File) (io.ReadCloser, error) {
 	return file.Open()
 }
 
+// openPkgMember is openPkgFile for a file that is extracted as it is, where a cut
+// off content would otherwise look like a short file.
+func openPkgMember(file *xar.File) (io.ReadCloser, error) {
+	in, err := openPkgFile(file)
+	if err != nil {
+		return nil, err
+	}
+	return &pkgMemberReader{ReadCloser: in, name: file.Name, size: file.Size}, nil
+}
+
+// pkgMemberReader fails at the end of a content that is shorter than size.
+type pkgMemberReader struct {
+	io.ReadCloser
+	name       string
+	size, read int64
+}
+
+func (r *pkgMemberReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	r.read += int64(n)
+	if err == io.EOF && r.read < r.size {
+		err = fmt.Errorf("PKG/XAR file %q is truncated: got %d bytes, expected %d",
+			r.name, r.read, r.size)
+	}
+	return n, err
+}
+
 func listPkg(files []*xar.File) error {
 	all := viper.GetBool("pkg.all")
 	if all || (!viper.GetBool("pkg.bom") && !viper.GetBool("pkg.dist")) {
@@ -386,7 +413,7 @@ type pkgMatch func(name string, open func() (io.ReadCloser, error)) error
 
 func matchPkgFiles(files []*xar.File, match pkgMatch) error {
 	for _, file := range files {
-		open := func() (io.ReadCloser, error) { return openPkgFile(file) }
+		open := func() (io.ReadCloser, error) { return openPkgMember(file) }
 		if err := match(file.Name, open); err != nil {
 			return err
 		}
