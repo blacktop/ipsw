@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -80,18 +81,30 @@ func (d *Diff) parseLocalizations() error {
 func assembleLocalizationDiffByVolume(volumes []string, prev, next map[string]map[string]string) (map[string]*PlistDiff, error) {
 	out := make(map[string]*PlistDiff)
 	for _, vol := range volumes {
-		diff := &PlistDiff{
-			New:     make(map[string]string),
-			Updated: make(map[string]string),
-		}
-		if err := diffLocalizedResources(diff, prev[vol], next[vol]); err != nil {
+		diff, err := diffLocalizationVolume(prev[vol], next[vol])
+		if err != nil {
 			return nil, err
 		}
-		if plistDiffHasContent(diff) {
+		if diff != nil {
 			out[vol] = diff
 		}
 	}
 	return out, nil
+}
+
+// diffLocalizationVolume returns nil if the volume has no differences.
+func diffLocalizationVolume(prev, next map[string]string) (*PlistDiff, error) {
+	diff := &PlistDiff{
+		New:     make(map[string]string),
+		Updated: make(map[string]string),
+	}
+	if err := diffLocalizedResources(diff, prev, next); err != nil {
+		return nil, err
+	}
+	if !plistDiffHasContent(diff) {
+		return nil, nil
+	}
+	return diff, nil
 }
 
 func (d *Diff) localizationDevice() string {
@@ -112,6 +125,7 @@ func (d *Diff) localizationDevice() string {
 
 // Pair paths while both roots are mounted. Only one decoded table pair needs
 // to be resident at a time, even when a volume contains many English variants.
+// A resource whose text is the same on both sides is in neither result.
 func collectLocalizationPair(label string, before, after volumeTree, device string) (
 	map[string]string, map[string]string, error,
 ) {
@@ -123,18 +137,57 @@ func collectLocalizationPair(label string, before, after volumeTree, device stri
 	if err != nil {
 		return nil, nil, err
 	}
-	prev, next := make(map[string]string), make(map[string]string)
+	texts := localizationTexts{
+		prev: make(map[string]string), next: make(map[string]string), device: device,
+	}
 	for key, path := range oldPaths {
-		old, newer := readLocalizedVariants(path), readLocalizedVariants(newPaths[key])
-		old.selectInto(prev, key, newer, device)
-		newer.selectInto(next, key, old, device)
+		if newPath, paired := newPaths[key]; paired {
+			texts.addPair(key, path, newPath)
+		} else {
+			readLocalizedVariants(path).selectInto(texts.prev, key, nil, device)
+		}
 	}
 	for key, path := range newPaths {
 		if _, paired := oldPaths[key]; !paired {
-			readLocalizedVariants(path).selectInto(next, key, nil, device)
+			readLocalizedVariants(path).selectInto(texts.next, key, nil, device)
 		}
 	}
-	return prev, next, nil
+	return texts.prev, texts.next, nil
+}
+
+// localizationTexts holds the selected text of each resource on both sides.
+type localizationTexts struct {
+	prev, next map[string]string
+	device     string
+}
+
+// addPair decodes a resource that both sides have, unless the files are equal.
+func (t localizationTexts) addPair(key, oldPath, newPath string) {
+	oldData, oldRead := readLocalizedData(oldPath)
+	newData, newRead := readLocalizedData(newPath)
+	if oldRead && newRead && bytes.Equal(oldData, newData) {
+		return
+	}
+	var old, newer localizedVariants
+	if oldRead {
+		old = decodeLocalizedVariants(oldPath, oldData)
+	}
+	if newRead {
+		newer = decodeLocalizedVariants(newPath, newData)
+	}
+	old.selectInto(t.prev, key, newer, t.device)
+	newer.selectInto(t.next, key, old, t.device)
+	t.dropEqual(key)
+}
+
+// dropEqual removes a resource whose selected text is the same on both sides.
+func (t localizationTexts) dropEqual(key string) {
+	oldText, inOld := t.prev[key]
+	newText, inNew := t.next[key]
+	if inOld && inNew && oldText == newText {
+		delete(t.prev, key)
+		delete(t.next, key)
+	}
 }
 
 // localizedResourcePaths maps the report key of each US English resource in
@@ -167,15 +220,26 @@ func isLocalizedResourcePath(path string) bool {
 type localizedVariants map[string]any
 
 func readLocalizedVariants(path string) localizedVariants {
-	if path == "" {
+	data, read := readLocalizedData(path)
+	if !read {
 		return nil
 	}
-	var decoded map[string]any
+	return decodeLocalizedVariants(path, data)
+}
+
+func readLocalizedData(path string) ([]byte, bool) {
 	data, err := os.ReadFile(filepath.Clean(path))
-	if err == nil {
-		_, err = plist.Unmarshal(data, &decoded)
-	}
 	if err != nil {
+		log.Debugf("skipping localization resource %s: %v", path, err)
+		return nil, false
+	}
+	return data, true
+}
+
+// decodeLocalizedVariants returns nil for data that is not a property list.
+func decodeLocalizedVariants(path string, data []byte) localizedVariants {
+	var decoded map[string]any
+	if _, err := plist.Unmarshal(data, &decoded); err != nil {
 		log.Debugf("skipping localization resource %s: %v", path, err)
 		return nil
 	}

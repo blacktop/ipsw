@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -21,20 +22,22 @@ import (
 // code-signature blob extraction piggybacks on the same scan that feeds
 // machosJob — one filesystem traversal, one Mach-O open per binary.
 //
-// Per-volume entitlement maps are partitioned by side and folded by
-// [renderEntitlementsDiff] in Finalize, preserving the existing d.Ents
-// report shape.
+// Per-volume entitlement maps are partitioned by side. EndVolume renders them
+// with [renderEntitlementsDiff] and releases them; Finalize publishes the
+// renderings as d.Ents.
 type entsJob struct {
 	d *Diff
 
 	volumes      []string
 	prevByVolume map[string]map[string]string
 	nextByVolume map[string]map[string]string
+	rendered     map[string]string // by volume label
+	renderErr    error             // the first one, which Finalize returns
 
 	// hydrated holds the per-volume rendered entitlement-diff strings loaded
 	// from a cache hit (key=volume label, value=rendered diff). Non-nil only on
-	// the hydrate path; Finalize publishes it directly to j.d.Ents and skips the
-	// volume fold. The orchestrator excludes a hydrated task from the volume
+	// the hydrate path; Finalize publishes it directly to j.d.Ents in place of
+	// j.rendered. The orchestrator excludes a hydrated task from the volume
 	// walk, so the per-side buckets stay empty.
 	hydrated map[string]string
 }
@@ -49,6 +52,7 @@ func newEntitlementsJob(d *Diff) *entsJob {
 		d:            d,
 		prevByVolume: make(map[string]map[string]string),
 		nextByVolume: make(map[string]map[string]string),
+		rendered:     make(map[string]string),
 	}
 }
 
@@ -81,8 +85,8 @@ func (j *entsJob) BeginVolume(typ string) error {
 // PairHandler returns the per-binary closure. It inlines the per-binary
 // code-signature blob extraction from ent.GetDatabase: plain entitlements with
 // DER fallback, plus launch constraints (self/parent/responsible) when present.
-// A binary that is the same on both sides is in neither bucket, which the
-// rendered diff does not show: it has only differences.
+// A binary whose entitlements are the same on both sides is in neither bucket:
+// the rendered diff has only differences.
 func (j *entsJob) PairHandler(typ string) MachoPairHandler {
 	label := volumeLabel(typ)
 	prev, next := j.prevByVolume[label], j.nextByVolume[label]
@@ -96,6 +100,9 @@ func (j *entsJob) PairHandler(typ string) MachoPairHandler {
 		if inNew {
 			newEnts = extractMachoEntitlements(path, after)
 		}
+		if inOld && inNew && oldEnts == newEnts {
+			return func() {}, nil
+		}
 		return func() {
 			if inOld {
 				prev[path] = oldEnts
@@ -107,9 +114,31 @@ func (j *entsJob) PairHandler(typ string) MachoPairHandler {
 	}
 }
 
-// EndVolume is a no-op for ents: the per-volume diff is rendered in
-// Finalize once both sides have populated their buckets.
-func (j *entsJob) EndVolume(typ string) error { return nil }
+// EndVolume renders the volume's diff and releases its buckets. A rendering
+// error is kept for Finalize, so that it does not end the shared scan.
+func (j *entsJob) EndVolume(typ string) error {
+	j.renderVolume(volumeLabel(typ))
+	return nil
+}
+
+// renderVolume does nothing for a volume without buckets.
+func (j *entsJob) renderVolume(label string) {
+	prev, scanned := j.prevByVolume[label]
+	if !scanned {
+		return
+	}
+	next := j.nextByVolume[label]
+	delete(j.prevByVolume, label)
+	delete(j.nextByVolume, label)
+	rendered, err := renderEntitlementsDiff(prev, next)
+	if err != nil {
+		j.renderErr = cmp.Or(j.renderErr, err)
+		return
+	}
+	if entitlementsDiffHasContent(rendered) {
+		j.rendered[label] = rendered
+	}
+}
 
 // AbortVolume discards any partial entitlement buckets for typ after a
 // shared-walk failure. Entitlement extraction normally cannot fail per binary,
@@ -118,32 +147,25 @@ func (j *entsJob) AbortVolume(typ string) {
 	label := volumeLabel(typ)
 	delete(j.prevByVolume, label)
 	delete(j.nextByVolume, label)
+	delete(j.rendered, label)
 	removeVolume(&j.volumes, label)
 }
 
-// Finalize folds the per-volume entitlement buckets into the rendered diff
-// map on the Diff. On the cache-hit path (j.hydrated non-nil) the orchestrator
-// excluded the task from the volume walk, so there is no per-volume scan state
-// to fold: publish the hydrated result directly.
+// Finalize publishes the rendered diff of each volume on the Diff. On the
+// cache-hit path (j.hydrated non-nil) the orchestrator excluded the task from
+// the volume walk, so it publishes the hydrated result instead.
 func (j *entsJob) Finalize() error {
 	if j.hydrated != nil {
 		j.d.Ents = j.hydrated
 		return nil
 	}
-
-	out := make(map[string]string, len(j.volumes))
 	for _, label := range j.volumes {
-		rendered, err := renderEntitlementsDiff(j.prevByVolume[label], j.nextByVolume[label])
-		if err != nil {
-			return err
-		}
-		if entitlementsDiffHasContent(rendered) {
-			out[label] = rendered
-		}
+		j.renderVolume(label)
 	}
-	j.d.Ents = out
-	j.prevByVolume = nil
-	j.nextByVolume = nil
+	if j.renderErr != nil {
+		return j.renderErr
+	}
+	j.d.Ents = j.rendered
 	return nil
 }
 
@@ -231,8 +253,7 @@ func (j *entsJob) Hydrate(scope storage.Scope, store storage.Store) error {
 
 // persistTo writes one row per volume label from the freshly-computed result.
 // It runs only after a successful fresh walk + Finalize, so it reads from
-// j.d.Ents (the published result) rather than the per-side buckets, which
-// Finalize has already cleared.
+// j.d.Ents (the published result); the per-side buckets are already released.
 func (j *entsJob) persistTo(scope storage.Scope, store storage.Store) error {
 	for label, rendered := range j.d.Ents {
 		if err := store.Put(scope, entsCacheRowKey(label), rendered); err != nil {

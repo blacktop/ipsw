@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 
@@ -8,19 +9,18 @@ import (
 )
 
 // locsJob diffs localized resources (.strings, .stringsdict, .loctable)
-// across all four IPSW OS volumes. Scan state is partitioned by volume
-// label and Finalize emits the per-volume d.Localizations map.
+// across all four IPSW OS volumes. Each volume is rendered as soon as it is
+// scanned and Finalize emits the per-volume d.Localizations map.
 type locsJob struct {
 	d *Diff
 
-	volumes      []string
-	prevByVolume map[string]map[string]string
-	nextByVolume map[string]map[string]string
+	rendered  map[string]*PlistDiff // by volume label
+	renderErr error                 // the first one, which Finalize returns
 
 	// hydrated holds the per-volume localization PlistDiff map loaded from a
 	// cache hit (key=volume label, value=*PlistDiff). Non-nil only on the
-	// hydrate path; Finalize publishes it directly to j.d.Localizations and
-	// skips the volume fold. A zero-row hit hydrates to a non-nil empty map so
+	// hydrate path; Finalize publishes it directly to j.d.Localizations in
+	// place of j.rendered. A zero-row hit hydrates to a non-nil empty map so
 	// Finalize still takes the hydrate branch and publishes the empty result.
 	hydrated map[string]*PlistDiff
 }
@@ -31,11 +31,7 @@ var (
 )
 
 func newLocalizationsJob(d *Diff) *locsJob {
-	return &locsJob{
-		d:            d,
-		prevByVolume: make(map[string]map[string]string),
-		nextByVolume: make(map[string]map[string]string),
-	}
+	return &locsJob{d: d, rendered: make(map[string]*PlistDiff)}
 }
 
 func (j *locsJob) Name() string { return "localizations" }
@@ -54,32 +50,34 @@ func (j *locsJob) ProcessVolume(typ, oldRoot, newRoot string) error {
 
 func (j *locsJob) ProcessTrees(typ string, before, after volumeTree) error {
 	label := volumeListDMGLabel(typ)
-	trackVolumeOnce(&j.volumes, label)
+	delete(j.rendered, label)
 	prev, next, err := collectLocalizationPair(label, before, after, j.d.localizationDevice())
 	if err != nil {
 		return err
 	}
-	j.prevByVolume[label], j.nextByVolume[label] = prev, next
+	diff, err := diffLocalizationVolume(prev, next)
+	if err != nil {
+		j.renderErr = cmp.Or(j.renderErr, err)
+		return nil
+	}
+	if diff != nil {
+		j.rendered[label] = diff
+	}
 	return nil
 }
 
-// Finalize folds the per-volume localization buckets into the PlistDiff map on
-// the Diff. On the cache-hit path (j.hydrated non-nil) the orchestrator
-// excluded the task from the volume walk, so there is no per-volume scan state
-// to fold: publish the hydrated result directly.
+// Finalize publishes the per-volume PlistDiff map on the Diff. On the cache-hit
+// path (j.hydrated non-nil) the orchestrator excluded the task from the volume
+// walk, so it publishes the hydrated result instead.
 func (j *locsJob) Finalize() error {
 	if j.hydrated != nil {
 		j.d.Localizations = j.hydrated
 		return nil
 	}
-
-	out, err := assembleLocalizationDiffByVolume(j.volumes, j.prevByVolume, j.nextByVolume)
-	if err != nil {
-		return err
+	if j.renderErr != nil {
+		return j.renderErr
 	}
-	j.d.Localizations = out
-	j.prevByVolume = nil
-	j.nextByVolume = nil
+	j.d.Localizations = j.rendered
 	return nil
 }
 
@@ -138,10 +136,8 @@ func (j *locsJob) Hydrate(scope storage.Scope, store storage.Store) error {
 
 // persistTo writes one row per content-bearing volume from the freshly-computed
 // result. It runs only after a successful fresh walk + Finalize, so it reads
-// from j.d.Localizations (the published result) rather than the per-side
-// buckets, which Finalize has already cleared. Finalize already dropped empty
-// volumes via assembleLocalizationDiffByVolume, so an all-empty result writes
-// zero rows.
+// from j.d.Localizations (the published result). That has no empty volumes, so
+// an all-empty result writes zero rows.
 func (j *locsJob) persistTo(scope storage.Scope, store storage.Store) error {
 	for label, diff := range j.d.Localizations {
 		if err := store.Put(scope, locsCacheRowKey(label), diff); err != nil {

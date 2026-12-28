@@ -1,12 +1,16 @@
 package ent
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/blacktop/go-plist"
 	"github.com/blacktop/ipsw/internal/db"
@@ -37,436 +41,266 @@ func NewDatabaseService(database db.Database) *DatabaseService {
 	return ds
 }
 
+// lookupChunkSize keeps each IN query below SQLite's bind-variable limit.
+const lookupChunkSize = 500
+
 // StoreEntitlements stores entitlements from a database into the SQLite database
 func (ds *DatabaseService) StoreEntitlements(ipswPath string, entDB map[string]string) error {
-	// Get or create IPSW record
-	var ipswRecord *model.Ipsw
+	return ds.StoreEntitlementsWithInfo(ipswPath, nil, entDB)
+}
 
-	if ipswPath != "" {
-		// Parse IPSW info from file
-		ipswInfo, err := info.Parse(ipswPath)
-		if err != nil {
-			return fmt.Errorf("failed to parse IPSW info: %v", err)
-		}
-
-		// Detect platform from IPSW
-		platform := DetectPlatformFromIPSW(ipswPath, ipswInfo)
-
-		ipswRecord = &model.Ipsw{
-			ID:       generateIPSWIDWithPlatform(platform, ipswInfo.Plists.BuildManifest.ProductVersion, ipswInfo.Plists.BuildManifest.ProductBuildVersion),
-			Name:     filepath.Base(ipswPath),
-			Version:  ipswInfo.Plists.BuildManifest.ProductVersion,
-			BuildID:  ipswInfo.Plists.BuildManifest.ProductBuildVersion,
-			Platform: platform,
-		}
-
-		// Add devices
-		for _, deviceName := range ipswInfo.Plists.BuildManifest.SupportedProductTypes {
-			device := &model.Device{Name: deviceName}
-			ipswRecord.Devices = append(ipswRecord.Devices, device)
-		}
-
-		// Create or update IPSW record (proper upsert)
-		if ds.gormDB != nil {
-			// Check if IPSW record already exists
-			var existingIPSW model.Ipsw
-			result := ds.gormDB.Where("id = ?", ipswRecord.ID).First(&existingIPSW)
-
-			if result.Error != nil && result.Error != gorm.ErrRecordNotFound {
-				return fmt.Errorf("failed to check existing IPSW record: %v", result.Error)
-			}
-
-			if result.Error == gorm.ErrRecordNotFound {
-				// Record doesn't exist, create it
-				if err := ds.gormDB.Create(ipswRecord).Error; err != nil {
-					return fmt.Errorf("failed to create IPSW record: %v", err)
-				}
-			} else {
-				// Record exists, update it
-				if err := ds.gormDB.Model(&existingIPSW).Updates(ipswRecord).Error; err != nil {
-					return fmt.Errorf("failed to update IPSW record: %v", err)
-				}
-				// Use the existing record for further processing
-				ipswRecord = &existingIPSW
-			}
-		} else {
-			// Fallback for other database types
-			if err := ds.db.Create(ipswRecord); err != nil {
-				return fmt.Errorf("failed to create IPSW record: %v", err)
+// StoreEntitlementsWithInfo is [DatabaseService.StoreEntitlements] for a caller
+// that already parsed the IPSW. Everything is committed in one transaction.
+//
+// Args:
+//   - ipswPath: the IPSW, or "" for entitlements that come from no IPSW.
+//   - ipswInfo: the parsed info of ipswPath; nil parses ipswPath here.
+//   - entDB: the entitlement plist of each file path.
+func (ds *DatabaseService) StoreEntitlementsWithInfo(
+	ipswPath string, ipswInfo *info.Info, entDB map[string]string,
+) error {
+	record, err := newIPSWRecord(ipswPath, ipswInfo)
+	if err != nil {
+		return err
+	}
+	if ds.gormDB == nil {
+		return fmt.Errorf("GORM database required for bulk entitlement storage")
+	}
+	facts := collectEntitlements(entDB)
+	return ds.gormDB.Transaction(func(tx *gorm.DB) error {
+		if ipswPath != "" {
+			if err := upsertIPSW(tx, record); err != nil {
+				return err
 			}
 		}
-	} else {
-		// Create a minimal IPSW record for standalone usage
-		ipswRecord = &model.Ipsw{
+		if err := storeEntitlementFacts(tx, record.ID, facts); err != nil {
+			return fmt.Errorf("failed to bulk store entitlements: %w", err)
+		}
+		return nil
+	})
+}
+
+// newIPSWRecord describes the IPSW at ipswPath, or a placeholder for "".
+func newIPSWRecord(ipswPath string, ipswInfo *info.Info) (*model.Ipsw, error) {
+	if ipswPath == "" {
+		// A minimal record for standalone usage
+		return &model.Ipsw{
 			ID:       generateIPSWIDWithPlatform(model.PlatformIOS, "unknown", "unknown"),
 			Version:  "unknown",
 			BuildID:  "unknown",
 			Platform: model.PlatformIOS,
+		}, nil
+	}
+	if ipswInfo == nil {
+		parsed, err := info.Parse(ipswPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse IPSW info: %w", err)
+		}
+		ipswInfo = parsed
+	}
+	manifest := ipswInfo.Plists.BuildManifest
+	platform := DetectPlatformFromIPSW(ipswPath, ipswInfo)
+	record := &model.Ipsw{
+		ID: generateIPSWIDWithPlatform(
+			platform, manifest.ProductVersion, manifest.ProductBuildVersion),
+		Name:     filepath.Base(ipswPath),
+		Version:  manifest.ProductVersion,
+		BuildID:  manifest.ProductBuildVersion,
+		Platform: platform,
+	}
+	for _, deviceName := range manifest.SupportedProductTypes {
+		record.Devices = append(record.Devices, &model.Device{Name: deviceName})
+	}
+	return record, nil
+}
+
+// upsertIPSW creates the IPSW record, or updates the one with the same ID.
+func upsertIPSW(tx *gorm.DB, record *model.Ipsw) error {
+	var existing model.Ipsw
+	err := tx.Where("id = ?", record.ID).First(&existing).Error
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		if err := tx.Create(record).Error; err != nil {
+			return fmt.Errorf("failed to create IPSW record: %w", err)
+		}
+	case err != nil:
+		return fmt.Errorf("failed to check existing IPSW record: %w", err)
+	default:
+		if err := tx.Model(&existing).Updates(record).Error; err != nil {
+			return fmt.Errorf("failed to update IPSW record: %w", err)
 		}
 	}
-
-	// Store entitlements using bulk operations for better performance
-	if err := ds.storeEntitlementsBulk(ipswRecord, entDB); err != nil {
-		return fmt.Errorf("failed to bulk store entitlements: %v", err)
-	}
-
 	return nil
 }
 
-// storeEntitlementsBulk stores entitlements using bulk operations for much better performance
-func (ds *DatabaseService) storeEntitlementsBulk(ipswRecord *model.Ipsw, entDB map[string]string) error {
-	if ds.gormDB == nil {
-		return fmt.Errorf("GORM database required for bulk entitlement storage")
-	}
+// entLink is one entitlement of one file, before the rows have IDs.
+type entLink struct {
+	path, key, valueHash string
+}
 
-	// Collect all unique keys, values, and paths first
-	var allKeys []model.EntitlementKey
-	var allValues []model.EntitlementValue
-	var allPaths []model.Path
-	var entitlements []model.Entitlement
+// entFacts are the unique rows of an entitlement database and what links them.
+type entFacts struct {
+	keys   []model.EntitlementKey
+	values []model.EntitlementValue
+	paths  []model.Path
+	links  []entLink
+}
 
-	// Maps to avoid duplicates during collection
-	keySet := make(map[string]bool)
-	valueSet := make(map[string]bool) // using hash as key
-	pathSet := make(map[string]bool)
-
-	// First pass: collect all unique keys, values, and paths
-	for filePath, entPlist := range entDB {
-		if len(entPlist) == 0 {
+// collectEntitlements decodes each plist once. Paths and keys are visited in
+// sorted order, so the rows are inserted in the same order every time. A plist
+// that does not decode adds only its path.
+func collectEntitlements(entDB map[string]string) entFacts {
+	var facts entFacts
+	seenKeys, seenValues := make(map[string]bool), make(map[string]bool)
+	for _, path := range slices.Sorted(maps.Keys(entDB)) {
+		if entDB[path] == "" {
 			continue
 		}
-
-		// Add path if not seen before
-		if !pathSet[filePath] {
-			allPaths = append(allPaths, model.Path{Path: filePath})
-			pathSet[filePath] = true
-		}
-
-		// Parse entitlement plist
-		ents := make(map[string]any)
-		if err := plist.NewDecoder(bytes.NewReader([]byte(entPlist))).Decode(&ents); err != nil {
-			continue // Skip invalid plists
-		}
-
-		for key, value := range ents {
-			// Add key if not seen before
-			if !keySet[key] {
-				allKeys = append(allKeys, model.EntitlementKey{Key: key})
-				keySet[key] = true
+		facts.paths = append(facts.paths, model.Path{Path: path})
+		ents := decodeEntitlements(entDB[path])
+		for _, key := range slices.Sorted(maps.Keys(ents)) {
+			text, kind := entitlementValue(ents[key])
+			hash := createValueHash(kind, text)
+			if !seenKeys[key] {
+				seenKeys[key] = true
+				facts.keys = append(facts.keys, model.EntitlementKey{Key: key})
 			}
-
-			// Determine value string and type
-			var valueStr, valueType string
-			switch v := value.(type) {
-			case bool:
-				valueType = "bool"
-				if v {
-					valueStr = "true"
-				} else {
-					valueStr = "false"
-				}
-			case string:
-				valueType = "string"
-				valueStr = v
-			case int, int64, uint64:
-				valueType = "number"
-				if num, ok := v.(int64); ok {
-					valueStr = fmt.Sprintf("%d", num)
-				} else if num, ok := v.(int); ok {
-					valueStr = fmt.Sprintf("%d", num)
-				} else if num, ok := v.(uint64); ok {
-					valueStr = fmt.Sprintf("%d", num)
-				}
-			case []any:
-				valueType = "array"
-				if jsonData, err := json.Marshal(v); err == nil {
-					valueStr = string(jsonData)
-				}
-			case map[string]any:
-				valueType = "dict"
-				if jsonData, err := json.Marshal(v); err == nil {
-					valueStr = string(jsonData)
-				}
-			default:
-				valueType = "unknown"
-				valueStr = fmt.Sprintf("%v", v)
+			if !seenValues[hash] {
+				seenValues[hash] = true
+				facts.values = append(facts.values,
+					model.EntitlementValue{Value: text, ValueType: kind, ValueHash: hash})
 			}
-
-			// Add value if not seen before
-			valueHash := createValueHash(valueType, valueStr)
-			if !valueSet[valueHash] {
-				allValues = append(allValues, model.EntitlementValue{
-					Value:     valueStr,
-					ValueType: valueType,
-					ValueHash: valueHash,
-				})
-				valueSet[valueHash] = true
-			}
+			facts.links = append(facts.links, entLink{path: path, key: key, valueHash: hash})
 		}
 	}
+	return facts
+}
 
-	// Bulk insert unique keys, values, and paths with ON CONFLICT DO NOTHING
-	if len(allKeys) > 0 {
-		if err := ds.gormDB.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(allKeys, 1000).Error; err != nil {
-			return fmt.Errorf("failed to bulk insert unique keys: %v", err)
-		}
+// decodeEntitlements returns nil for an invalid plist.
+func decodeEntitlements(entPlist string) map[string]any {
+	ents := make(map[string]any)
+	if err := plist.NewDecoder(strings.NewReader(entPlist)).Decode(&ents); err != nil {
+		return nil
 	}
+	return ents
+}
 
-	if len(allValues) > 0 {
-		if err := ds.gormDB.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(allValues, 1000).Error; err != nil {
-			return fmt.Errorf("failed to bulk insert unique values: %v", err)
-		}
+// entitlementValue returns the stored text and type of a decoded value.
+func entitlementValue(value any) (text, kind string) {
+	switch v := value.(type) {
+	case bool:
+		return strconv.FormatBool(v), "bool"
+	case string:
+		return v, "string"
+	case int, int64, uint64:
+		return fmt.Sprintf("%d", v), "number"
+	case []any:
+		return jsonText(v), "array"
+	case map[string]any:
+		return jsonText(v), "dict"
+	default:
+		return fmt.Sprintf("%v", v), "unknown"
 	}
+}
 
-	if len(allPaths) > 0 {
-		if err := ds.gormDB.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(allPaths, 1000).Error; err != nil {
-			return fmt.Errorf("failed to bulk insert unique paths: %v", err)
-		}
+// jsonText returns "" for a value JSON cannot hold.
+func jsonText(value any) string {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return ""
 	}
+	return string(data)
+}
 
-	// Query back only the keys, values, and paths we need to get their IDs
-	keyMap := make(map[string]uint)
-	valueMap := make(map[string]uint) // hash -> ID
-	pathMap := make(map[string]uint)
-
-	// Get key IDs for only the keys we need
-	if len(keySet) > 0 {
-		keyNames := make([]string, 0, len(keySet))
-		for key := range keySet {
-			keyNames = append(keyNames, key)
-		}
-
-		var dbKeys []model.EntitlementKey
-		if err := ds.gormDB.Where("key IN ?", keyNames).Find(&dbKeys).Error; err != nil {
-			return fmt.Errorf("failed to query unique keys: %v", err)
-		}
-		for _, key := range dbKeys {
-			keyMap[key.Key] = key.ID
-		}
+// storeEntitlementFacts inserts the rows that are new and links them to ipswID.
+func storeEntitlementFacts(tx *gorm.DB, ipswID string, facts entFacts) error {
+	if err := insertNewRows(tx, facts.keys); err != nil {
+		return fmt.Errorf("failed to bulk insert unique keys: %w", err)
 	}
-
-	// Get value IDs for only the values we need
-	if len(valueSet) > 0 {
-		valueHashes := make([]string, 0, len(valueSet))
-		for hash := range valueSet {
-			valueHashes = append(valueHashes, hash)
-		}
-
-		var dbValues []model.EntitlementValue
-		if err := ds.gormDB.Where("value_hash IN ?", valueHashes).Find(&dbValues).Error; err != nil {
-			return fmt.Errorf("failed to query unique values: %v", err)
-		}
-		for _, value := range dbValues {
-			valueMap[value.ValueHash] = value.ID
-		}
+	if err := insertNewRows(tx, facts.values); err != nil {
+		return fmt.Errorf("failed to bulk insert unique values: %w", err)
 	}
-
-	// Get path IDs for only the paths we need
-	if len(pathSet) > 0 {
-		pathNames := make([]string, 0, len(pathSet))
-		for path := range pathSet {
-			pathNames = append(pathNames, path)
-		}
-
-		var dbPaths []model.Path
-		if err := ds.gormDB.Where("path IN ?", pathNames).Find(&dbPaths).Error; err != nil {
-			return fmt.Errorf("failed to query unique paths: %v", err)
-		}
-		for _, path := range dbPaths {
-			pathMap[path.Path] = path.ID
-		}
+	if err := insertNewRows(tx, facts.paths); err != nil {
+		return fmt.Errorf("failed to bulk insert unique paths: %w", err)
 	}
-
-	// Second pass: create web entries with resolved IDs
-	for filePath, entPlist := range entDB {
-		if len(entPlist) == 0 {
-			continue
-		}
-
-		pathID, exists := pathMap[filePath]
-		if !exists {
-			continue // Skip if path not found
-		}
-
-		// Parse entitlement plist
-		ents := make(map[string]any)
-		if err := plist.NewDecoder(bytes.NewReader([]byte(entPlist))).Decode(&ents); err != nil {
-			continue // Skip invalid plists
-		}
-
-		for key, value := range ents {
-			keyID, keyExists := keyMap[key]
-			if !keyExists {
-				continue
-			}
-
-			// Determine value string and type (same logic as before)
-			var valueStr, valueType string
-			switch v := value.(type) {
-			case bool:
-				valueType = "bool"
-				if v {
-					valueStr = "true"
-				} else {
-					valueStr = "false"
-				}
-			case string:
-				valueType = "string"
-				valueStr = v
-			case int, int64, uint64:
-				valueType = "number"
-				if num, ok := v.(int64); ok {
-					valueStr = fmt.Sprintf("%d", num)
-				} else if num, ok := v.(int); ok {
-					valueStr = fmt.Sprintf("%d", num)
-				} else if num, ok := v.(uint64); ok {
-					valueStr = fmt.Sprintf("%d", num)
-				}
-			case []any:
-				valueType = "array"
-				if jsonData, err := json.Marshal(v); err == nil {
-					valueStr = string(jsonData)
-				}
-			case map[string]any:
-				valueType = "dict"
-				if jsonData, err := json.Marshal(v); err == nil {
-					valueStr = string(jsonData)
-				}
-			default:
-				valueType = "unknown"
-				valueStr = fmt.Sprintf("%v", v)
-			}
-
-			valueHash := createValueHash(valueType, valueStr)
-			valueID, valueExists := valueMap[valueHash]
-			if !valueExists {
-				continue
-			}
-
-			// Create entitlement entry
-			entitlement := model.Entitlement{
-				IpswID:  ipswRecord.ID,
-				PathID:  pathID,
-				KeyID:   keyID,
-				ValueID: valueID,
-			}
-			entitlements = append(entitlements, entitlement)
-		}
+	ids, err := lookupEntitlementIDs(tx, facts)
+	if err != nil {
+		return err
 	}
-
-	// Bulk insert entitlement entries with ON CONFLICT DO NOTHING
-	if len(entitlements) > 0 {
-		result := ds.gormDB.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(entitlements, 1000)
-		if result.Error != nil {
-			return fmt.Errorf("failed to bulk insert entitlement entries: %v", result.Error)
-		}
+	if err := insertNewRows(tx, ids.entitlements(ipswID, facts.links)); err != nil {
+		return fmt.Errorf("failed to bulk insert entitlement entries: %w", err)
 	}
-
 	return nil
 }
 
-// storeEntitlement stores entitlement data directly to the normalized structure
-func (ds *DatabaseService) storeEntitlement(ipswRecord *model.Ipsw, filePath, entPlist string) error {
-	if ds.gormDB == nil {
-		return fmt.Errorf("GORM database required for normalized entitlement storage")
+// insertNewRows bulk inserts rows, leaving those that already exist.
+func insertNewRows[T any](tx *gorm.DB, rows []T) error {
+	if len(rows) == 0 {
+		return nil
 	}
-
-	// Parse entitlement plist if not empty
-	if len(entPlist) > 0 {
-		ents := make(map[string]any)
-		if err := plist.NewDecoder(bytes.NewReader([]byte(entPlist))).Decode(&ents); err == nil {
-
-			// Process each entitlement key-value pair directly
-			for key, value := range ents {
-				// Get or create unique key ID
-				keyID, err := ds.getOrCreateUniqueKey(key)
-				if err != nil {
-					return fmt.Errorf("failed to get unique key ID for '%s': %v", key, err)
-				}
-
-				// Determine the value string and type based on value type
-				var valueStr, valueType string
-				switch v := value.(type) {
-				case bool:
-					valueType = "bool"
-					if v {
-						valueStr = "true"
-					} else {
-						valueStr = "false"
-					}
-				case string:
-					valueType = "string"
-					valueStr = v
-				case int, int64, uint64:
-					valueType = "number"
-					if num, ok := v.(int64); ok {
-						valueStr = fmt.Sprintf("%d", num)
-					} else if num, ok := v.(int); ok {
-						valueStr = fmt.Sprintf("%d", num)
-					} else if num, ok := v.(uint64); ok {
-						valueStr = fmt.Sprintf("%d", num)
-					}
-				case []any:
-					valueType = "array"
-					if jsonData, err := json.Marshal(v); err == nil {
-						valueStr = string(jsonData)
-					}
-				case map[string]any:
-					valueType = "dict"
-					if jsonData, err := json.Marshal(v); err == nil {
-						valueStr = string(jsonData)
-					}
-				default:
-					valueType = "unknown"
-					valueStr = fmt.Sprintf("%v", v)
-				}
-
-				// Get or create unique value ID
-				valueID, err := ds.getOrCreateUniqueValue(valueType, valueStr)
-				if err != nil {
-					return fmt.Errorf("failed to get unique value ID for '%s' (type: %s): %v", valueStr, valueType, err)
-				}
-
-				// Get or create unique path ID
-				pathID, err := ds.getOrCreateUniquePath(filePath)
-				if err != nil {
-					return fmt.Errorf("failed to get unique path ID for '%s': %v", filePath, err)
-				}
-
-				// Create or update entitlement entry (idempotent)
-				entitlement := &model.Entitlement{
-					IpswID:  ipswRecord.ID,
-					PathID:  pathID,
-					KeyID:   keyID,
-					ValueID: valueID,
-				}
-
-				// Check if this exact combination already exists
-				var existingEntry model.Entitlement
-				result := ds.gormDB.Where("ipsw_id = ? AND path_id = ? AND key_id = ? AND value_id = ?",
-					entitlement.IpswID, entitlement.PathID, entitlement.KeyID, entitlement.ValueID).First(&existingEntry)
-
-				if result.Error != nil && result.Error != gorm.ErrRecordNotFound {
-					return fmt.Errorf("failed to check existing entitlement entry: %v", result.Error)
-				}
-
-				if result.Error == gorm.ErrRecordNotFound {
-					// Entry doesn't exist, create it
-					if err := ds.gormDB.Create(entitlement).Error; err != nil {
-						return fmt.Errorf("failed to create entitlement entry: %v", err)
-					}
-				}
-				// If entry exists, skip it (idempotent behavior)
-			}
-		}
-	}
-
-	return nil
+	return tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, 1000).Error
 }
 
-// generateIPSWID creates a unique ID for an IPSW based on version and build (legacy)
-func generateIPSWID(version, build string) string {
-	return fmt.Sprintf("%s_%s", version, build)
+// entIDs are the row IDs of the paths, keys and value hashes of an ingest.
+type entIDs struct {
+	paths, keys, values map[string]uint
+}
+
+func lookupEntitlementIDs(tx *gorm.DB, facts entFacts) (ids entIDs, err error) {
+	ids.keys, err = lookupIDs(tx, "key", facts.keys,
+		func(k model.EntitlementKey) (string, uint) { return k.Key, k.ID })
+	if err != nil {
+		return ids, fmt.Errorf("failed to query unique keys: %w", err)
+	}
+	ids.values, err = lookupIDs(tx, "value_hash", facts.values,
+		func(v model.EntitlementValue) (string, uint) { return v.ValueHash, v.ID })
+	if err != nil {
+		return ids, fmt.Errorf("failed to query unique values: %w", err)
+	}
+	ids.paths, err = lookupIDs(tx, "path", facts.paths,
+		func(p model.Path) (string, uint) { return p.Path, p.ID })
+	if err != nil {
+		return ids, fmt.Errorf("failed to query unique paths: %w", err)
+	}
+	return ids, nil
+}
+
+// lookupIDs returns the ID of each of the wanted rows, by the value of column.
+func lookupIDs[T any](
+	tx *gorm.DB, column string, wanted []T, entry func(T) (string, uint),
+) (map[string]uint, error) {
+	ids := make(map[string]uint, len(wanted))
+	for chunk := range slices.Chunk(wanted, lookupChunkSize) {
+		names := make([]string, len(chunk))
+		for i, row := range chunk {
+			names[i], _ = entry(row)
+		}
+		var found []T
+		if err := tx.Where(column+" IN ?", names).Find(&found).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range found {
+			name, id := entry(row)
+			ids[name] = id
+		}
+	}
+	return ids, nil
+}
+
+// entitlements returns the rows for the links whose parts all have an ID.
+func (ids entIDs) entitlements(ipswID string, links []entLink) []model.Entitlement {
+	rows := make([]model.Entitlement, 0, len(links))
+	for _, link := range links {
+		pathID, hasPath := ids.paths[link.path]
+		keyID, hasKey := ids.keys[link.key]
+		valueID, hasValue := ids.values[link.valueHash]
+		if hasPath && hasKey && hasValue {
+			rows = append(rows, model.Entitlement{
+				IpswID: ipswID, PathID: pathID, KeyID: keyID, ValueID: valueID,
+			})
+		}
+	}
+	return rows
 }
 
 // generateIPSWIDWithPlatform creates a unique ID for an IPSW based on platform, version and build
@@ -481,71 +315,6 @@ func createValueHash(valueType, value string) string {
 	// Return first 16 characters of hex-encoded hash for storage optimization
 	// This provides 99.999% collision safety while fitting in CHAR(16)
 	return hex.EncodeToString(hash[:])[:16]
-}
-
-// getOrCreateUniqueKey ensures a unique key exists and returns its ID
-func (ds *DatabaseService) getOrCreateUniqueKey(key string) (uint, error) {
-	var uniqueKey model.EntitlementKey
-
-	// Try to find existing key
-	if err := ds.gormDB.Where("key = ?", key).First(&uniqueKey).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			// Create new unique key
-			uniqueKey = model.EntitlementKey{Key: key}
-			if err := ds.gormDB.Create(&uniqueKey).Error; err != nil {
-				return 0, fmt.Errorf("failed to create unique key: %v", err)
-			}
-		} else {
-			return 0, fmt.Errorf("failed to query unique key: %v", err)
-		}
-	}
-
-	return uniqueKey.ID, nil
-}
-
-// getOrCreateUniqueValue ensures a unique value exists and returns its ID
-func (ds *DatabaseService) getOrCreateUniqueValue(valueType, value string) (uint, error) {
-	valueHash := createValueHash(valueType, value)
-	var uniqueValue model.EntitlementValue
-
-	// Try to find existing value
-	if err := ds.gormDB.Where("value_hash = ?", valueHash).First(&uniqueValue).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			// Create new unique value
-			uniqueValue = model.EntitlementValue{
-				Value:     value,
-				ValueType: valueType,
-				ValueHash: valueHash,
-			}
-			if err := ds.gormDB.Create(&uniqueValue).Error; err != nil {
-				return 0, fmt.Errorf("failed to create unique value: %v", err)
-			}
-		} else {
-			return 0, fmt.Errorf("failed to query unique value: %v", err)
-		}
-	}
-
-	return uniqueValue.ID, nil
-}
-
-// getOrCreateUniquePath ensures a unique path exists and returns its ID
-func (ds *DatabaseService) getOrCreateUniquePath(path string) (uint, error) {
-	var uniquePath model.Path
-
-	// Try to find existing path
-	if err := ds.gormDB.Where("path = ?", path).First(&uniquePath).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			// Create new unique path
-			uniquePath = model.Path{Path: path}
-			if err := ds.gormDB.Create(&uniquePath).Error; err != nil {
-				return 0, fmt.Errorf("failed to create unique path: %v", err)
-			}
-		} else {
-			return 0, fmt.Errorf("failed to query unique path: %v", err)
-		}
-	}
-
-	return uniquePath.ID, nil
 }
 
 // GetIOSVersions returns all available iOS versions in the database

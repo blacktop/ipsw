@@ -36,48 +36,8 @@ func CreateSQLiteDatabase(dbPath string, ipsws, inputs []string) error {
 	}
 	defer dbConn.Close()
 
-	dbService := NewDatabaseService(dbConn)
-
-	// Process IPSWs
-	for _, ipswPath := range ipsws {
-		log.WithField("ipsw", filepath.Base(ipswPath)).Info("Processing IPSW")
-
-		// Extract entitlements from IPSW
-		entDB, err := GetDatabase(&Config{
-			IPSW:       ipswPath,
-			AllDevices: true,
-			Database:   "", // Don't create blob file
-		})
-		if err != nil {
-			return fmt.Errorf("failed to extract entitlements from %s: %v", ipswPath, err)
-		}
-
-		// Store in SQLite database
-		if err := dbService.StoreEntitlements(ipswPath, entDB); err != nil {
-			return fmt.Errorf("failed to store entitlements for %s: %v", ipswPath, err)
-		}
-
-		log.WithField("ipsw", filepath.Base(ipswPath)).Info("Successfully processed")
-	}
-
-	// Process input folders
-	for _, inputPath := range inputs {
-		log.WithField("input", inputPath).Info("Processing folder")
-
-		entDB, err := GetDatabase(&Config{
-			Folder:   inputPath,
-			Database: "", // Don't create blob file
-		})
-		if err != nil {
-			return fmt.Errorf("failed to extract entitlements from %s: %v", inputPath, err)
-		}
-
-		// Store in SQLite database
-		if err := dbService.StoreEntitlements("", entDB); err != nil {
-			return fmt.Errorf("failed to store entitlements for %s: %v", inputPath, err)
-		}
-
-		log.WithField("input", inputPath).Info("Successfully processed")
+	if err := ingestSources(NewDatabaseService(dbConn), ipsws, inputs); err != nil {
+		return err
 	}
 
 	log.Info("Database creation/update completed successfully")
@@ -96,51 +56,64 @@ func CreatePostgreSQLDatabase(host, port, user, password, database, sslMode, poo
 	}
 	defer dbConn.Close()
 
-	dbService := NewDatabaseService(dbConn)
-
-	// Process IPSWs
-	for _, ipswPath := range ipsws {
-		log.WithField("ipsw", filepath.Base(ipswPath)).Info("Processing IPSW")
-
-		// Extract entitlements from IPSW
-		entDB, err := GetDatabase(&Config{
-			IPSW:       ipswPath,
-			AllDevices: true,
-			Database:   "", // Don't create blob file
-		})
-		if err != nil {
-			return fmt.Errorf("failed to extract entitlements from %s: %v", ipswPath, err)
-		}
-
-		// Store in PostgreSQL database
-		if err := dbService.StoreEntitlements(ipswPath, entDB); err != nil {
-			return fmt.Errorf("failed to store entitlements for %s: %v", ipswPath, err)
-		}
-
-		log.WithField("ipsw", filepath.Base(ipswPath)).Info("Successfully processed")
-	}
-
-	// Process input folders
-	for _, inputPath := range inputs {
-		log.WithField("input", inputPath).Info("Processing folder")
-
-		entDB, err := GetDatabase(&Config{
-			Folder:   inputPath,
-			Database: "", // Don't create blob file
-		})
-		if err != nil {
-			return fmt.Errorf("failed to extract entitlements from %s: %v", inputPath, err)
-		}
-
-		// Store in PostgreSQL database
-		if err := dbService.StoreEntitlements("", entDB); err != nil {
-			return fmt.Errorf("failed to store entitlements for %s: %v", inputPath, err)
-		}
-
-		log.WithField("input", inputPath).Info("Successfully processed")
+	if err := ingestSources(NewDatabaseService(dbConn), ipsws, inputs); err != nil {
+		return err
 	}
 
 	log.Info("PostgreSQL database creation/update completed successfully")
+	return nil
+}
+
+// ingestSources adds the entitlements of each IPSW and then of each folder.
+func ingestSources(ds *DatabaseService, ipsws, inputs []string) error {
+	for _, ipswPath := range ipsws {
+		log.WithField("ipsw", filepath.Base(ipswPath)).Info("Processing IPSW")
+		ipswInfo, err := info.Parse(ipswPath)
+		if err != nil {
+			return fmt.Errorf("failed to extract entitlements from %s: failed to parse IPSW: %v",
+				ipswPath, err)
+		}
+		if err := ingestIPSW(ds, ipswPath, ipswInfo); err != nil {
+			return err
+		}
+		log.WithField("ipsw", filepath.Base(ipswPath)).Info("Successfully processed")
+	}
+	for _, inputPath := range inputs {
+		if err := ingestFolder(ds, inputPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ingestIPSW scans the IPSW and stores what it finds. A nil ds stores nothing.
+func ingestIPSW(ds *DatabaseService, ipswPath string, ipswInfo *info.Info) error {
+	entDB, err := ipswDatabase(ipswPath, ipswInfo)
+	if err != nil {
+		return fmt.Errorf("failed to extract entitlements from %s: %v", ipswPath, err)
+	}
+	if ds == nil {
+		return nil
+	}
+	if err := ds.StoreEntitlementsWithInfo(ipswPath, ipswInfo, entDB); err != nil {
+		return fmt.Errorf("failed to store entitlements for %s: %v", ipswPath, err)
+	}
+	return nil
+}
+
+func ingestFolder(ds *DatabaseService, inputPath string) error {
+	log.WithField("input", inputPath).Info("Processing folder")
+	entDB, err := GetDatabase(&Config{
+		Folder:   inputPath,
+		Database: "", // Don't create blob file
+	})
+	if err != nil {
+		return fmt.Errorf("failed to extract entitlements from %s: %v", inputPath, err)
+	}
+	if err := ds.StoreEntitlements("", entDB); err != nil {
+		return fmt.Errorf("failed to store entitlements for %s: %v", inputPath, err)
+	}
+	log.WithField("input", inputPath).Info("Successfully processed")
 	return nil
 }
 
@@ -402,71 +375,14 @@ func processIPSWsWithReplacement(strategy ReplacementStrategy, ipsws, inputs []s
 	// Process IPSWs
 	for _, ipswPath := range ipsws {
 		log.WithField("ipsw", filepath.Base(ipswPath)).Info("Processing IPSW")
-
-		// Parse IPSW info for version comparison
-		ipswInfo, err := info.Parse(ipswPath)
-		if err != nil {
-			return fmt.Errorf("failed to parse IPSW info from %s: %v", ipswPath, err)
-		}
-
-		// Detect platform for replacement logic
-		platform := DetectPlatformFromIPSW(ipswPath, ipswInfo)
-		newIPSW := IPSWInfo{
-			ID:       generateIPSWIDWithPlatform(platform, ipswInfo.Plists.BuildManifest.ProductVersion, ipswInfo.Plists.BuildManifest.ProductBuildVersion),
-			Name:     filepath.Base(ipswPath),
-			Version:  ipswInfo.Plists.BuildManifest.ProductVersion,
-			BuildID:  ipswInfo.Plists.BuildManifest.ProductBuildVersion,
-			Platform: string(platform),
-		}
-
-		// Get existing IPSWs for comparison (platform-aware)
-		existingIPSWs, err := strategy.GetExistingIPSWs(string(platform), newIPSW.Version)
-		if err != nil {
-			return fmt.Errorf("failed to get existing IPSWs: %v", err)
-		}
-
-		// Create replacement plan
-		plan, err := strategy.CreateReplacementPlan(newIPSW, existingIPSWs, config)
-		if err != nil {
-			return fmt.Errorf("failed to create replacement plan: %v", err)
-		}
-
-		// Execute replacement if needed
-		if len(plan.ToReplace) > 0 || config.DryRun {
-			if err := strategy.ExecuteReplacement(plan); err != nil {
-				return fmt.Errorf("failed to execute replacement: %v", err)
-			}
-		}
-
-		// Extract and store entitlements (only if not dry run and plan was executed)
-		if !config.DryRun {
-			// Extract entitlements from IPSW
-			entDB, err := GetDatabase(&Config{
-				IPSW:       ipswPath,
-				AllDevices: true,
-				Database:   "", // Don't create blob file
-			})
-			if err != nil {
-				return fmt.Errorf("failed to extract entitlements from %s: %v", ipswPath, err)
-			}
-
-			// Store entitlements using the strategy's database service
-			sqliteStrat, ok := strategy.(*SQLiteReplacementStrategy)
-			if ok {
-				if err := sqliteStrat.service.StoreEntitlements(ipswPath, entDB); err != nil {
-					return fmt.Errorf("failed to store entitlements: %v", err)
-				}
-			} else if pgStrat, ok := strategy.(*PostgreSQLReplacementStrategy); ok {
-				if err := pgStrat.service.StoreEntitlements(ipswPath, entDB); err != nil {
-					return fmt.Errorf("failed to store entitlements: %v", err)
-				}
-			}
+		if err := replaceIPSW(strategy, ipswPath, config); err != nil {
+			return err
 		}
 	}
 
 	// Process input folders if specified
-	for _, inputPath := range inputs {
-		log.WithField("input", inputPath).Info("Processing input folder")
+	if len(inputs) > 0 {
+		log.WithField("input", inputs[0]).Info("Processing input folder")
 		// For inputs, we don't have version info so we use legacy replacement
 		// This would need to be implemented based on your input processing logic
 		return fmt.Errorf("input folder processing with replacement not yet implemented")
@@ -477,4 +393,66 @@ func processIPSWsWithReplacement(strategy ReplacementStrategy, ipsws, inputs []s
 	}
 
 	return nil
+}
+
+// replaceIPSW removes what the IPSW supersedes and then stores its entitlements.
+func replaceIPSW(strategy ReplacementStrategy, ipswPath string, config *ReplacementConfig) error {
+	// Parse IPSW info for version comparison
+	ipswInfo, err := info.Parse(ipswPath)
+	if err != nil {
+		return fmt.Errorf("failed to parse IPSW info from %s: %v", ipswPath, err)
+	}
+
+	// The same identity, platform included, that the store gives the record
+	record, err := newIPSWRecord(ipswPath, ipswInfo)
+	if err != nil {
+		return err
+	}
+	newIPSW := IPSWInfo{
+		ID:       record.ID,
+		Name:     record.Name,
+		Version:  record.Version,
+		BuildID:  record.BuildID,
+		Platform: string(record.Platform),
+	}
+
+	if err := executeReplacement(strategy, newIPSW, config); err != nil {
+		return err
+	}
+	if config.DryRun {
+		return nil
+	}
+	return ingestIPSW(strategyService(strategy), ipswPath, ipswInfo)
+}
+
+func executeReplacement(
+	strategy ReplacementStrategy, newIPSW IPSWInfo, config *ReplacementConfig,
+) error {
+	// Get existing IPSWs for comparison (platform-aware)
+	existing, err := strategy.GetExistingIPSWs(newIPSW.Platform, newIPSW.Version)
+	if err != nil {
+		return fmt.Errorf("failed to get existing IPSWs: %v", err)
+	}
+	plan, err := strategy.CreateReplacementPlan(newIPSW, existing, config)
+	if err != nil {
+		return fmt.Errorf("failed to create replacement plan: %v", err)
+	}
+	if len(plan.ToReplace) > 0 || config.DryRun {
+		if err := strategy.ExecuteReplacement(plan); err != nil {
+			return fmt.Errorf("failed to execute replacement: %v", err)
+		}
+	}
+	return nil
+}
+
+// strategyService is the database a strategy writes to, or nil if unknown.
+func strategyService(strategy ReplacementStrategy) *DatabaseService {
+	switch s := strategy.(type) {
+	case *SQLiteReplacementStrategy:
+		return s.service
+	case *PostgreSQLReplacementStrategy:
+		return s.service
+	default:
+		return nil
+	}
 }

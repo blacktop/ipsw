@@ -21,13 +21,28 @@ type entVolume struct {
 
 // scanIPSW adds the entitlements in every volume of the IPSW. Where volumes
 // have the same path, the last one scanned wins.
-func scanIPSW(entDB map[string]string, conf *Config) (err error) {
-	utils.Indent(log.Info, 2)("Generating entitlement database file...")
-
+func scanIPSW(entDB map[string]string, conf *Config) error {
 	i, err := info.Parse(conf.IPSW)
 	if err != nil {
 		return fmt.Errorf("failed to parse IPSW: %v", err)
 	}
+	return scanVolumes(entDB, conf, i)
+}
+
+// ipswDatabase is [GetDatabase] for every device of an IPSW that is already
+// parsed.
+func ipswDatabase(ipswPath string, i *info.Info) (map[string]string, error) {
+	entDB := make(map[string]string)
+	if err := scanVolumes(entDB, &Config{IPSW: ipswPath, AllDevices: true}, i); err != nil {
+		return nil, err
+	}
+	return entDB, nil
+}
+
+// scanVolumes is scanIPSW with the parsed info of conf.IPSW.
+func scanVolumes(entDB map[string]string, conf *Config, i *info.Info) (err error) {
+	utils.Indent(log.Info, 2)("Generating entitlement database file...")
+
 	if conf.AllDevices {
 		i, err = i.ForDevice(conf.Device)
 	} else {
