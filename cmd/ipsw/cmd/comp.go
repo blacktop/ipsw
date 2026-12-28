@@ -1,5 +1,3 @@
-//go:build darwin && cgo
-
 /*
 Copyright © 2026 blacktop
 
@@ -53,7 +51,7 @@ func init() {
 // compCmd represents the comp command
 var compCmd = &cobra.Command{
 	Use:           "comp <FILE>",
-	Short:         "Compress files using libcompression",
+	Short:         "Compress files",
 	Args:          cobra.ExactArgs(1),
 	SilenceErrors: true,
 	RunE: func(cmd *cobra.Command, args []string) error {

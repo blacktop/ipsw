@@ -1,5 +1,3 @@
-//go:build darwin && cgo
-
 /*
 Copyright © 2026 blacktop
 
@@ -53,7 +51,7 @@ func init() {
 // decompCmd represents the decomp command
 var decompCmd = &cobra.Command{
 	Use:           "decomp <FILE>",
-	Short:         "Decompress files using libcompression",
+	Short:         "Decompress files",
 	Args:          cobra.ExactArgs(1),
 	SilenceErrors: true,
 	RunE: func(cmd *cobra.Command, args []string) error {

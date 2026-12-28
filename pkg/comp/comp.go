@@ -1,6 +1,11 @@
 package comp
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+var errEmpty = errors.New("input data is empty")
 
 // Algorithm is the compression algorithm type
 type Algorithm uint
@@ -89,10 +94,16 @@ func Algorithms() []string {
 
 // Compress compresses the given data using the specified algorithm.
 func Compress(data []byte, algorithm Algorithm) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, errEmpty
+	}
 	return compress(data, algorithm)
 }
 
 // Decompress decompresses the given data using the specified algorithm.
 func Decompress(data []byte, algorithm Algorithm) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, errEmpty
+	}
 	return decompress(data, algorithm)
 }

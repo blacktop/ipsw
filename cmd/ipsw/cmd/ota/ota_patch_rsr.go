@@ -1,5 +1,3 @@
-//go:build darwin && cgo
-
 /*
 Copyright © 2026 blacktop
 
@@ -30,11 +28,13 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/apex/log"
 	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/dyld"
+	"github.com/blacktop/ipsw/pkg/info"
 	otapkg "github.com/blacktop/ipsw/pkg/ota"
 	"github.com/blacktop/ipsw/pkg/ota/ridiff"
 	semver "github.com/hashicorp/go-version"
@@ -230,150 +230,165 @@ var otaPatchRsrCmd = &cobra.Command{
 		)
 	},
 	SilenceErrors: true,
-	RunE: func(cmd *cobra.Command, args []string) error {
+	RunE:          runOTAPatchRSR,
+}
 
-		patchVerbose := uint32(0)
+func runOTAPatchRSR(_ *cobra.Command, args []string) error {
+	dyldArches := viper.GetStringSlice("ota.patch.dyld-arch")
+	for _, arch := range dyldArches {
+		if !utils.StrSliceHas(dyld.DscArches, arch) {
+			return fmt.Errorf("invalid --dyld-arch: '%s' (must be one of %s)",
+				arch, strings.Join(dyld.DscArches, ", "))
+		}
+	}
+	if err := checkRSRHost(); err != nil {
+		return err
+	}
 
-		// flags
-		cryptex := viper.GetString("ota.patch.cryptex")
-		inFolder := viper.GetString("ota.patch.input")
-		outFolder := viper.GetString("ota.patch.output")
-		dyldArches := viper.GetStringSlice("ota.patch.dyld-arch")
-		// validate flags
-		if len(dyldArches) > 0 {
-			for _, arch := range dyldArches {
-				if !utils.StrSliceHas(dyld.DscArches, arch) {
-					return fmt.Errorf("invalid --dyld-arch: '%s' (must be one of %s)",
-						arch,
-						strings.Join(dyld.DscArches, ", "))
-				}
-			}
+	if cryptex := viper.GetString("ota.patch.cryptex"); len(cryptex) > 0 {
+		log.Infof("Patching cryptex to %s", cryptex+".dmg")
+		if err := ridiff.RawImagePatch("", cryptex, cryptex+".dmg", 0); err != nil {
+			return fmt.Errorf("failed to patch %s: %w", cryptex, err)
 		}
+		return nil
+	}
 
-		// check if we are running on compatible macOS version
-		host, err := utils.GetBuildInfo()
-		if err != nil {
-			return fmt.Errorf("failed to get host build info: %v", err)
-		}
-		reqVer, err := semver.NewVersion("13.0.0")
-		if err != nil {
-			log.Fatal("failed to convert required macOS version into semver object")
-		}
-		curVer, err := semver.NewVersion(host.ProductVersion)
-		if err != nil {
-			log.Fatal("failed to convert version into semver object")
-		}
-		if curVer.LessThan(reqVer) {
-			return fmt.Errorf("patching OTA only supported on macOS 13+/iOS 16+ (if you are trying to run on iOS let author know as macOS is currently the only supported darwin platform)")
-		}
+	otaPath := filepath.Clean(args[0])
+	o, err := otapkg.Open(otaPath, ResolveAEAKeyFromFlags(otaPath))
+	if err != nil {
+		return fmt.Errorf("failed to open OTA: %w", err)
+	}
+	defer o.Close()
 
-		if len(cryptex) > 0 {
-			log.Infof("Patching cryptex to %s", cryptex+".dmg")
-			if err := ridiff.RawImagePatch("", cryptex, cryptex+".dmg", patchVerbose); err != nil {
-				return fmt.Errorf("failed to patch %s: %v", cryptex, err)
-			}
-			return nil
-		}
+	return patchRSRCryptexes(o, rsrSystemCryptexRE(dyldArches))
+}
 
-		otaPath := filepath.Clean(args[0])
+// checkRSRHost returns an error when the host is a macOS too old to patch OTAs.
+func checkRSRHost() error {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	host, err := utils.GetBuildInfo()
+	if err != nil {
+		return fmt.Errorf("failed to get host build info: %w", err)
+	}
+	version, err := semver.NewVersion(host.ProductVersion)
+	if err != nil {
+		return fmt.Errorf("failed to parse host version %q: %w", host.ProductVersion, err)
+	}
+	if version.Segments()[0] < 13 {
+		return fmt.Errorf("patching OTAs on macOS requires macOS 13 or newer (this is %s)", version)
+	}
+	return nil
+}
 
-		o, err := otapkg.Open(otaPath, ResolveAEAKeyFromFlags(otaPath))
-		if err != nil {
-			return fmt.Errorf("failed to open OTA: %w", err)
-		}
-		defer o.Close()
+// rsrPatcher patches the cryptexes of one OTA.
+type rsrPatcher struct {
+	ota       *otapkg.AA
+	info      *info.Info
+	inFolder  string
+	outFolder string
+	// patched maps each system cryptex member basename to the image this
+	// invocation wrote for it, so delta cryptexes can reuse their base.
+	patched map[string]string
+}
 
-		i, err := o.Info()
-		if err != nil {
-			return fmt.Errorf("failed to get OTA info: %w", err)
+func patchRSRCryptexes(o *otapkg.AA, systemCryptexRE *regexp.Regexp) error {
+	i, err := o.Info()
+	if err != nil {
+		return fmt.Errorf("failed to get OTA info: %w", err)
+	}
+	i, err = i.SelectDevice(viper.GetString("ota.patch.device"))
+	if err != nil {
+		return err
+	}
+	infoFolder, err := i.GetFolder()
+	if err != nil {
+		return fmt.Errorf("failed to get OTA folder: %w", err)
+	}
+
+	p := &rsrPatcher{
+		ota:       o,
+		info:      i,
+		inFolder:  viper.GetString("ota.patch.input"),
+		outFolder: filepath.Join(viper.GetString("ota.patch.output"), infoFolder),
+		patched:   make(map[string]string),
+	}
+	for _, file := range o.Files() {
+		if file.IsDir() {
+			continue
 		}
-		i, err = i.SelectDevice(viper.GetString("ota.patch.device"))
+		if err := p.patch(file.Name(), systemCryptexRE); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// patch does nothing when the member name is not a cryptex selected for patching.
+func (p *rsrPatcher) patch(name string, systemCryptexRE *regexp.Regexp) error {
+	switch ctype, arch := rsrCryptexType(name, systemCryptexRE); ctype {
+	case "app":
+		return p.patchApp(name)
+	case "system":
+		return p.patchSystem(name, arch)
+	default:
+		return nil
+	}
+}
+
+func (p *rsrPatcher) patchApp(name string) error {
+	appDMG, err := p.info.GetAppOsDmg()
+	if err != nil {
+		return fmt.Errorf("failed to get App DMG: %w", err)
+	}
+
+	var inDMG string
+	if len(p.inFolder) > 0 {
+		inDMG, err = rsrInputDMG(p.inFolder, "AppOS")
 		if err != nil {
 			return err
 		}
-		infoFolder, err := i.GetFolder()
+	}
+
+	out := filepath.Join(p.outFolder, "AppOS", appDMG)
+	log.Infof("Patching cryptex-app to %s", out)
+	return patchRSRCryptex(p.ota, name, out, inDMG, 0)
+}
+
+func (p *rsrPatcher) patchSystem(name, arch string) error {
+	systemDMG, err := p.info.GetSystemOsDmg()
+	if err != nil {
+		return fmt.Errorf("failed to get system DMG: %w", err)
+	}
+
+	// Use arch-specific subdirectory so that arm64e and x86_64h
+	// cryptexes don't overwrite each other.
+	subdir := filepath.Join("SystemOS", arch)
+	base := filepath.Base(name)
+
+	var inDMG string
+	if _, ok := otapkg.CryptexDeltaBase(base); ok {
+		// A delta always applies to its freshly patched base, never
+		// to an --input image of its own.
+		var cleanup func()
+		inDMG, cleanup, err = rsrDeltaBase(p.ota, name, p.inFolder, p.patched, 0)
 		if err != nil {
-			return fmt.Errorf("failed to get OTA folder: %v", err)
+			return err
 		}
-
-		if len(outFolder) > 0 {
-			outFolder = filepath.Join(outFolder, infoFolder)
-		} else {
-			outFolder = infoFolder
+		defer cleanup()
+	} else if len(p.inFolder) > 0 {
+		inDMG, err = rsrInputDMG(p.inFolder, subdir)
+		if err != nil {
+			return err
 		}
+	}
 
-		systemCryptexRE := rsrSystemCryptexRE(dyldArches)
-		// patched maps each system cryptex member basename to the image this
-		// invocation wrote for it, so delta cryptexes can reuse their base.
-		patched := make(map[string]string)
-
-		for _, file := range o.Files() {
-			if file.IsDir() {
-				continue
-			}
-
-			ctype, arch := rsrCryptexType(file.Name(), systemCryptexRE)
-			switch ctype {
-			case "app":
-				appDMG, err := i.GetAppOsDmg()
-				if err != nil {
-					return fmt.Errorf("failed to get App DMG: %v", err)
-				}
-
-				out := filepath.Join(outFolder, "AppOS", appDMG)
-
-				var inDMG string
-				if len(inFolder) > 0 {
-					inDMG, err = rsrInputDMG(inFolder, "AppOS")
-					if err != nil {
-						return err
-					}
-				}
-
-				log.Infof("Patching cryptex-app to %s", out)
-				if err := patchRSRCryptex(o, file.Name(), out, inDMG, patchVerbose); err != nil {
-					return err
-				}
-			case "system":
-				systemDMG, err := i.GetSystemOsDmg()
-				if err != nil {
-					return fmt.Errorf("failed to get system DMG: %w", err)
-				}
-
-				// Use arch-specific subdirectory so that arm64e and x86_64h
-				// cryptexes don't overwrite each other.
-				subdir := "SystemOS"
-				if arch != "" {
-					subdir = filepath.Join("SystemOS", arch)
-				}
-				out := filepath.Join(outFolder, subdir, systemDMG)
-
-				var inDMG string
-				if _, ok := otapkg.CryptexDeltaBase(file.Base()); ok {
-					// A delta always applies to its freshly patched base, never
-					// to an --input image of its own.
-					base, cleanup, err := rsrDeltaBase(o, file.Name(), inFolder, patched,
-						patchVerbose)
-					if err != nil {
-						return err
-					}
-					defer cleanup()
-					inDMG = base
-				} else if len(inFolder) > 0 {
-					inDMG, err = rsrInputDMG(inFolder, subdir)
-					if err != nil {
-						return err
-					}
-				}
-
-				log.Infof("Patching %s (%s) to %s", filepath.Base(file.Name()), arch, out)
-				if err := patchRSRCryptex(o, file.Name(), out, inDMG, patchVerbose); err != nil {
-					return err
-				}
-				patched[file.Base()] = out
-			}
-		}
-
-		return nil
-	},
+	out := filepath.Join(p.outFolder, subdir, systemDMG)
+	log.Infof("Patching %s (%s) to %s", base, arch, out)
+	if err := patchRSRCryptex(p.ota, name, out, inDMG, 0); err != nil {
+		return err
+	}
+	p.patched[base] = out
+	return nil
 }
