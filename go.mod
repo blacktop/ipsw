@@ -22,7 +22,7 @@ require (
 	github.com/apex/log v1.9.0
 	github.com/aymanbagabas/go-udiff v0.4.2
 	github.com/blacktop/arm64-cgo v1.0.77
-	github.com/blacktop/go-apfs v1.0.38
+	github.com/blacktop/go-apfs v1.0.39
 	github.com/blacktop/go-download v0.2.9
 	github.com/blacktop/go-dwarf v1.1.0
 	github.com/blacktop/go-macho v1.1.303
