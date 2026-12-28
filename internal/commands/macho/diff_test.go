@@ -257,6 +257,10 @@ func TestNormalizeSymbolForDiffGeneratedInputs(t *testing.T) {
 	}
 }
 
+func normalizedDifference(a, b []string, normalize func(string) string) ([]string, []string) {
+	return sortedDifference(normalizedStringSet(a, normalize), normalizedStringSet(b, normalize))
+}
+
 func TestNormalizedSetDifferences(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -276,9 +280,19 @@ func TestNormalizedSetDifferences(t *testing.T) {
 		normalize func([]string) []string
 		diff      func([]string, []string) ([]string, []string)
 	}{
-		{"symbols", normalizeSymbolsForDiff, diffNormalizedSymbols},
-		{"cstrings", func(v []string) []string { return normalizeCStringsForDiff(v, false) }, func(a, b []string) ([]string, []string) { return diffNormalizedCStrings(a, b, false) }},
-		{"cstrings-ignore-timestamps", func(v []string) []string { return normalizeCStringsForDiff(v, true) }, func(a, b []string) ([]string, []string) { return diffNormalizedCStrings(a, b, true) }},
+		{"symbols", normalizeSymbolsForDiff, func(a, b []string) ([]string, []string) {
+			return normalizedDifference(a, b, normalizeSymbolForDiff)
+		}},
+		{"cstrings",
+			func(v []string) []string { return normalizeCStringsForDiff(v, false) },
+			func(a, b []string) ([]string, []string) {
+				return normalizedDifference(a, b, cstringNormalizer(false))
+			}},
+		{"cstrings-ignore-timestamps",
+			func(v []string) []string { return normalizeCStringsForDiff(v, true) },
+			func(a, b []string) ([]string, []string) {
+				return normalizedDifference(a, b, cstringNormalizer(true))
+			}},
 	} {
 		for _, tc := range cases {
 			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
@@ -301,4 +315,30 @@ func TestNormalizedSetDifferences(t *testing.T) {
 			})
 		}
 	}
+}
+
+// normalizeSymbolsForDiff and normalizeCStringsForDiff normalize a whole list,
+// which is the reference that the set differences are checked against.
+func normalizeSymbolsForDiff(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	normalized := make([]string, len(values))
+	for idx, value := range values {
+		normalized[idx] = normalizeSymbolForDiff(value)
+	}
+	return normalized
+}
+
+func normalizeCStringsForDiff(values []string, ignoreBuildTimestamps bool) []string {
+	if len(values) == 0 {
+		return nil
+	}
+
+	normalize := cstringNormalizer(ignoreBuildTimestamps)
+	normalized := make([]string, len(values))
+	for idx, value := range values {
+		normalized[idx] = normalize(value)
+	}
+	return normalized
 }

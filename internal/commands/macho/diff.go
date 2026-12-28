@@ -200,66 +200,6 @@ func mayEndInGeneratedCounter(value string) bool {
 	return ('0' <= last && last <= '9') || strings.HasSuffix(value, ".cold")
 }
 
-func normalizeSymbolsForDiff(values []string) []string {
-	if len(values) == 0 {
-		return nil
-	}
-	normalized := make([]string, len(values))
-	for idx, value := range values {
-		normalized[idx] = normalizeSymbolForDiff(value)
-	}
-	return normalized
-}
-
-// diffNormalizedSymbols returns sorted, deduplicated additions and removals
-// after collapsing build-root paths and generated counters.
-func diffNormalizedSymbols(oldValues, newValues []string) ([]string, []string) {
-	return diffNormalizedSets(oldValues, newValues, normalizeSymbolForDiff)
-}
-
-// diffNormalizedSets records membership in both sides without materializing
-// normalized slices. Keeping shared entries prevents duplicates from becoming
-// false additions or removals after normalization.
-func diffNormalizedSets(oldValues, newValues []string, normalize func(string) string) (added, removed []string) {
-	const oldSide, newSide uint8 = 1, 2
-	membership := make(map[string]uint8, len(oldValues)+len(newValues))
-	for _, value := range oldValues {
-		membership[normalize(value)] = oldSide
-	}
-	for _, value := range newValues {
-		key := normalize(value)
-		membership[key] |= newSide
-	}
-	for value, sides := range membership {
-		switch sides {
-		case oldSide:
-			removed = append(removed, value)
-		case newSide:
-			added = append(added, value)
-		}
-	}
-	sort.Strings(added)
-	sort.Strings(removed)
-	return added, removed
-}
-
-func normalizeCStringsForDiff(values []string, ignoreBuildTimestamps bool) []string {
-	if len(values) == 0 {
-		return nil
-	}
-
-	normalize := cstringNormalizer(ignoreBuildTimestamps)
-	normalized := make([]string, len(values))
-	for idx, value := range values {
-		normalized[idx] = normalize(value)
-	}
-	return normalized
-}
-
-func diffNormalizedCStrings(oldValues, newValues []string, ignoreBuildTimestamps bool) ([]string, []string) {
-	return diffNormalizedSets(oldValues, newValues, cstringNormalizer(ignoreBuildTimestamps))
-}
-
 type cachedDiffInfo struct {
 	Info *DiffInfo
 }
@@ -300,180 +240,83 @@ func ReadCachedDiffInfo(cacheDir, key string) (*DiffInfo, error) {
 	return c.Info, nil
 }
 
+// diffNormalizers rewrite symbols and C strings before they are counted and
+// compared.
+type diffNormalizers struct {
+	symbol  func(string) string
+	cstring func(string) string
+}
+
+func reportNormalizers(ignoreBuildTimestamps bool) diffNormalizers {
+	return diffNormalizers{
+		symbol:  normalizeSymbolForDiff,
+		cstring: cstringNormalizer(ignoreBuildTimestamps),
+	}
+}
+
+// reportSets are one side's normalized, sorted and deduplicated names. They are
+// computed once per report and never stored on the gob-encoded DiffInfo.
+type reportSets struct {
+	symbols  []string
+	cstrings []string
+}
+
+func (i *DiffInfo) reportSets(n diffNormalizers) reportSets {
+	return reportSets{
+		symbols:  normalizedStringSet(i.Symbols, n.symbol),
+		cstrings: normalizedStringSet(i.CStrings, n.cstring),
+	}
+}
+
+// sortedDifference returns what only after and only before hold. Both must be
+// sorted and free of duplicates, as normalizedStringSet returns them.
+func sortedDifference(before, after []string) (added, removed []string) {
+	i, j := 0, 0
+	for i < len(before) && j < len(after) {
+		switch order := strings.Compare(before[i], after[j]); {
+		case order < 0:
+			removed = append(removed, before[i])
+			i++
+		case order > 0:
+			added = append(added, after[j])
+			j++
+		default:
+			i, j = i+1, j+1
+		}
+	}
+	return append(added, after[j:]...), append(removed, before[i:]...)
+}
+
 // FormatUpdatedDiff formats a single-file diff in the same style as MachoDiff.Generate.
 // Returns an empty string if no printable diff content is produced.
 func FormatUpdatedDiff(oldInfo, newInfo *DiffInfo, conf *DiffConfig) (string, error) {
 	if oldInfo == nil || newInfo == nil {
 		return "", fmt.Errorf("nil diff info")
 	}
+	return formatUpdatedDiff(oldInfo, newInfo, conf, reportNormalizers(conf.IgnoreBuildTimestamps))
+}
 
-	out, err := utils.GitDiff(oldInfo.stringForDiff(conf)+"\n", newInfo.stringForDiff(conf)+"\n", &utils.GitDiffConfig{Color: conf.Color, Tool: conf.DiffTool})
+func formatUpdatedDiff(
+	oldInfo, newInfo *DiffInfo, conf *DiffConfig, n diffNormalizers,
+) (string, error) {
+	oldSets, newSets := oldInfo.reportSets(n), newInfo.reportSets(n)
+	out, err := utils.GitDiff(oldInfo.summary(oldSets)+"\n", newInfo.summary(newSets)+"\n",
+		&utils.GitDiffConfig{Color: conf.Color, Tool: conf.DiffTool})
 	if err != nil {
 		return "", err
 	}
 
 	var b strings.Builder
 	hasDiffRows := containsAddedOrRemovedRows(out)
-	if len(out) > 0 {
-		b.WriteString(out)
-	}
+	b.WriteString(out)
 
 	sectionChanges := sectionContentChanges(oldInfo, newInfo)
-	if len(sectionChanges) > 0 && !conf.Markdown {
-		b.WriteString("Sections with same size but changed content:\n")
-		for _, name := range sectionChanges {
-			b.WriteString(fmt.Sprintf("- %s\n", name))
-		}
+	if !conf.Markdown {
+		writeSectionChanges(&b, sectionChanges)
 	}
 
-	// Symbols
-	newSyms, rmSyms := diffNormalizedSymbols(oldInfo.Symbols, newInfo.Symbols)
-	if len(newSyms) > 0 || len(rmSyms) > 0 {
+	if writeDetailChanges(&b, oldInfo, newInfo, conf, [2]reportSets{oldSets, newSets}) {
 		hasDiffRows = true
-		b.WriteString("Symbols:\n")
-		for _, s := range newSyms {
-			b.WriteString(fmt.Sprintf("+ %s\n", s))
-		}
-		for _, s := range rmSyms {
-			b.WriteString(fmt.Sprintf("- %s\n", s))
-		}
-	}
-
-	// Functions
-	if conf.FuncStarts {
-		printable := func(f types.Function, smap map[uint64]string) string {
-			sym, ok := smap[f.StartAddr]
-			if ok {
-				return sym
-			}
-			return fmt.Sprintf("sub_%x", f.StartAddr)
-		}
-
-		funcs1 := oldInfo.Starts
-		funcs2 := newInfo.Starts
-		n1, n2 := len(funcs1), len(funcs2)
-
-		var fb strings.Builder
-
-		if n1 == n2 {
-			consecutiveMismatch := 0
-			const maxMismatch = 5
-
-			for i := range n1 {
-				f1 := funcs1[i]
-				f2 := funcs2[i]
-				f1.Name = printable(f1, oldInfo.SymbolMap)
-				f2.Name = printable(f2, newInfo.SymbolMap)
-
-				if f1.Name != "" && f1.Name == f2.Name {
-					sz1 := f1.EndAddr - f1.StartAddr
-					sz2 := f2.EndAddr - f2.StartAddr
-					if sz1 != sz2 {
-						fb.WriteString(fmt.Sprintf("~ %s : %d -> %d\n", f1.Name, sz1, sz2))
-					}
-					consecutiveMismatch = 0
-					continue
-				}
-
-				sz1 := f1.EndAddr - f1.StartAddr
-				sz2 := f2.EndAddr - f2.StartAddr
-
-				if sz1 == sz2 {
-					consecutiveMismatch = 0
-					continue
-				}
-
-				fb.WriteString(fmt.Sprintf("~ %s -> %s : %d -> %d\n", f1.Name, f2.Name, sz1, sz2))
-				consecutiveMismatch++
-
-				if consecutiveMismatch >= maxMismatch {
-					recovered := false
-					const seekAhead = 6
-					if i+seekAhead < n1 {
-						matches := 0
-						for k := 1; k <= seekAhead && i+k < n1; k++ {
-							if (funcs1[i+k].EndAddr - funcs1[i+k].StartAddr) == (funcs2[i+k].EndAddr - funcs2[i+k].StartAddr) {
-								matches++
-								if matches >= 3 {
-									recovered = true
-									break
-								}
-							} else {
-								matches = 0
-							}
-						}
-					}
-					if !recovered {
-						fb.Reset()
-						break
-					}
-				}
-			}
-		} else {
-			i, j := 0, 0
-			consecutiveNoise := 0
-			const noiseLimit = 6
-
-			for i < n1 && j < n2 {
-				f1 := funcs1[i]
-				f2 := funcs2[j]
-				f1.Name = printable(f1, oldInfo.SymbolMap)
-				f2.Name = printable(f2, newInfo.SymbolMap)
-				if f1.Name != "" && f1.Name == f2.Name {
-					sz1 := f1.EndAddr - f1.StartAddr
-					sz2 := f2.EndAddr - f2.StartAddr
-					if sz1 != sz2 {
-						fb.WriteString(fmt.Sprintf("~ %s : %d -> %d\n", f1.Name, sz1, sz2))
-					}
-					i++
-					j++
-					consecutiveNoise = 0
-					continue
-				}
-
-				if (f1.EndAddr - f1.StartAddr) == (f2.EndAddr - f2.StartAddr) {
-					i++
-					j++
-					consecutiveNoise = 0
-					continue
-				}
-
-				if j+1 < n2 && (f1.EndAddr-f1.StartAddr) == (funcs2[j+1].EndAddr-funcs2[j+1].StartAddr) {
-					fb.WriteString(fmt.Sprintf("+ %s\n", f2.Name))
-					j++
-					consecutiveNoise++
-				} else if i+1 < n1 && (funcs1[i+1].EndAddr-funcs1[i+1].StartAddr) == (f2.EndAddr-f2.StartAddr) {
-					fb.WriteString(fmt.Sprintf("- %s\n", f1.Name))
-					i++
-					consecutiveNoise++
-				} else {
-					consecutiveNoise++
-				}
-
-				if consecutiveNoise >= noiseLimit {
-					fb.Reset()
-					break
-				}
-			}
-		}
-
-		hasDiffRows = hasDiffRows || containsAddedOrRemovedRows(fb.String())
-		appendFunctionSummary(&b, &fb)
-	}
-
-	// CStrings
-	if conf.CStrings {
-		newStrs, rmStrs := diffNormalizedCStrings(oldInfo.CStrings, newInfo.CStrings, conf.IgnoreBuildTimestamps)
-		if len(newStrs) > 0 || len(rmStrs) > 0 {
-			hasDiffRows = true
-			b.WriteString("CStrings:\n")
-			for _, s := range newStrs {
-				b.WriteString(fmt.Sprintf("+ %#v\n", s))
-			}
-			for _, s := range rmStrs {
-				b.WriteString(fmt.Sprintf("- %#v\n", s))
-			}
-		}
 	}
 
 	if b.Len() == 0 && len(sectionChanges) == 0 {
@@ -482,16 +325,194 @@ func FormatUpdatedDiff(oldInfo, newInfo *DiffInfo, conf *DiffConfig) (string, er
 	if !conf.Markdown {
 		return b.String(), nil
 	}
+	return markdownUpdatedDiff(b.String(), sectionChanges, hasDiffRows), nil
+}
 
+// writeDetailChanges writes the symbol, function and C string changes and
+// reports whether any of them added or removed a row. sets holds the old side,
+// then the new one.
+func writeDetailChanges(
+	b *strings.Builder, oldInfo, newInfo *DiffInfo, conf *DiffConfig, sets [2]reportSets,
+) bool {
+	changed := writeNameChanges(b, "Symbols:", "%s", sets[0].symbols, sets[1].symbols)
+	if conf.FuncStarts {
+		rows := functionRows(oldInfo, newInfo)
+		changed = containsAddedOrRemovedRows(rows.String()) || changed
+		appendFunctionSummary(b, rows)
+	}
+	if conf.CStrings &&
+		writeNameChanges(b, "CStrings:", "%#v", sets[0].cstrings, sets[1].cstrings) {
+		changed = true
+	}
+	return changed
+}
+
+func writeSectionChanges(b *strings.Builder, names []string) {
+	if len(names) == 0 {
+		return
+	}
+	b.WriteString("Sections with same size but changed content:\n")
+	for _, name := range names {
+		fmt.Fprintf(b, "- %s\n", name)
+	}
+}
+
+// writeNameChanges writes the names added to and removed from a normalized set,
+// each rendered with verb, and reports whether there were any.
+func writeNameChanges(b *strings.Builder, heading, verb string, before, after []string) bool {
+	added, removed := sortedDifference(before, after)
+	if len(added) == 0 && len(removed) == 0 {
+		return false
+	}
+	b.WriteString(heading + "\n")
+	for _, name := range added {
+		fmt.Fprintf(b, "+ "+verb+"\n", name)
+	}
+	for _, name := range removed {
+		fmt.Fprintf(b, "- "+verb+"\n", name)
+	}
+	return true
+}
+
+// functionList is one side's functions, named only when a row needs it.
+type functionList struct {
+	funcs []types.Function
+	names map[uint64]string
+}
+
+func (l functionList) name(i int) string {
+	if name, ok := l.names[l.funcs[i].StartAddr]; ok {
+		return name
+	}
+	return fmt.Sprintf("sub_%x", l.funcs[i].StartAddr)
+}
+
+func (l functionList) size(i int) uint64 { return functionSize(l.funcs[i]) }
+
+func (l functionList) from(i int) functionList {
+	return functionList{funcs: l.funcs[i:], names: l.names}
+}
+
+func functionSize(f types.Function) uint64 { return f.EndAddr - f.StartAddr }
+
+// functionRows lists the functions that changed size. It is empty when the two
+// function lists cannot be lined up.
+func functionRows(oldInfo, newInfo *DiffInfo) *strings.Builder {
+	before := functionList{funcs: oldInfo.Starts, names: oldInfo.SymbolMap}
+	after := functionList{funcs: newInfo.Starts, names: newInfo.SymbolMap}
+	write := writeShiftedFunctionRows
+	if len(before.funcs) == len(after.funcs) {
+		write = writePairedFunctionRows
+	}
+	rows := &strings.Builder{}
+	if !write(rows, before, after) {
+		rows.Reset()
+	}
+	return rows
+}
+
+func writeResizedRow(rows *strings.Builder, name string, before, after uint64) {
+	if before != after {
+		fmt.Fprintf(rows, "~ %s : %d -> %d\n", name, before, after)
+	}
+}
+
+// writePairedFunctionRows compares equally long function lists index by index.
+func writePairedFunctionRows(rows *strings.Builder, before, after functionList) bool {
+	const maxMismatch = 5
+	mismatches := 0
+	for i := range before.funcs {
+		name, other := before.name(i), after.name(i)
+		sz1, sz2 := before.size(i), after.size(i)
+		if name != "" && name == other {
+			writeResizedRow(rows, name, sz1, sz2)
+			mismatches = 0
+			continue
+		}
+		if sz1 == sz2 {
+			mismatches = 0
+			continue
+		}
+		fmt.Fprintf(rows, "~ %s -> %s : %d -> %d\n", name, other, sz1, sz2)
+		mismatches++
+		if mismatches >= maxMismatch && !functionSizesRecover(before.from(i), after.from(i)) {
+			return false
+		}
+	}
+	return true
+}
+
+// functionSizesRecover reports whether three consecutive sizes agree again
+// shortly after the first entry.
+func functionSizesRecover(before, after functionList) bool {
+	const seekAhead, needed = 6, 3
+	if len(before.funcs) <= seekAhead {
+		return false
+	}
+	matches := 0
+	for k := 1; k <= seekAhead; k++ {
+		if before.size(k) != after.size(k) {
+			matches = 0
+			continue
+		}
+		matches++
+		if matches >= needed {
+			return true
+		}
+	}
+	return false
+}
+
+// writeShiftedFunctionRows compares function lists of different lengths.
+func writeShiftedFunctionRows(rows *strings.Builder, before, after functionList) bool {
+	const noiseLimit = 6
+	noise := 0
+	for i, j := 0, 0; i < len(before.funcs) && j < len(after.funcs); {
+		di, dj, matched := writeShiftedStep(rows, before.from(i), after.from(j))
+		i, j = i+di, j+dj
+		if matched {
+			noise = 0
+			continue
+		}
+		noise++
+		if noise >= noiseLimit {
+			return false
+		}
+	}
+	return true
+}
+
+// writeShiftedStep handles the heads of two non-empty lists and reports how far
+// to advance each and whether they matched.
+func writeShiftedStep(rows *strings.Builder, before, after functionList) (int, int, bool) {
+	name, sz1, sz2 := before.name(0), before.size(0), after.size(0)
+	switch {
+	case name != "" && name == after.name(0):
+		writeResizedRow(rows, name, sz1, sz2)
+		return 1, 1, true
+	case sz1 == sz2:
+		return 1, 1, true
+	case len(after.funcs) > 1 && sz1 == after.size(1):
+		fmt.Fprintf(rows, "+ %s\n", after.name(0))
+		return 0, 1, false
+	case len(before.funcs) > 1 && before.size(1) == sz2:
+		fmt.Fprintf(rows, "- %s\n", name)
+		return 1, 0, false
+	default:
+		return 0, 0, false
+	}
+}
+
+func markdownUpdatedDiff(body string, sectionChanges []string, hasDiffRows bool) string {
 	var md strings.Builder
 	if len(sectionChanges) > 0 {
 		md.WriteString("### Sections with Same Size but Changed Content\n\n")
 		for _, name := range sectionChanges {
-			md.WriteString(fmt.Sprintf("- `%s`\n", name))
+			fmt.Fprintf(&md, "- `%s`\n", name)
 		}
 	}
-	if b.Len() == 0 {
-		return md.String(), nil
+	if body == "" {
+		return md.String()
 	}
 	if md.Len() > 0 {
 		md.WriteByte('\n')
@@ -500,12 +521,11 @@ func FormatUpdatedDiff(oldInfo, newInfo *DiffInfo, conf *DiffConfig) (string, er
 	if hasDiffRows {
 		fence = "diff"
 	}
-	body := b.String()
 	if !strings.HasSuffix(body, "\n") {
 		body += "\n"
 	}
 	md.WriteString("```" + fence + "\n" + body + "```\n")
-	return md.String(), nil
+	return md.String()
 }
 
 type DiffConfig struct {
@@ -1195,27 +1215,31 @@ func (i DiffInfo) Equivalent(x DiffInfo, conf *DiffConfig) bool {
 	if conf == nil {
 		conf = &DiffConfig{}
 	}
-	if !equivalentStringSet(i.Imports, x.Imports) ||
-		!equivalentSections(i.Sections, x.Sections) ||
-		!equivalentNormalizedStrings(i.Symbols, x.Symbols, normalizeSymbolForDiff) {
-		return false
-	}
-	if conf.CStrings && !equivalentNormalizedStrings(i.CStrings, x.CStrings, cstringNormalizer(conf.IgnoreBuildTimestamps)) {
-		return false
-	}
+	// Every check is ANDed, so the costly name normalization runs last.
+	return equivalentFacts(i, x, conf) &&
+		equivalentNormalizedStrings(i.Symbols, x.Symbols, normalizeSymbolForDiff) &&
+		(!conf.CStrings || equivalentNormalizedStrings(
+			i.CStrings, x.CStrings, cstringNormalizer(conf.IgnoreBuildTimestamps)))
+}
+
+// equivalentFacts compares everything but the symbol and C string names.
+func equivalentFacts(i, x DiffInfo, conf *DiffConfig) bool {
+	return equivalentIdentity(i, x, conf) &&
+		equivalentSections(i.Sections, x.Sections) &&
+		(!conf.FuncStarts || equivalentFunctions(i, x)) &&
+		equivalentStringSet(i.Imports, x.Imports)
+}
+
+// equivalentIdentity compares the fixed-size facts.
+func equivalentIdentity(i, x DiffInfo, conf *DiffConfig) bool {
 	if i.Functions != x.Functions {
-		return false
-	}
-	if conf.FuncStarts && !equivalentFunctions(i, x) {
-		return false
-	}
-	if !conf.IgnoreLoadCommands && i.LoadCmdHash != "" && x.LoadCmdHash != "" && i.LoadCmdHash != x.LoadCmdHash {
 		return false
 	}
 	if conf.Verbose && (i.Version != x.Version || i.UUID != x.UUID) {
 		return false
 	}
-	return true
+	return conf.IgnoreLoadCommands || i.LoadCmdHash == "" || x.LoadCmdHash == "" ||
+		i.LoadCmdHash == x.LoadCmdHash
 }
 
 func equivalentStringSet(a, b []string) bool {
@@ -1267,7 +1291,7 @@ func equivalentFunctions(i, x DiffInfo) bool {
 		return false
 	}
 	for idx := range i.Starts {
-		if i.Starts[idx].EndAddr-i.Starts[idx].StartAddr != x.Starts[idx].EndAddr-x.Starts[idx].StartAddr {
+		if functionSize(i.Starts[idx]) != functionSize(x.Starts[idx]) {
 			return false
 		}
 	}
@@ -1275,11 +1299,11 @@ func equivalentFunctions(i, x DiffInfo) bool {
 }
 
 func (i *DiffInfo) String() string {
-	return i.stringForDiff(nil)
+	return i.summary(i.reportSets(reportNormalizers(false)))
 }
 
-func (i *DiffInfo) stringForDiff(conf *DiffConfig) string {
-	ignoreBuildTimestamps := conf != nil && conf.IgnoreBuildTimestamps
+// summary renders the short form of i, counting the names in sets.
+func (i *DiffInfo) summary(sets reportSets) string {
 	var out strings.Builder
 	if i.Version != "" {
 		out.WriteString(i.Version + "\n")
@@ -1295,8 +1319,8 @@ func (i *DiffInfo) stringForDiff(conf *DiffConfig) string {
 		out.WriteString(fmt.Sprintf("  UUID: %s\n", i.UUID))
 	}
 	out.WriteString(fmt.Sprintf("  Functions: %d\n", i.Functions))
-	out.WriteString(fmt.Sprintf("  Symbols:   %d\n", len(normalizedStringSet(i.Symbols, normalizeSymbolForDiff))))
-	out.WriteString(fmt.Sprintf("  CStrings:  %d\n", len(normalizedStringSet(i.CStrings, cstringNormalizer(ignoreBuildTimestamps)))))
+	out.WriteString(fmt.Sprintf("  Symbols:   %d\n", len(sets.symbols)))
+	out.WriteString(fmt.Sprintf("  CStrings:  %d\n", len(sets.cstrings)))
 	return out.String()
 }
 
@@ -1536,9 +1560,9 @@ type im4pResult struct {
 	err       error
 }
 
-// diffIm4ps returns the results in the order of pairs. No more members are
-// started after a failure. As they start in order, the first error in the
-// results is always the same one.
+// diffIm4ps returns the results in the order of pairs. A failure stops new
+// members, except one that may already be waiting for a free worker. As members
+// start in order, the first error in the results is always the same one.
 func diffIm4ps(pairs []search.Im4pPair, conf *DiffConfig) []im4pResult {
 	results := make([]im4pResult, len(pairs))
 	memory := semaphore.NewWeighted(im4pMemory)

@@ -28,8 +28,6 @@ CREATE TABLE IF NOT EXISTS diff_state (
     PRIMARY KEY (ipsw_old, ipsw_new, task, task_ver, opts_hash, input_hash, key)
 ) WITHOUT ROWID;
 
-CREATE INDEX IF NOT EXISTS idx_diff_state_updated ON diff_state(updated_at);
-
 CREATE TABLE IF NOT EXISTS diff_complete (
     ipsw_old   TEXT NOT NULL,
     ipsw_new   TEXT NOT NULL,
@@ -41,13 +39,12 @@ CREATE TABLE IF NOT EXISTS diff_complete (
 ) WITHOUT ROWID;
 `
 
-// writeRequest is the unit of work sent to the single writer goroutine. Either
-// putKey/payload are populated (a Put) or markComplete is true (a
-// MarkComplete). resp receives the error result so callers block synchronously.
+// writeRequest is one transaction for the single writer goroutine: the rows of
+// entries and, when markComplete is set, the completion record. resp receives
+// the error result so callers block synchronously.
 type writeRequest struct {
 	scope        Scope
-	putKey       string
-	payload      []byte
+	entries      []Entry
 	markComplete bool
 	resp         chan error
 }
@@ -58,6 +55,8 @@ type writeRequest struct {
 // reads go straight to the database and may run in parallel.
 type SQLiteStore struct {
 	db *sql.DB
+	// ephemeral marks a database that is removed when the run ends.
+	ephemeral bool
 
 	getStmt      *sql.Stmt
 	iterStmt     *sql.Stmt
@@ -154,22 +153,32 @@ func (s *SQLiteStore) prepare() error {
 	return nil
 }
 
-// Put encodes v with gob and forwards the write to the single writer
-// goroutine. Returns when the writer has reported success or failure.
+// Put encodes v with gob and writes it in its own transaction.
 func (s *SQLiteStore) Put(scope Scope, key string, v any) error {
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(v); err != nil {
-		return fmt.Errorf("sqlite store: encode %s/%s: %w", scope.Task, key, err)
-	}
-	resp := make(chan error, 1)
+	return s.submit(writeRequest{scope: scope, entries: []Entry{{Key: key, Value: v}}})
+}
+
+// PutBatch writes entries, and the completion record when markComplete is set,
+// in one transaction: either all of it is committed or none. Values are encoded
+// one at a time by the writer, so they must not change until it returns.
+func (s *SQLiteStore) PutBatch(scope Scope, entries []Entry, markComplete bool) error {
+	return s.submit(writeRequest{scope: scope, entries: entries, markComplete: markComplete})
+}
+
+// Persistent reports whether the database outlives the run.
+func (s *SQLiteStore) Persistent() bool { return !s.ephemeral }
+
+// submit hands req to the writer goroutine and waits for its result.
+func (s *SQLiteStore) submit(req writeRequest) error {
+	req.resp = make(chan error, 1)
 	s.mu.RLock()
 	if s.closed {
 		s.mu.RUnlock()
 		return errors.New("sqlite store: closed")
 	}
-	s.writeCh <- writeRequest{scope: scope, putKey: key, payload: buf.Bytes(), resp: resp}
+	s.writeCh <- req
 	s.mu.RUnlock()
-	return <-resp
+	return <-req.resp
 }
 
 // Get loads the value at (scope, key) directly from the database. Reads bypass
@@ -223,17 +232,9 @@ func (s *SQLiteStore) Iter(scope Scope, fn func(key string, decode func(v any) e
 	return rows.Err()
 }
 
-// MarkComplete forwards the completion record to the writer goroutine.
+// MarkComplete records that every row of scope has been written.
 func (s *SQLiteStore) MarkComplete(scope Scope) error {
-	resp := make(chan error, 1)
-	s.mu.RLock()
-	if s.closed {
-		s.mu.RUnlock()
-		return errors.New("sqlite store: closed")
-	}
-	s.writeCh <- writeRequest{scope: scope, markComplete: true, resp: resp}
-	s.mu.RUnlock()
-	return <-resp
+	return s.submit(writeRequest{scope: scope, markComplete: true})
 }
 
 // Complete reports whether MarkComplete has been recorded for scope.
@@ -255,8 +256,8 @@ func (s *SQLiteStore) Complete(scope Scope) (bool, error) {
 // Close drains pending writes, stops the writer goroutine, and closes the
 // underlying database. Calling Close more than once is safe.
 //
-// The write lock blocks until every in-flight Put/MarkComplete has finished
-// its send, so writeCh can be closed without racing a concurrent send.
+// The write lock blocks until every in-flight write has finished its send, so
+// writeCh can be closed without racing a concurrent send.
 func (s *SQLiteStore) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {
@@ -276,33 +277,54 @@ func (s *SQLiteStore) Close() error {
 	return closeErr
 }
 
-// runWriter is the body of the single writer goroutine. It pulls requests off
-// writeCh until the channel is closed and applies each one through the
-// prepared statements.
+// runWriter is the body of the single writer goroutine. It applies each request
+// from writeCh until the channel is closed.
 func (s *SQLiteStore) runWriter() {
 	defer s.writerWG.Done()
 	for req := range s.writeCh {
-		now := time.Now().Unix()
-		var err error
-		switch {
-		case req.markComplete:
-			_, err = s.markStmt.Exec(
-				req.scope.IpswOld, req.scope.IpswNew, req.scope.Task,
-				req.scope.TaskVersion, req.scope.OptionsHash, req.scope.InputHash,
-			)
-			if err != nil {
-				err = fmt.Errorf("sqlite store: mark complete %s: %w", req.scope.Task, err)
-			}
-		default:
-			_, err = s.putStmt.Exec(
-				req.scope.IpswOld, req.scope.IpswNew, req.scope.Task,
-				req.scope.TaskVersion, req.scope.OptionsHash, req.scope.InputHash,
-				req.putKey, req.payload, now,
-			)
-			if err != nil {
-				err = fmt.Errorf("sqlite store: put %s/%s: %w", req.scope.Task, req.putKey, err)
-			}
-		}
-		req.resp <- err
+		req.resp <- s.apply(req)
 	}
+}
+
+// apply runs req as one transaction.
+func (s *SQLiteStore) apply(req writeRequest) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("sqlite store: begin %s: %w", req.scope.Task, err)
+	}
+	defer func() { _ = tx.Rollback() }() // no-op once committed
+
+	if err := s.insertRows(tx, req.scope, req.entries); err != nil {
+		return err
+	}
+	if req.markComplete {
+		if _, err := tx.Stmt(s.markStmt).Exec(
+			req.scope.IpswOld, req.scope.IpswNew, req.scope.Task,
+			req.scope.TaskVersion, req.scope.OptionsHash, req.scope.InputHash,
+		); err != nil {
+			return fmt.Errorf("sqlite store: mark complete %s: %w", req.scope.Task, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlite store: commit %s: %w", req.scope.Task, err)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) insertRows(tx *sql.Tx, scope Scope, entries []Entry) error {
+	put := tx.Stmt(s.putStmt)
+	now := time.Now().Unix()
+	for _, e := range entries {
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(e.Value); err != nil {
+			return fmt.Errorf("sqlite store: encode %s/%s: %w", scope.Task, e.Key, err)
+		}
+		if _, err := put.Exec(
+			scope.IpswOld, scope.IpswNew, scope.Task, scope.TaskVersion,
+			scope.OptionsHash, scope.InputHash, e.Key, buf.Bytes(), now,
+		); err != nil {
+			return fmt.Errorf("sqlite store: put %s/%s: %w", scope.Task, e.Key, err)
+		}
+	}
+	return nil
 }

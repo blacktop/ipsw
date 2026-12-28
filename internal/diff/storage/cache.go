@@ -197,8 +197,8 @@ func sanitizeIdentityComponent(in string) string {
 // is no longer locked.
 //
 // When opts.NoCache is true the store is backed by a temp SQLite database
-// that is removed during cleanup; this keeps the gob round-trip semantics of
-// the persistent path while avoiding any cross-run state.
+// that is removed during cleanup. Its Persistent reports false, so the
+// orchestrator writes nothing to it and no state crosses runs.
 //
 // When opts.NoCache is false but identity derivation fails (e.g. OTA mode
 // without a BuildManifest), the store falls back to the temp-backed mode and
@@ -257,6 +257,7 @@ func openTempStore() (Store, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	store.ephemeral = true
 	cleanup := func() {
 		_ = store.Close()
 		_ = os.Remove(tempPath)

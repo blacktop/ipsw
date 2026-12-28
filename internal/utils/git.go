@@ -71,6 +71,9 @@ func GitRefresh(repoPath string) (string, error) {
 	}
 }
 
+// hunkHeaderRE matches the "@@ ... @@" lines of a unified diff.
+var hunkHeaderRE = regexp.MustCompile("(?m)^@@ .*$")
+
 type GitDiffConfig struct {
 	Tool  string
 	Color bool
@@ -158,8 +161,7 @@ func createGitDiffPatch(src, dst string, conf *GitDiffConfig) (string, error) {
 	_, out, _ = strings.Cut(out, "\n")
 	_, out, _ = strings.Cut(out, "\n")
 	// strip the @@ gap lines
-	re := regexp.MustCompile("(?m)^@@ .*$")
-	out = re.ReplaceAllString(out, "")
+	out = hunkHeaderRE.ReplaceAllString(out, "")
 	if conf.Color {
 		// colorize the diff
 		b := new(strings.Builder)

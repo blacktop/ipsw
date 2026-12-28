@@ -9,13 +9,15 @@ import (
 )
 
 // MemoryStore is the in-memory Store used for OTA/Directory diff modes, tests,
-// and any run that does not need cross-invocation persistence. Values are gob
+// and any run that does not write a cache file. Values are gob
 // encoded on Put and decoded on Get so the observable behavior matches
 // SQLiteStore: Tasks always round-trip through the same serialization, and a
 // MemoryStore cache hit cannot accidentally hand back a live struct that a
 // SQLite hit would have decoded into a fresh allocation.
 type MemoryStore struct {
 	mu sync.RWMutex
+	// ephemeral marks a store that is dropped with the run that made it.
+	ephemeral bool
 	// rows is keyed by Scope, then by row key. The inner map is non-nil for
 	// any Scope that has ever been written to.
 	rows map[Scope]map[string][]byte
@@ -34,24 +36,45 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
+// NewEphemeralStore returns a MemoryStore for a single run that nothing reads
+// back, so callers may skip writing to it.
+func NewEphemeralStore() *MemoryStore {
+	s := NewMemoryStore()
+	s.ephemeral = true
+	return s
+}
+
+// Persistent is true for a store its caller keeps, which may be read again.
+func (s *MemoryStore) Persistent() bool { return !s.ephemeral }
+
 // Put gob-encodes v and stores it under (scope, key), replacing any prior
 // value.
 func (s *MemoryStore) Put(scope Scope, key string, v any) error {
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(v); err != nil {
-		return fmt.Errorf("memory store: encode %s/%s: %w", scope.Task, key, err)
+	return s.PutBatch(scope, []Entry{{Key: key, Value: v}}, false)
+}
+
+// PutBatch encodes every entry before storing any, so a failure leaves the
+// store unchanged.
+func (s *MemoryStore) PutBatch(scope Scope, entries []Entry, markComplete bool) error {
+	encoded := make(map[string][]byte, len(entries))
+	for _, e := range entries {
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(e.Value); err != nil {
+			return fmt.Errorf("memory store: encode %s/%s: %w", scope.Task, e.Key, err)
+		}
+		encoded[e.Key] = bytes.Clone(buf.Bytes())
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	bucket, ok := s.rows[scope]
-	if !ok {
-		bucket = make(map[string][]byte)
-		s.rows[scope] = bucket
+	if len(encoded) > 0 {
+		if s.rows[scope] == nil {
+			s.rows[scope] = make(map[string][]byte, len(encoded))
+		}
+		maps.Copy(s.rows[scope], encoded)
 	}
-	// Copy the encoded bytes so callers may reuse the input buffer freely.
-	enc := make([]byte, buf.Len())
-	copy(enc, buf.Bytes())
-	bucket[key] = enc
+	if markComplete {
+		s.complete[scope] = true
+	}
 	return nil
 }
 

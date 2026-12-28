@@ -19,6 +19,12 @@ type Scope struct {
 	InputHash string
 }
 
+// Entry is one row of a batch write.
+type Entry struct {
+	Key   string
+	Value any
+}
+
 // Store is the backing key/value persistence used by CacheableTask
 // implementations. Keys are scoped by Scope so two tasks (or two versions of
 // the same task) cannot collide. Implementations must be safe for concurrent
@@ -26,6 +32,12 @@ type Scope struct {
 type Store interface {
 	// Put stores v under (scope, key). Implementations encode v with gob.
 	Put(scope Scope, key string, v any) error
+	// PutBatch stores every entry under scope, and records completion when
+	// markComplete is set, as one atomic write.
+	PutBatch(scope Scope, entries []Entry, markComplete bool) error
+	// Persistent reports whether rows can be read after this run. Nothing
+	// needs to be written to a store that is not.
+	Persistent() bool
 	// Get loads the value at (scope, key) into v. found is false when no
 	// row exists; err is non-nil only on real storage errors.
 	Get(scope Scope, key string, v any) (found bool, err error)
@@ -38,9 +50,8 @@ type Store interface {
 	// stops iteration.
 	Iter(scope Scope, fn func(key string, decode func(v any) error) error) error
 	// MarkComplete records that every row required by the task at scope has
-	// been written. Callers must only invoke this after all per-row Put
-	// calls, EndVolume hooks, top-level Parse, and any Finalize have all
-	// succeeded.
+	// been written. The orchestrator records it through PutBatch instead, in
+	// the same write as the rows.
 	MarkComplete(scope Scope) error
 	// Complete reports whether MarkComplete was previously recorded for
 	// scope. A true result is the only signal that the orchestrator may

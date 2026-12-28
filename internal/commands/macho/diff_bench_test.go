@@ -418,6 +418,7 @@ func BenchmarkDiffNormalizedSymbols(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		diffNormalizedSymbols(oldValues, newValues)
+		sortedDifference(normalizedStringSet(oldValues, normalizeSymbolForDiff),
+			normalizedStringSet(newValues, normalizeSymbolForDiff))
 	}
 }

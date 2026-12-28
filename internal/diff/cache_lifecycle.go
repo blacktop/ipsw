@@ -161,23 +161,42 @@ func (lc *cacheLifecycle) markErrored(names map[string]bool) {
 	}
 }
 
-// persistAndComplete writes the result rows for every freshly-walked
-// CacheableTask (not hydrated, not errored) via its persistTo method, then
-// records the completion sentinel. Hydrated tasks are skipped because their
-// rows already exist; errored tasks are skipped so a stale result is never
-// served on the next run. A persistTo failure suppresses MarkComplete for
-// that task only, so MarkComplete never stamps a scope with no rows behind it.
+// persistAndComplete commits, for every freshly-walked CacheableTask (not
+// hydrated, not errored), the rows of its persistTo together with its
+// completion sentinel in one atomic write, so a sentinel never exists without
+// its rows. Hydrated tasks already have both; errored tasks are skipped so a
+// stale result is never served. Nothing is written to a store that no later run
+// can read.
 func (lc *cacheLifecycle) persistAndComplete(store storage.Store) {
+	if !store.Persistent() {
+		return
+	}
 	for name, scope := range lc.scopes {
 		if lc.hydrated[name] || lc.errored[name] {
 			continue
 		}
-		if err := lc.tasks[name].persistTo(scope, store); err != nil {
+		if err := persistTask(lc.tasks[name], scope, store); err != nil {
 			log.WithError(err).Warnf("cache: persist failed for %s; not marking complete", name)
-			continue
-		}
-		if err := store.MarkComplete(scope); err != nil {
-			log.WithError(err).Warnf("cache: MarkComplete failed for %s", name)
 		}
 	}
+}
+
+// rowBatch holds back the rows a task puts so they can be committed together.
+type rowBatch struct {
+	storage.Store
+	entries []storage.Entry
+}
+
+// Put queues the row; persistTask writes it under the task's scope.
+func (b *rowBatch) Put(_ storage.Scope, key string, v any) error {
+	b.entries = append(b.entries, storage.Entry{Key: key, Value: v})
+	return nil
+}
+
+func persistTask(task CacheableTask, scope storage.Scope, store storage.Store) error {
+	batch := &rowBatch{Store: store}
+	if err := task.persistTo(scope, batch); err != nil {
+		return err
+	}
+	return store.PutBatch(scope, batch.entries, true)
 }

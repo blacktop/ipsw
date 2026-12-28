@@ -529,9 +529,7 @@ func (d *Diff) Diff() (err error) {
 	}
 	d.indexIdenticalIPSWArtifacts()
 
-	// Install the persistent diff cache for IPSW mode. Directory and
-	// OTA inputs lack BuildManifest digests so they fall back to the
-	// per-orchestrator MemoryStore that acquireStore allocates.
+	// Install the diff cache. Only IPSW mode has a persistent one.
 	if cleanup := d.openCacheStore(); cleanup != nil {
 		defer cleanup()
 	}
@@ -1636,16 +1634,15 @@ func (d *Diff) parseFiles() error {
 }
 
 // openCacheStore initializes the persistent cache store for IPSW-mode runs
-// and installs it on d via SetStore. Non-IPSW input modes are returned a nil
-// cleanup so the per-orchestrator MemoryStore path stays in effect; failures
-// to open the persistent store are logged and fall back to a temp-backed
-// SQLiteStore via storage.OpenCacheStore.
+// and installs it on d via SetStore. Non-IPSW input modes, and failures to open
+// the persistent store (which are logged), use an ephemeral store that nothing
+// is written to.
 func (d *Diff) openCacheStore() func() {
 	if d.conf == nil {
 		return nil
 	}
 	if d.Old.InputMode != inputModeIPSW || d.New.InputMode != inputModeIPSW {
-		return nil
+		return d.useEphemeralStore()
 	}
 	opts := storage.CacheOptions{
 		OldInfo:  d.Old.Info,
@@ -1657,8 +1654,8 @@ func (d *Diff) openCacheStore() func() {
 	}
 	store, cleanup, err := storage.OpenCacheStore(opts)
 	if err != nil {
-		log.WithError(err).Warn("failed to open diff cache; falling back to in-memory store")
-		return nil
+		log.WithError(err).Warn("failed to open diff cache; continuing without one")
+		return d.useEphemeralStore()
 	}
 	if d.conf.Cache.NoCache {
 		log.Debug("using temporary diff cache (--no-cache)")
@@ -1672,6 +1669,16 @@ func (d *Diff) openCacheStore() func() {
 		cleanup()
 		d.SetStore(nil)
 	}
+}
+
+// useEphemeralStore installs a store for this run only, unless the caller
+// already installed one.
+func (d *Diff) useEphemeralStore() func() {
+	if d.store != nil {
+		return nil
+	}
+	d.SetStore(storage.NewEphemeralStore())
+	return func() { d.SetStore(nil) }
 }
 
 // persistentCachePath returns the path OpenCacheStore would resolve for the
