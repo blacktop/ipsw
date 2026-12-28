@@ -1329,6 +1329,48 @@ func (i *CacheImage) GetLocalSymbolsAsMachoSymbols() []macho.Symbol {
 	return syms
 }
 
+// ReadLocalSymbols returns the image's private symbols sorted by name, or ErrNoLocals when the
+// cache has none. Unlike ParseLocalSymbols it stores them neither on the image nor in the cache's
+// address table, so different images of one cache can be read concurrently.
+func (i *CacheImage) ReadLocalSymbols() ([]macho.Symbol, error) {
+	// Parsing any image makes older caches parse the libobjc image too. Finish that first, so it
+	// cannot race with a concurrent read of libobjc. The symbols do not depend on the result.
+	_, _ = i.cache.GetOptimizations()
+
+	uuid, nlists, size, err := i.localNlistBuffer()
+	if err != nil || len(nlists) == 0 {
+		return nil, err
+	}
+	poolBase := int64(i.cache.LocalSymInfo.StringsFileOffset)
+	poolSize := int64(i.cache.LocalSymInfo.StringsSize)
+	var (
+		name string
+		buf  []byte
+	)
+	syms := make([]macho.Symbol, 0, len(nlists)/size)
+	for entry := range slices.Chunk(nlists, size) {
+		nlist := parseNlist(entry)
+		name, buf, err = readStringPool(
+			i.cache.r[uuid], poolBase, poolSize, int64(nlist.Name), buf)
+		if err != nil {
+			log.Errorf("failed to read local symbol name for image %s: %v",
+				filepath.Base(i.Name), err)
+			continue
+		}
+		syms = append(syms, macho.Symbol{
+			Name:  name,
+			Type:  nlist.Type,
+			Sect:  nlist.Sect,
+			Desc:  nlist.Desc,
+			Value: nlist.Value,
+		})
+	}
+	slices.SortStableFunc(syms, func(a, b macho.Symbol) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return syms, nil
+}
+
 // A resolved re-export names an address owned by another image.
 func shouldPublishTrieAddress(sym trie.TrieExport) bool {
 	return !sym.Flags.ReExport()

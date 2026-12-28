@@ -1,113 +1,162 @@
 package dsc
 
 import (
-	"sort"
+	"context"
+	"fmt"
+	"maps"
+	"runtime"
+	"slices"
+	"sync"
 
 	"github.com/apex/log"
 
+	"github.com/blacktop/go-macho"
 	mcmd "github.com/blacktop/ipsw/internal/commands/macho"
 	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/dyld"
 )
 
-// Diff compares two DSC files
+// maxDiffWorkers bounds how many image pairs are held in memory at once.
+const maxDiffWorkers = 8
+
+// imagePair is an image that is present in both caches.
+type imagePair struct {
+	prev, next *dyld.CacheImage
+}
+
+// Diff compares two DSC files. Images are matched by name and each compared image is freed.
 func Diff(f1 *dyld.File, f2 *dyld.File, conf *mcmd.DiffConfig) (*mcmd.MachoDiff, error) {
+	prev, next := imagesByName(f1), imagesByName(f2)
+	prevNames := slices.Sorted(maps.Keys(prev))
+	nextNames := slices.Sorted(maps.Keys(next))
+
 	diff := &mcmd.MachoDiff{
+		New:     utils.Difference(nextNames, prevNames),
+		Removed: utils.Difference(prevNames, nextNames),
 		Updated: make(map[string]string),
 	}
-
-	// Build name->image lookup tables (cheap) so we can diff without
-	// materializing DiffInfo for every image at once.
-	prev := make(map[string]*dyld.CacheImage, len(f1.Images))
-	var prevKeys []string
-	for _, img := range f1.Images {
-		prev[img.Name] = img
-		prevKeys = append(prevKeys, img.Name)
-	}
-	next := make(map[string]*dyld.CacheImage, len(f2.Images))
-	var nextKeys []string
-	for _, img := range f2.Images {
-		next[img.Name] = img
-		nextKeys = append(nextKeys, img.Name)
-	}
-
-	sort.Strings(prevKeys)
-	sort.Strings(nextKeys)
-
-	diff.New = utils.Difference(nextKeys, prevKeys)
-	diff.Removed = utils.Difference(prevKeys, nextKeys)
 	// Keep output stable for callers
-	sort.Strings(diff.New)
-	sort.Strings(diff.Removed)
+	slices.Sort(diff.New)
+	slices.Sort(diff.Removed)
 
-	for _, name := range nextKeys {
-		img1, ok := prev[name]
-		if !ok {
-			continue
+	var pairs []imagePair
+	for _, name := range nextNames {
+		if img, ok := prev[name]; ok {
+			pairs = append(pairs, imagePair{prev: img, next: next[name]})
 		}
-		img2 := next[name]
+	}
 
-		// freePair releases both images' memoized *macho.File and parsed
-		// symbol tables once the pair has been diffed. The loop previously
-		// called only m.Close() (a no-op for cache-backed MachOs), so every
-		// image's parsed Mach-O — symtab strings, function starts — stayed
-		// resident on its CacheImage for the entire walk, growing heap without
-		// bound across ~3500 images per side. Free() drops i.m so the next GC
-		// reclaims it, keeping the live set to one in-flight pair.
-		freePair := func() {
-			img1.Free()
-			img2.Free()
+	for _, f := range []*dyld.File{f1, f2} {
+		if len(f.Images) > 0 {
+			// Older caches parse the libobjc image to answer this. Do it before the workers
+			// start, so none of them touches an image another one is comparing. GetMacho
+			// reports any failure.
+			_, _ = f.GetOptimizations()
 		}
+	}
 
-		m1, err := img1.GetMacho()
-		if err != nil {
-			log.Errorf("failed to parse MachO for image %s: %v", img1.Name, err)
-			freePair()
-			continue
-		}
-
-		m2, err := img2.GetMacho()
-		if err != nil {
-			log.Errorf("failed to parse MachO for image %s: %v", img2.Name, err)
-			freePair()
-			continue
-		}
-
-		// Parse local/private symbols for better symbol identity when available
-		if err := img1.ParseLocalSymbols(false); err != nil {
-			// non-fatal: continue using whatever public symbols we have
-			log.Debugf("failed to parse local symbols for image %s: %v", img1.Name, err)
-		} else {
-			if m1 != nil && m1.Symtab != nil {
-				m1.Symtab.Syms = append(m1.Symtab.Syms, img1.GetLocalSymbolsAsMachoSymbols()...)
-			}
-		}
-		if err := img2.ParseLocalSymbols(false); err != nil {
-			log.Debugf("failed to parse local symbols for image %s: %v", img2.Name, err)
-		} else {
-			if m2 != nil && m2.Symtab != nil {
-				m2.Symtab.Syms = append(m2.Symtab.Syms, img2.GetLocalSymbolsAsMachoSymbols()...)
-			}
-		}
-
-		info1 := mcmd.GenerateContainerDiffInfo(m1, conf)
-		info2 := mcmd.GenerateContainerDiffInfo(m2, conf)
-		if info2.Equivalent(*info1, conf) {
-			freePair()
-			continue
-		}
-
-		out, err := mcmd.FormatUpdatedDiff(info1, info2, conf)
-		if err != nil {
-			freePair()
-			return nil, err
-		}
+	outs, err := diffPairs(pairs, func(pair imagePair) (string, error) {
+		return diffPair(pair, conf)
+	})
+	if err != nil {
+		return nil, err
+	}
+	for idx, out := range outs {
 		if out != "" {
-			diff.Updated[name] = out
+			diff.Updated[pairs[idx].next.Name] = out
 		}
-
-		freePair()
 	}
 
 	return diff, nil
+}
+
+// imagesByName indexes the images of f. The last of several images with one name wins, so no
+// image is in two pairs.
+func imagesByName(f *dyld.File) map[string]*dyld.CacheImage {
+	images := make(map[string]*dyld.CacheImage, len(f.Images))
+	for _, img := range f.Images {
+		images[img.Name] = img
+	}
+	return images
+}
+
+// diffPairs runs diff on every pair concurrently and returns the outputs in pair order.
+// On failure it stops starting diffs and returns the error of the first failing pair.
+func diffPairs(pairs []imagePair, diff func(imagePair) (string, error)) ([]string, error) {
+	outs := make([]string, len(pairs))
+	errs := make([]error, len(pairs))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	slots := make(chan struct{}, min(runtime.GOMAXPROCS(0), maxDiffWorkers))
+	var wg sync.WaitGroup
+	for idx, pair := range pairs {
+		slots <- struct{}{}
+		// A failing diff cancels before it releases its slot, so check only once a slot is held.
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			outs[idx], errs[idx] = diff(pair)
+			if errs[idx] != nil {
+				cancel()
+			}
+		})
+	}
+	wg.Wait()
+	// Started diffs always finish, so every pair before a failing one has been compared and the
+	// first error by index does not depend on scheduling.
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return outs, nil
+}
+
+// diffPair returns the rendered differences between the images of pair and frees both, which
+// keeps only the pairs in flight in memory. An image that cannot be parsed is logged and skipped.
+func diffPair(pair imagePair, conf *mcmd.DiffConfig) (string, error) {
+	defer pair.prev.Free()
+	defer pair.next.Free()
+
+	m1, err := machoWithLocals(pair.prev)
+	if err != nil {
+		log.Error(err.Error())
+		return "", nil
+	}
+	m2, err := machoWithLocals(pair.next)
+	if err != nil {
+		log.Error(err.Error())
+		return "", nil
+	}
+
+	info1 := mcmd.GenerateContainerDiffInfo(m1, conf)
+	info2 := mcmd.GenerateContainerDiffInfo(m2, conf)
+	if info2.Equivalent(*info1, conf) {
+		return "", nil
+	}
+	return mcmd.FormatUpdatedDiff(info1, info2, conf)
+}
+
+// machoWithLocals parses img and adds its private symbols, when available, to its symbol table
+// for better symbol identity.
+func machoWithLocals(img *dyld.CacheImage) (*macho.File, error) {
+	m, err := img.GetMacho()
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse MachO for image %s: %w", img.Name, err)
+	}
+	if m.Symtab == nil {
+		return m, nil
+	}
+	locals, err := img.ReadLocalSymbols()
+	if err != nil {
+		// non-fatal: continue using whatever public symbols we have
+		log.Debugf("failed to read local symbols for image %s: %v", img.Name, err)
+		return m, nil
+	}
+	m.Symtab.Syms = append(m.Symtab.Syms, locals...)
+	return m, nil
 }

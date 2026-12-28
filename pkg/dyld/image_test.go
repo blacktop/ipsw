@@ -3,6 +3,7 @@ package dyld
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -519,6 +520,192 @@ func TestLocalSymbolsPartialMachoFailureKeepsEntries(t *testing.T) {
 	if uuid != f.UUID || size != 16 || !bytes.Equal(buf, data[16:]) {
 		t.Fatalf("localNlistBuffer() = %v, %x, %d; want %v, %x, 16", uuid, buf, size, f.UUID, data[16:])
 	}
+}
+
+type testLocal struct {
+	name  string
+	sect  uint8
+	value uint64
+}
+
+// localsCache returns a cache holding one image per element of images, each with those locals. A
+// local without a name gets a string index past the pool. Every image has one section, which
+// starts at 0x1000 and is 0x1000 bytes long.
+func localsCache(images ...[]testLocal) *File {
+	const nlistOffset = 16
+	var nlists []byte
+	pool := []byte{0}
+	f := fileReading(nil)
+	for idx, locals := range images {
+		img := &CacheImage{Name: fmt.Sprintf("/usr/lib/lib%d.dylib", idx), cache: f}
+		img.Index = uint32(idx)
+		img.NlistStartIndex = uint32(len(nlists) / 16)
+		img.NlistCount = uint32(len(locals))
+		img.pm = &macho.File{}
+		img.pm.Sections = []*mtypes.Section{{Addr: 0x1000, Size: 0x1000}}
+		f.Images = append(f.Images, img)
+		for _, local := range locals {
+			name := uint32(math.MaxUint32)
+			if local.name != "" {
+				name = uint32(len(pool))
+				pool = append(append(pool, local.name...), 0)
+			}
+			nlists = binary.LittleEndian.AppendUint32(nlists, name)
+			nlists = append(nlists, 0x0e, local.sect, 0x34, 0x12)
+			nlists = binary.LittleEndian.AppendUint64(nlists, local.value)
+		}
+	}
+	hdr := CacheHeader{LocalSymbolsOffset: 1}
+	copy(hdr.Magic[:], "dyld_v1  arm64e")
+	f.Headers = map[mtypes.UUID]CacheHeader{f.UUID: hdr}
+	f.LocalSymInfo.NListFileOffset = nlistOffset
+	f.LocalSymInfo.StringsFileOffset = uint32(nlistOffset + len(nlists))
+	f.LocalSymInfo.StringsSize = uint32(len(pool))
+	data := slices.Concat(make([]byte, nlistOffset), nlists, pool)
+	f.r[f.UUID] = bytes.NewReader(data)
+	return f
+}
+
+func localSymbol(name string, sect uint8, value uint64) macho.Symbol {
+	return macho.Symbol{Name: name, Type: 0x0e, Sect: sect, Desc: 0x1234, Value: value}
+}
+
+func TestReadLocalSymbols(t *testing.T) {
+	long := "_" + strings.Repeat("x", 2000) // longer than the first string pool read
+	f := localsCache([]testLocal{
+		{name: "_c", sect: 1, value: 0x1030},
+		{name: "_b", sect: 1, value: 0x1020},
+		{name: "_stale", sect: 1, value: 0x2000},
+		{name: "_b", sect: 0, value: 0x1010},
+		{sect: 1, value: 0x1050},
+		{name: long, sect: 1, value: 0x1060},
+		{name: "_a", sect: 1, value: 0x1040},
+	})
+	want := []macho.Symbol{
+		localSymbol("_a", 1, 0x1040),
+		localSymbol("_b", 1, 0x1020), // equal names keep their order in the cache
+		localSymbol("_b", 0, 0x1010),
+		localSymbol("_c", 1, 0x1030),
+		localSymbol(long, 1, 0x1060),
+	}
+	img := f.Images[0]
+	for range 2 {
+		got, err := img.ReadLocalSymbols()
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("got %+v, %v, want %+v", got, err, want)
+		}
+	}
+	done := img.Analysis.State.IsPrivatesDone()
+	if f.AddressToSymbol.Len() != 0 || img.LocalSymbols != nil || done {
+		t.Errorf("published %d addresses, stored %d locals, marked parsed %v",
+			f.AddressToSymbol.Len(), len(img.LocalSymbols), done)
+	}
+}
+
+func TestParseLocalSymbolsAfterRead(t *testing.T) {
+	f := localsCache([]testLocal{{name: "_b", value: 0x1010}, {name: "_a", value: 0x1000}})
+	img := f.Images[0]
+	want, err := img.ReadLocalSymbols()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := img.ParseLocalSymbols(false); err != nil {
+		t.Fatal(err)
+	}
+	if got := img.GetLocalSymbolsAsMachoSymbols(); len(got) != 2 || !slices.Equal(got, want) {
+		t.Errorf("parsed %+v, read %+v", got, want)
+	}
+	if n := f.AddressToSymbol.Len(); n != 2 {
+		t.Errorf("published %d addresses, want 2", n)
+	}
+}
+
+func TestReadLocalSymbolsWithoutSymbols(t *testing.T) {
+	stale := []testLocal{{name: "_stale", sect: 1, value: 0x2000}}
+	noLocals := localsCache(stale)
+	noLocals.Headers[noLocals.UUID] = CacheHeader{}
+	truncated := localsCache(stale)
+	truncated.r[truncated.UUID] = bytes.NewReader(nil)
+	for _, tt := range []struct {
+		name string
+		f    *File
+		want error
+	}{
+		{name: "cache without locals", f: noLocals, want: ErrNoLocals},
+		{name: "image without locals", f: localsCache(nil)},
+		{name: "all outside their section", f: localsCache(stale)},
+		{name: "truncated table", f: truncated, want: io.EOF},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.f.Images[0].ReadLocalSymbols()
+			if len(got) != 0 || !errors.Is(err, tt.want) {
+				t.Errorf("got %+v, %v, want no symbols, %v", got, err, tt.want)
+			}
+			if tt.f.Images[0].Analysis.State.IsPrivatesDone() {
+				t.Error("the image was marked as parsed")
+			}
+		})
+	}
+}
+
+func TestReadLocalSymbolsConcurrently(t *testing.T) {
+	images := make([][]testLocal, 32)
+	for idx := range images {
+		images[idx] = []testLocal{{name: fmt.Sprintf("_f%d", idx), sect: 1, value: 0x1000}}
+	}
+	f := localsCache(images...)
+	var wg sync.WaitGroup
+	for idx, img := range f.Images {
+		wg.Go(func() {
+			got, err := img.ReadLocalSymbols()
+			want := []macho.Symbol{localSymbol(fmt.Sprintf("_f%d", idx), 1, 0x1000)}
+			if err != nil || !slices.Equal(got, want) {
+				t.Errorf("image %d: got %+v, %v, want %+v", idx, got, err, want)
+			}
+		})
+	}
+	wg.Wait()
+	if n := f.AddressToSymbol.Len(); n != 0 {
+		t.Errorf("published %d addresses, want none", n)
+	}
+}
+
+// The first image to be parsed makes an older cache parse libobjc too. The images of localsCache
+// are already parsed, so only this test covers reading libobjc's symbols at the same time.
+func TestReadLocalSymbolsConcurrentlyWithLibObjC(t *testing.T) {
+	f := libObjCFixture(t, "/usr/lib/"+libObjCName)
+	const imageSize, nlistLen = 0x1000, 16
+	data, err := f.ReadBytesForUUID(f.UUID, 0, imageSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nlist := make([]byte, nlistLen)
+	nlist[4] = 0x0e
+	pool := []byte("_local\x00")
+	f.r[f.UUID] = bytes.NewReader(slices.Concat(data, nlist, pool))
+	hdr := f.Headers[f.UUID]
+	hdr.LocalSymbolsOffset = 1
+	copy(hdr.Magic[:], "dyld_v1  arm64e")
+	f.Headers[f.UUID] = hdr
+	f.LocalSymInfo.NListFileOffset = imageSize
+	f.LocalSymInfo.StringsFileOffset = imageSize + nlistLen
+	f.LocalSymInfo.StringsSize = uint32(len(pool))
+	f.Images = append(f.Images, &CacheImage{
+		Name: "/usr/lib/libOther.dylib", Index: 1, cache: f, cuuid: f.UUID,
+		LoadAddress: f.Images[0].LoadAddress, TextSegmentSize: imageSize,
+	})
+	var wg sync.WaitGroup
+	for _, img := range f.Images {
+		img.NlistCount = 1
+		wg.Go(func() {
+			got, err := img.ReadLocalSymbols()
+			want := []macho.Symbol{{Name: "_local", Type: 0x0e}}
+			if err != nil || !slices.Equal(got, want) {
+				t.Errorf("%s: got %+v, %v, want %+v", img.Name, got, err, want)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestSegmentRebases(t *testing.T) {
