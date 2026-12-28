@@ -40,6 +40,8 @@ func hfsImage(t *testing.T, nodes ...hfsNode) []byte {
 	t.Helper()
 	image := make([]byte, (3+len(nodes))*hfsTestBlock)
 	header := hfsplus.VolumeHeader{Signature: hfsplus.HFSPlusSigWord, BlockSize: hfsTestBlock}
+	header.CatalogFile.LogicalSize = 2 * hfsTestBlock
+	header.CatalogFile.TotalBlocks = 2
 	header.CatalogFile.Extents[0] = hfsplus.ExtentDescriptor{StartBlock: 1, BlockCount: 2}
 	copy(image[1024:], encode(t, header))
 	copy(image[hfsTestBlock:], encode(t,
@@ -151,31 +153,56 @@ func TestExtractHFS(t *testing.T) {
 func TestExtractHFSRefusesNames(t *testing.T) {
 	const root = hfsplus.HFSRootFolderID
 	for _, nodes := range [][]hfsNode{
-		{{root, 0, "../outside/kept"}},
-		{{root, 0, "../new"}},
 		{{root, 0, ".."}},
 		{{root, 0, "."}},
 		{{root, 0, ""}},
-		{{root, 0, "a/../b"}},
-		{{root, 0, "a\x00b"}},
-		{{root, 20, "../outside"}, {20, 0, "../new"}},
-		{{root, 20, "dir"}, {20, 0, "../../new"}},
-		{{root, 20, "dir\x00"}, {20, 0, "new"}},
+		{{root, 20, ".."}, {20, 0, "new"}},
+		{{root, 20, "."}, {20, 0, "new"}},
 	} {
-		t.Run(nodes[len(nodes)-1].name, func(t *testing.T) {
-			files := hfsFiles(t, hfsImage(t, nodes...))
-			if len(files) != 1 {
-				t.Fatalf("image holds %d files, want 1", len(files))
+		t.Run("open/"+nodes[len(nodes)-1].name, func(t *testing.T) {
+			name := filepath.Join(t.TempDir(), "bad.hfs")
+			if err := os.WriteFile(name, hfsImage(t, nodes...), 0o600); err != nil {
+				t.Fatal(err)
 			}
-			for _, flat := range []bool{false, true} {
-				base, out := hfsOutput(t)
-				err := extractHFS(files, out, flat)
-				if err == nil || !strings.Contains(err.Error(), "invalid name") {
-					t.Errorf("flat=%t: error = %v, want a refused name", flat, err)
-				}
-				wantConfined(t, base)
+			if _, closeImage, err := openHFS(name); err == nil {
+				_ = closeImage()
+				t.Fatalf("openHFS succeeded, want unsafe catalog name error")
 			}
 		})
+	}
+	for _, path := range []string{
+		"/../outside/kept",
+		"/../new",
+		"/..",
+		"/.",
+		"/",
+		"",
+		"/a/../b",
+		"/a\x00b",
+		"/dir/../../new",
+		"/dir\x00/new",
+	} {
+		t.Run("output/"+path, func(t *testing.T) {
+			for _, flat := range []bool{false, true} {
+				if _, err := hfsOutputName(path, flat); err == nil || !strings.Contains(err.Error(), "invalid name") {
+					t.Errorf("flat=%t: hfsOutputName(%q) error = %v, want invalid name", flat, path, err)
+				}
+			}
+		})
+	}
+	if runtime.GOOS != "windows" {
+		// HFS+ stores POSIX ':' as '/' and maps NUL to U+2400; verify both stay confined.
+		for _, nodes := range [][]hfsNode{
+			{{root, 0, "../outside/kept"}},
+			{{root, 0, "a\x00b"}},
+		} {
+			files := hfsFiles(t, hfsImage(t, nodes...))
+			base, out := hfsOutput(t)
+			if err := extractHFS(files, out, false); err != nil {
+				t.Fatalf("extractHFS(%q): %v", nodes[0].name, err)
+			}
+			wantConfined(t, base)
+		}
 	}
 }
 
@@ -205,7 +232,7 @@ func TestExtractHFSColonNames(t *testing.T) {
 // The library joins names with the separator of the host.
 func TestHFSOutputNameHostSeparator(t *testing.T) {
 	path := filepath.Join("/dir", "sub", "file")
-	name, err := hfsOutputName(path, "file", false)
+	name, err := hfsOutputName(path, false)
 	if want := filepath.Join("dir", "sub", "file"); err != nil || name != want {
 		t.Errorf("name of %s = %q, %v, want %q", path, name, err, want)
 	}
@@ -243,15 +270,13 @@ func TestExtractHFSKeepsFileOnShortData(t *testing.T) {
 func TestExtractHFSContinuesAfterFailure(t *testing.T) {
 	const root = hfsplus.HFSRootFolderID
 	files := hfsFiles(t, hfsImage(t,
-		hfsNode{root, 0, "short"}, hfsNode{root, 0, ".."}, hfsNode{root, 0, "last"}))
+		hfsNode{root, 0, "short"}, hfsNode{root, 20, "alias"}, hfsNode{20, 0, "escaped"}, hfsNode{root, 0, "last"}))
 	files[0].FileInfo.DataFork.LogicalSize = 2 * hfsTestBlock // It has one block.
-	out := t.TempDir()
+	base, out := hfsOutput(t)
 	err := extractHFS(files, out, false)
-	if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "invalid name") {
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "alias/escaped") {
 		t.Errorf("error = %v, want both failures", err)
 	}
 	wantContents(t, filepath.Join(out, "last"), "last")
-	if entries, err := os.ReadDir(out); err != nil || len(entries) != 1 {
-		t.Errorf("output holds %v, %v, want one file", entries, err)
-	}
+	wantConfined(t, base)
 }

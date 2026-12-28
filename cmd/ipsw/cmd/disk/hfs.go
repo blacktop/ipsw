@@ -120,7 +120,7 @@ func extractHFS(files []*hfsplus.FileRecord, output string, flat bool) (err erro
 
 	var failures []error
 	for _, hf := range files {
-		name, err := hfsOutputName(hf.Path(), hf.Key.NodeName.String(), flat)
+		name, err := hfsOutputName(hf.Path(), flat)
 		if err == nil {
 			err = writeHFSFile(root, name, hf)
 		}
@@ -134,25 +134,23 @@ func extractHFS(files []*hfsplus.FileRecord, output string, flat bool) (err erro
 }
 
 // hfsOutputName turns the path of a catalog file into a name below the output
-// folder. node is the file's own name in the catalog, where HFS+ stores the ':'
-// of a POSIX name as '/'. The library joins names into a path of the host
-// without checking them, so such a name adds components, which are replaced.
-func hfsOutputName(path, node string, flat bool) (string, error) {
-	isSlash := func(r rune) bool { return r == '/' }
-	parts := strings.FieldsFunc(filepath.ToSlash(path), isSlash)
-	own := strings.FieldsFunc(node, isSlash)
-	name := strings.ReplaceAll(node, "/", ":")
-	for _, part := range slices.Concat(parts, own, []string{name}) {
+// folder. go-apfs maps HFS+ '/' to ':' and NUL to U+2400 and validates each
+// catalog component; we still validate every path component before writing.
+func hfsOutputName(path string, flat bool) (string, error) {
+	parts := strings.FieldsFunc(filepath.ToSlash(path), func(r rune) bool { return r == '/' })
+	if len(parts) == 0 {
+		return "", fmt.Errorf("invalid name %q in HFS+ path %q", "", path)
+	}
+	for _, part := range parts {
 		if part == "." || strings.ContainsRune(part, 0) ||
 			!filepath.IsLocal(part) || filepath.Base(part) != part {
 			return "", fmt.Errorf("invalid name %q in HFS+ path %q", part, path)
 		}
 	}
 	if flat {
-		return name, nil
+		return parts[len(parts)-1], nil
 	}
-	folder := parts[:max(0, len(parts)-len(own))]
-	return filepath.Join(append(folder, name)...), nil
+	return filepath.Join(parts...), nil
 }
 
 // writeHFSFile puts the file in place once all of its data is written.

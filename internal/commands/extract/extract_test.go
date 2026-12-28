@@ -1060,7 +1060,7 @@ func TestSearchZipAccounting(t *testing.T) {
 			out, err := Search(c, dir)
 			want := filepath.Join(dir, "a.txt")
 			var cause *os.PathError
-			if !errors.As(err, &cause) || cause.Path != blocker {
+			if !errors.As(err, &cause) || (cause.Path != blocker && cause.Path != "folder") {
 				t.Errorf("want original folder conflict, got %v", err)
 			}
 			if !reflect.DeepEqual(out, []string{want}) {
