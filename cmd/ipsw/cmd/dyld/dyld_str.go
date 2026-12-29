@@ -22,7 +22,6 @@ THE SOFTWARE.
 package dyld
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -41,6 +40,27 @@ func init() {
 	DyldCmd.AddCommand(StrSearchCmd)
 	StrSearchCmd.Flags().StringP("pattern", "p", "", "Regex match strings (SLOW)")
 	viper.BindPFlag("dyld.str.pattern", StrSearchCmd.Flags().Lookup("pattern"))
+}
+
+var errNoStdin = errors.New("no input provided via stdin")
+
+// readSearchStrings returns the lines of r that are not blank.
+func readSearchStrings(r io.Reader) ([]string, error) {
+	input, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read from stdin: %v", err)
+	}
+	var searchStrings []string
+	for line := range strings.Lines(string(input)) {
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if strings.TrimSpace(line) != "" {
+			searchStrings = append(searchStrings, line)
+		}
+	}
+	if len(searchStrings) == 0 {
+		return nil, errNoStdin
+	}
+	return searchStrings, nil
 }
 
 // StrSearchCmd represents the str command
@@ -113,24 +133,12 @@ var StrSearchCmd = &cobra.Command{
 					return fmt.Errorf("failed to read from stdin: %v", err)
 				}
 				if (stat.Mode() & os.ModeCharDevice) == 0 {
-					reader := bufio.NewReader(os.Stdin)
-					var inputBuilder strings.Builder
-					for {
-						part, err := reader.ReadString('\n')
-						if err == io.EOF {
-							if len(part) > 0 {
-								inputBuilder.WriteString(part)
-							}
-							break
-						}
-						if err != nil {
-							return fmt.Errorf("failed to read from stdin: %v", err)
-						}
-						inputBuilder.WriteString(part)
+					searchStrings, err = readSearchStrings(os.Stdin)
+					if err != nil {
+						return err
 					}
-					searchStrings = strings.Split(inputBuilder.String(), "\n")
 				} else {
-					return fmt.Errorf("no input provided via stdin")
+					return errNoStdin
 				}
 			}
 			log.Infof("Searching for strings: %s", strings.Join(searchStrings, ", "))

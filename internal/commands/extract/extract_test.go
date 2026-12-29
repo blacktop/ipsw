@@ -430,6 +430,44 @@ func TestExclaveRetainsSavedBundleOnCoreFailure(t *testing.T) {
 	}
 }
 
+func TestExclaveRejectsBundleSymlinkEscape(t *testing.T) {
+	payload, err := asn1.Marshal(img4.IM4P{Tag: "IM4P", Type: "excl", Data: []byte("new")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundles := []zipEntry{
+		{"Firmware/exclavecore_bundle.a.im4p", payload},
+		{"Firmware/exclavecore_bundle.b.im4p", payload},
+	}
+	const name = "exclavecore_bundle.a" // the file of a single bundle, the folder of one of many
+	for _, tt := range []struct {
+		name, target string
+		bundles      []zipEntry
+	}{{"file", name, bundles[:1]}, {"folder", ".", bundles}} {
+		t.Run(tt.name, func(t *testing.T) {
+			outside := t.TempDir()
+			victim := filepath.Join(outside, name)
+			if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c, _ := exclaveTestSource(t, zipArchive(t, append(exclaveTestPlists(), tt.bundles...)), false)
+			defer c.Close()
+			c.Output = t.TempDir()
+			link := filepath.Join(c.Output, name)
+			if err := os.Symlink(filepath.Join(outside, tt.target), link); err != nil {
+				t.Fatal(err)
+			}
+			out, err := Exclave(c)
+			if err == nil || !strings.Contains(err.Error(), link) || len(out) != 0 {
+				t.Errorf("Exclave = %v, %v; want only an error that names %s", out, err, link)
+			}
+			if got, err := os.ReadFile(victim); err != nil || string(got) != "keep" {
+				t.Errorf("file outside the output folder = %q, %v", got, err)
+			}
+		})
+	}
+}
+
 type zipEntry struct {
 	name string
 	data []byte
@@ -457,13 +495,19 @@ func zipArchive(t *testing.T, entries []zipEntry) []byte {
 
 func exclaveTestArchive(t *testing.T, runtime []byte) []byte {
 	t.Helper()
-	return zipArchive(t, []zipEntry{
-		{"BuildManifest.plist", []byte(`<plist version="1.0"><dict><key>ProductVersion</key><string>99.0</string><key>ProductBuildVersion</key><string>99A1</string><key>SupportedProductTypes</key><array><string>iPhone99,1</string></array></dict></plist>`)},
-		{"Restore.plist", []byte(`<plist version="1.0"><dict><key>SupportedProductTypes</key><array><string>iPhone99,1</string></array></dict></plist>`)},
+	return zipArchive(t, append(exclaveTestPlists(), []zipEntry{
 		{"Firmware/exclavecore_bundle.runtime.im4p", runtime},
 		// A large STORE member makes unintended restore downloads measurable.
 		{"Firmware/exclavecore_bundle.restore.im4p", bytes.Repeat([]byte("restore"), 1<<20)},
-	})
+	}...))
+}
+
+// exclaveTestPlists are the archive entries that Exclave needs to read the version.
+func exclaveTestPlists() []zipEntry {
+	return []zipEntry{
+		{"BuildManifest.plist", []byte(`<plist version="1.0"><dict><key>ProductVersion</key><string>99.0</string><key>ProductBuildVersion</key><string>99A1</string><key>SupportedProductTypes</key><array><string>iPhone99,1</string></array></dict></plist>`)},
+		{"Restore.plist", []byte(`<plist version="1.0"><dict><key>SupportedProductTypes</key><array><string>iPhone99,1</string></array></dict></plist>`)},
+	}
 }
 
 type countingZipResponse struct {

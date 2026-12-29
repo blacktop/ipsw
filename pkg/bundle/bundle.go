@@ -2,10 +2,13 @@ package bundle
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/asn1"
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,8 +50,10 @@ func (b Bundle) String() string {
 		b.writeConfig(&s)
 	case 4:
 		s.WriteString("  Ranges:\n")
-		for i, f := range b.TypeHeader.(Type4).Ranges {
-			s.WriteString(fmt.Sprintf("    %3s) %s\n", fmt.Sprintf("%d", i+1), f))
+		if t4, ok := b.TypeHeader.(Type4); ok {
+			for i, f := range t4.Ranges {
+				s.WriteString(fmt.Sprintf("    %3s) %s\n", fmt.Sprintf("%d", i+1), f))
+			}
 		}
 		if len(b.Files) > 0 {
 			b.writeConfig(&s)
@@ -375,101 +380,195 @@ func (md metadata) String() string {
 	}
 }
 
+// metadataValue returns val, the parsed value of key, as the type T that key needs.
+func metadataValue[T any](key string, val any) (T, error) {
+	v, ok := val.(T)
+	if !ok {
+		return v, fmt.Errorf("bundle file info %q has a %T value, expected %T", key, val, v)
+	}
+	return v, nil
+}
+
+// setRange stores the offset or size that part, the end of key, names. It reports
+// whether s has both a name and a size.
+func (s *Segment) setRange(key, part string, val any) (bool, error) {
+	offName, _, isOff := strings.Cut(part, "OFF")
+	sizeName, _, isSize := strings.Cut(part, "SZ")
+	if isOff || isSize {
+		num, err := metadataValue[uint64](key, val)
+		if err != nil {
+			return false, err
+		}
+		if isOff {
+			s.Name, s.Offset = offName, num
+		}
+		if isSize {
+			s.Name, s.Size = cmp.Or(s.Name, sizeName), num
+		}
+	}
+	return s.Name != "" && s.Size != 0, nil
+}
+
+// fileParser collects the metadata of one compartment.
+type fileParser struct {
+	File
+	section   Segment // the section and segment whose size is still to come
+	segment   Segment
+	endpoints map[int]Endpoint
+}
+
+func (p *fileParser) add(md metadata, val any) (err error) {
+	key := string(md.Key.Bytes)
+	if strings.EqualFold(key, "__COMPONENTNAME") {
+		p.Name, err = metadataValue[string](key, val)
+		return err
+	}
+	if strings.EqualFold(key, "__COMPONENTTYPE") {
+		p.Type, err = metadataValue[string](key, val)
+		return err
+	}
+	if _, part, ok := strings.Cut(key, "__MACHO__"); ok {
+		done, err := p.section.setRange(key, part, val)
+		if done {
+			p.Sections = append(p.Sections, Section(p.section))
+			p.section = Segment{}
+		}
+		return err
+	}
+	if _, part, ok := strings.Cut(key, "__MACHO"); ok {
+		done, err := p.segment.setRange(key, part, val)
+		if done {
+			p.Segments = append(p.Segments, p.segment)
+			p.segment = Segment{}
+		}
+		return err
+	}
+	return p.addOther(md, val)
+}
+
+func (p *fileParser) addOther(md metadata, val any) error {
+	key := string(md.Key.Bytes)
+	_, idx, ok := strings.Cut(key, "__ENDPOINT__")
+	if !ok {
+		p.Extra[key] = string(md.Value.Bytes)
+		return nil
+	}
+	i, err := strconv.Atoi(idx)
+	if err != nil {
+		return fmt.Errorf("failed to parse bundle file endpoint index: %v", err)
+	}
+	p.endpoints[i], err = metadataValue[Endpoint](key, val)
+	return err
+}
+
+// parseFile returns the file that the compartment's metadata describes.
+func (c Compartment) parseFile() (File, error) {
+	p := fileParser{
+		File:      File{Extra: make(map[string]any)},
+		endpoints: make(map[int]Endpoint),
+	}
+	for _, md := range c.Metadata {
+		val, err := md.ParseValue()
+		if err != nil {
+			return File{}, fmt.Errorf("failed to parse bundle file info value: %v", err)
+		}
+		if err := p.add(md, val); err != nil {
+			return File{}, err
+		}
+	}
+	sort.Slice(p.Sections, func(i, j int) bool {
+		return p.Sections[i].Offset < p.Sections[j].Offset
+	})
+	sort.Slice(p.Segments, func(i, j int) bool {
+		return p.Segments[i].Offset < p.Segments[j].Offset
+	})
+	for _, idx := range slices.Sorted(maps.Keys(p.endpoints)) {
+		p.Endpoints = append(p.Endpoints, p.endpoints[idx])
+	}
+	return p.File, nil
+}
+
 func (b *Bundle) ParseFiles() error {
-	for _, bf := range b.Config.Compartments {
-		var f File
-		var sec Section
-		var seg Segment
-		entpoints := make(map[int]Endpoint, 0)
-		f.Extra = make(map[string]any)
-		for _, md := range bf.Metadata {
-			val, err := md.ParseValue()
-			if err != nil {
-				return fmt.Errorf("failed to parse bundle file info value: %v", err)
-			}
-			if strings.EqualFold(string(md.Key.Bytes), "__COMPONENTNAME") {
-				f.Name = val.(string)
-			} else if strings.EqualFold(string(md.Key.Bytes), "__COMPONENTTYPE") {
-				f.Type = val.(string)
-			} else if _, secpart, ok := strings.Cut(string(md.Key.Bytes), "__MACHO__"); ok { // SECTION
-				if name, _, ok := strings.Cut(secpart, "OFF"); ok {
-					sec.Name = name
-					sec.Offset = val.(uint64)
-				}
-				if name, _, ok := strings.Cut(secpart, "SZ"); ok {
-					if sec.Name == "" {
-						sec.Name = name
-					}
-					sec.Size = val.(uint64)
-				}
-				if sec.Name != "" && sec.Size != 0 {
-					f.Sections = append(f.Sections, sec)
-					sec = Section{}
-				}
-			} else if _, segpart, ok := strings.Cut(string(md.Key.Bytes), "__MACHO"); ok { // SEGMENT
-				if name, _, ok := strings.Cut(segpart, "OFF"); ok {
-					seg.Name = name
-					seg.Offset = val.(uint64)
-				}
-				if name, _, ok := strings.Cut(segpart, "SZ"); ok {
-					if seg.Name == "" {
-						seg.Name = name
-					}
-					seg.Size = val.(uint64)
-				}
-				if seg.Name != "" && seg.Size != 0 {
-					f.Segments = append(f.Segments, seg)
-					seg = Segment{}
-				}
-			} else if _, idx, ok := strings.Cut(string(md.Key.Bytes), "__ENDPOINT__"); ok { // ENDPOINT
-				if i, err := strconv.Atoi(idx); err == nil {
-					entpoints[i] = val.(Endpoint)
-				} else {
-					return fmt.Errorf("failed to parse bundle file endpoint index: %v", err)
-				}
-			} else {
-				f.Extra[string(md.Key.Bytes)] = string(md.Value.Bytes)
-			}
-		}
-		sort.Slice(f.Sections, func(i, j int) bool {
-			return f.Sections[i].Offset < f.Sections[j].Offset
-		})
-		sort.Slice(f.Segments, func(i, j int) bool {
-			return f.Segments[i].Offset < f.Segments[j].Offset
-		})
-		keys := make([]int, 0, len(entpoints))
-		for k := range entpoints {
-			keys = append(keys, k)
-		}
-		sort.Ints(keys)
-		for _, k := range keys {
-			f.Endpoints = append(f.Endpoints, entpoints[k])
+	for _, c := range b.Config.Compartments {
+		f, err := c.parseFile()
+		if err != nil {
+			return err
 		}
 		b.Files = append(b.Files, f)
 	}
 	return nil
 }
 
+// DumpFiles writes each range of a type 4 bundle to <output>/<range>.bin. A range
+// name that leaves output, directly or through a symlink, is an error.
 func (b *Bundle) DumpFiles(output string) error {
-	if b.Type == 4 {
-		for _, rng := range b.TypeHeader.(Type4).Ranges {
-			if rng.Size > 0 {
-				if _, err := b.r.Seek(int64(rng.Offset), io.SeekStart); err != nil {
-					return fmt.Errorf("failed to seek to bundle config data: %v", err)
-				}
-				data := make([]byte, rng.Size)
-				if _, err := b.r.Read(data); err != nil {
-					return fmt.Errorf("failed to read bundle data: %v", err)
-				}
-				fname := filepath.Join(output, rng.NameString()+".bin")
-				log.WithField("name", fname).Info("Creating")
-				if err := os.WriteFile(fname, data, 0o644); err != nil {
-					return fmt.Errorf("failed to write bundle data to file: %v", err)
-				}
-			}
-		}
-	} else {
+	if b.Type != 4 {
 		return fmt.Errorf("unsupported bundle type: %d", b.Type)
+	}
+	t4, ok := b.TypeHeader.(Type4)
+	if !ok {
+		return fmt.Errorf("type 4 bundle has a %T header", b.TypeHeader)
+	}
+	root, err := os.OpenRoot(filepath.Clean(output))
+	if err != nil {
+		return fmt.Errorf("failed to open output directory: %v", err)
+	}
+	defer root.Close()
+	for _, rng := range t4.Ranges {
+		if rng.Size == 0 {
+			continue
+		}
+		data, err := b.readRange(rng.Offset, rng.Size)
+		if err != nil {
+			return fmt.Errorf("failed to read bundle range %q: %v", rng.NameString(), err)
+		}
+		name := rng.NameString() + ".bin"
+		log.WithField("name", filepath.Join(output, name)).Info("Creating")
+		if err := root.WriteFile(name, data, 0o644); err != nil {
+			return fmt.Errorf("failed to write bundle data to file: %v", err)
+		}
+	}
+	return nil
+}
+
+// readRange returns the size bytes at offset. A range that is not all inside the
+// bundle is an error, found before the bytes are allocated.
+func (b *Bundle) readRange(offset, size uint64) ([]byte, error) {
+	end, err := b.r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get bundle size: %v", err)
+	}
+	if offset > uint64(end) || size > uint64(end)-offset {
+		return nil, fmt.Errorf("%#x bytes at offset %#x exceed the %#x byte bundle", size, offset, end)
+	}
+	if _, err := b.r.Seek(int64(offset), io.SeekStart); err != nil {
+		return nil, fmt.Errorf("failed to seek to offset %#x: %v", offset, err)
+	}
+	data := make([]byte, size)
+	if _, err := io.ReadFull(b.r, data); err != nil {
+		return nil, fmt.Errorf("failed to read %#x bytes at offset %#x: %v", size, offset, err)
+	}
+	return data, nil
+}
+
+// parseType3Config parses the footer, which starts FooterOffset bytes before the end.
+func (b *Bundle) parseType3Config(t3 Type3) error {
+	end, err := b.r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return fmt.Errorf("failed to get bundle size: %v", err)
+	}
+	if t3.FooterOffset > uint64(end) {
+		return fmt.Errorf("type 3 bundle footer offset %#x exceeds the %#x byte bundle", t3.FooterOffset, end)
+	}
+	fdata, err := b.readRange(uint64(end)-t3.FooterOffset, t3.FooterSz)
+	if err != nil {
+		return fmt.Errorf("failed to read bundle config data: %v", err)
+	}
+	if _, err := asn1.Unmarshal(fdata, &b.Config); err != nil {
+		return fmt.Errorf("failed to ASN.1 parse bundle config: %v", err)
+	}
+	if err := b.ParseFiles(); err != nil {
+		return fmt.Errorf("failed to parse bundle files: %v", err)
 	}
 	return nil
 }
@@ -490,13 +589,11 @@ func (b *Bundle) parseType4Config(t4 Type4) error {
 		return fmt.Errorf("type 4 bundle config size exceeds padded allocation: config_sz=0x%x config_pad=0x%x", t4.ConfigSz, t4.ConfigPad)
 	}
 
-	configOffset := urst.Offset + t4.ConfigOff
-	if _, err := b.r.Seek(int64(configOffset), io.SeekStart); err != nil {
-		return fmt.Errorf("failed to seek to type 4 bundle config data: %v", err)
+	if urst.Offset > math.MaxUint64-t4.ConfigOff {
+		return fmt.Errorf("type 4 bundle config offset overflows: urst_off=%#x config_off=%#x", urst.Offset, t4.ConfigOff)
 	}
-
-	fdata := make([]byte, t4.ConfigSz)
-	if _, err := io.ReadFull(b.r, fdata); err != nil {
+	fdata, err := b.readRange(urst.Offset+t4.ConfigOff, t4.ConfigSz)
+	if err != nil {
 		return fmt.Errorf("failed to read type 4 bundle config data: %v", err)
 	}
 	if fdata[0] != 0x30 {
@@ -557,22 +654,8 @@ func Parse(r io.ReadSeeker) (*Bundle, error) {
 			return nil, fmt.Errorf("failed to read bundle type 3: %v", err)
 		}
 		bn.TypeHeader = t3
-		// parse footer/config
-		if _, err := r.Seek(-int64(t3.FooterOffset), io.SeekEnd); err != nil {
-			return nil, fmt.Errorf("failed to seek to bundle config data: %v", err)
-		}
-
-		fdata := make([]byte, t3.FooterSz)
-		if _, err := r.Read(fdata); err != nil {
-			return nil, fmt.Errorf("failed to read bundle data: %v", err)
-		}
-
-		if _, err := asn1.Unmarshal(fdata, &bn.Config); err != nil {
-			return nil, fmt.Errorf("failed to ASN.1 parse bundle config: %v", err)
-		}
-
-		if err := bn.ParseFiles(); err != nil {
-			return nil, fmt.Errorf("failed to parse bundle files: %v", err)
+		if err := bn.parseType3Config(t3); err != nil {
+			return nil, err
 		}
 	case 4: // range-table bundle, including the new ExclaveCore layout
 		var t4 Type4

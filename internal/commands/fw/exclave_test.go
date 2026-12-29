@@ -5,6 +5,7 @@ import (
 	"encoding/asn1"
 	"encoding/binary"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -43,6 +44,8 @@ const (
 	testPayload = 0x4000
 	testSecOff  = testPayload + 0x100
 	testAssetAt = testPayload + 0x200
+
+	testSegOffset = 32 + 40 // the segment's file offset, after the Mach-O header
 )
 
 func rawBytes(b []byte) asn1.RawValue {
@@ -195,18 +198,44 @@ func TestExtractExclaveCoresRejectsOversizedSection(t *testing.T) {
 	}
 }
 
-func TestExtractExclaveCoresKeepsAssetOnFailedRetry(t *testing.T) {
-	out := t.TempDir()
-	data := testBundle(t, "brkr", testKernel, testCore{"APP", "hello.app"})
-	if _, err := ExtractExclaveCores(data, out); err != nil {
-		t.Fatal(err)
-	}
-	_, err := ExtractExclaveCores(data[:testAssetAt+2], out)
-	if err == nil || !strings.Contains(err.Error(), "exceed the") {
-		t.Fatalf("error = %v, want a bounds error", err)
-	}
-	asset, err := os.ReadFile(filepath.Join(out, "APP", "hello.app.brkr"))
-	if err != nil || string(asset) != "attr" {
-		t.Fatalf("asset after failed retry = %q, %v; want %q", asset, err, "attr")
+func TestExtractExclaveCoresKeepsFilesOnFailedRetry(t *testing.T) {
+	for _, tt := range []struct {
+		name, file, wantErr string
+		damage              func(data []byte) []byte
+	}{
+		{"truncated core", "SYSTEM/kernel", "exceed the",
+			func(data []byte) []byte { return data[:testSecOff+2] }},
+		{"malformed core header", "SYSTEM/kernel", "failed to parse MachO",
+			func(data []byte) []byte { clear(data[testPayload : testPayload+4]); return data }},
+		{"unwritable segment offset", "SYSTEM/kernel", "failed to write data",
+			func(data []byte) []byte {
+				binary.LittleEndian.PutUint64(data[testPayload+testSegOffset:], math.MaxInt64)
+				return data
+			}},
+		{"truncated asset", "APP/hello.app.brkr", "exceed the",
+			func(data []byte) []byte { return data[:testAssetAt+2] }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out := t.TempDir()
+			data := testBundle(t, "brkr", testKernel, testCore{"APP", "hello.app"})
+			if _, err := ExtractExclaveCores(data, out); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(out, tt.file)
+			want, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = ExtractExclaveCores(tt.damage(data), out)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error = %v, want %q", err, tt.wantErr)
+			}
+			if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("%s after failed retry = %q, %v; want %q", tt.file, got, err, want)
+			}
+			if left, err := filepath.Glob(filepath.Join(out, "*", ".*")); err != nil || left != nil {
+				t.Errorf("temporary files after failed retry: %v, %v", left, err)
+			}
+		})
 	}
 }

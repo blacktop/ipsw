@@ -9,6 +9,7 @@ import (
 
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/types"
+	"github.com/blacktop/ipsw/internal/atomicfile"
 	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/bundle"
 )
@@ -107,15 +108,25 @@ func (x *coreExtractor) assets(idx int) (string, []bundle.Asset) {
 	return string(entry.Name.Bytes), assets
 }
 
-// extract writes one core and, for all but the first, its assets.
+// coreWrite is data to write to a file at the offset at.
+type coreWrite struct {
+	at   uint64
+	data []byte
+}
+
+// extract writes one core and, for all but the first, its assets. The contents of
+// a file are read and checked before create replaces the file of an earlier run.
 func (x *coreExtractor) extract(idx int, bf bundle.File) error {
+	name := filepath.Join(bf.Type, bf.Name)
+	writes, err := x.coreWrites(filepath.Join(x.output, name), idx, bf)
+	if err != nil {
+		return err
+	}
 	if err := x.root.MkdirAll(bf.Type, 0o750); err != nil {
 		dir := filepath.Join(x.output, bf.Type)
 		return fmt.Errorf("failed to create directory %s: %v", dir, err)
 	}
-	name := filepath.Join(bf.Type, bf.Name)
-	err := x.create(name, func(of *os.File) error { return x.writeCore(of, idx, bf) })
-	if err != nil {
+	if err := x.create(name, writes...); err != nil {
 		return err
 	}
 	assetName, assets := x.assets(idx)
@@ -123,72 +134,71 @@ func (x *coreExtractor) extract(idx int, bf bundle.File) error {
 		// TODO: parse 'brkr_artifact' which is a map[string]any or a plist essentially
 		assetFile := name + "." + assetName
 		fname := filepath.Join(x.output, assetFile)
-		// Read before create, which would truncate the file of an earlier run.
 		data, err := x.read(fname, uint64(asset.Offset), uint64(asset.Size))
 		if err != nil {
 			return err
 		}
-		err = x.create(assetFile, func(of *os.File) error {
-			if _, err := of.Write(data); err != nil {
-				return fmt.Errorf("failed to write data to file %s: %v", fname, err)
-			}
-			return nil
-		})
-		if err != nil {
+		if err := x.create(assetFile, coreWrite{data: data}); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// create creates or truncates name, a path relative to the output directory,
-// lets write fill it and records it as an output file.
-func (x *coreExtractor) create(name string, write func(*os.File) error) error {
+// create creates or replaces name, a path relative to the output directory, once
+// all writes are done and records it as an output file. A failed write keeps the
+// file of an earlier run.
+func (x *coreExtractor) create(name string, writes ...coreWrite) error {
 	fname := filepath.Join(x.output, name)
-	of, err := x.root.Create(name)
-	if err != nil {
+	// PublishRoot replaces a symlink. One that leaves the output directory is an error.
+	if _, err := x.root.Stat(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("failed to create file %s: %v", fname, err)
 	}
-	defer of.Close()
-	if err := write(of); err != nil {
-		return err
-	}
-	if err := of.Close(); err != nil {
+	err := atomicfile.PublishRoot(x.root, name, 0o666, func(of *os.File) error {
+		for _, w := range writes {
+			if _, err := of.WriteAt(w.data, int64(w.at)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return fmt.Errorf("failed to write data to file %s: %v", fname, err)
 	}
 	x.outfiles = append(x.outfiles, fname)
 	return nil
 }
 
-func (x *coreExtractor) writeCore(of *os.File, idx int, bf bundle.File) error {
-	header, err := x.header(of.Name(), idx, bf)
+// coreWrites returns the checked contents of core idx, which go into fname.
+func (x *coreExtractor) coreWrites(fname string, idx int, bf bundle.File) ([]coreWrite, error) {
+	header, err := x.header(fname, idx, bf)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	m, err := macho.NewFile(bytes.NewReader(header), macho.FileConfig{
 		LoadIncluding: []types.LoadCmd{types.LC_SEGMENT_64},
 	})
 	if err != nil {
-		return fmt.Errorf("failed to parse MachO file: %v", err)
+		return nil, fmt.Errorf("failed to parse MachO file: %v", err)
 	}
 	defer m.Close()
 
+	var writes []coreWrite
 	if idx == 0 { // no section holds the MACHOHEADERLC of SYSTEM/kernel
-		if _, err := of.Write(header); err != nil {
-			return fmt.Errorf("failed to write data to file %s: %v", of.Name(), err)
-		}
+		writes = append(writes, coreWrite{data: header})
 	}
-	// write data to correct offsets
 	for _, sec := range bf.Sections {
 		seg := m.Segment("__" + sec.Name)
 		if seg == nil { // lookup segment in MachO header
-			return fmt.Errorf("failed to find segment %s for %s", sec.Name, of.Name())
+			return nil, fmt.Errorf("failed to find segment %s for %s", sec.Name, fname)
 		}
-		if err := x.copyTo(of, seg.Offset, x.sectionOffset(idx, sec, seg), sec.Size); err != nil {
-			return err
+		data, err := x.read(fname, x.sectionOffset(idx, sec, seg), sec.Size)
+		if err != nil {
+			return nil, err
 		}
+		writes = append(writes, coreWrite{at: seg.Offset, data: data})
 	}
-	return nil
+	return writes, nil
 }
 
 // header returns the bytes that start with a core's Mach-O header: the first
@@ -218,18 +228,6 @@ func (x *coreExtractor) sectionOffset(idx int, sec bundle.Section, seg *macho.Se
 		return uint64(x.bn.Config.Assets[0].Offset) + seg.Offset
 	}
 	return sec.Offset
-}
-
-// copyTo writes the size bytes of the bundle at offset to of, at the offset at.
-func (x *coreExtractor) copyTo(of *os.File, at, offset, size uint64) error {
-	data, err := x.read(of.Name(), offset, size)
-	if err != nil {
-		return err
-	}
-	if _, err := of.WriteAt(data, int64(at)); err != nil {
-		return fmt.Errorf("failed to write data to file %s: %v", of.Name(), err)
-	}
-	return nil
 }
 
 // read returns the size bytes of the bundle at offset that go into fname.

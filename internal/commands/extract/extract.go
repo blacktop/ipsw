@@ -1114,6 +1114,24 @@ func selectExclaveBundles(files []*zip.File, prompt bool) ([]string, error) {
 	return bundles, nil
 }
 
+// saveExclaveBundle writes data to name, a file in outDir or in a folder below it,
+// and returns its path. A name that leaves outDir, also by a symlink, is an error.
+func saveExclaveBundle(outDir, name string, data []byte) (_ string, err error) {
+	root, err := utils.OpenFolder(outDir, 0o750)
+	if err != nil {
+		return "", fmt.Errorf("failed to open output directory '%s': %w", outDir, err)
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
+	excFile := filepath.Join(outDir, name)
+	if err := root.MkdirAll(filepath.Dir(name), 0o750); err != nil {
+		return "", fmt.Errorf("failed to create output directory for '%s': %w", excFile, err)
+	}
+	if err := root.WriteFile(name, data, 0o644); err != nil {
+		return "", fmt.Errorf("failed to write '%s': %w", excFile, err)
+	}
+	return excFile, nil
+}
+
 func Exclave(c *Config) (outfiles []string, retErr error) {
 	var files []*zip.File
 	if c.IPSW != "" {
@@ -1170,18 +1188,18 @@ func Exclave(c *Config) (outfiles []string, retErr error) {
 			continue
 		}
 		baseName := strings.TrimSuffix(filepath.Base(f), filepath.Ext(f))
-		folder := outDir
+		if err := utils.ValidatePathComponent(baseName); err != nil {
+			return outfiles, fmt.Errorf("unsafe exclave bundle name: %w", err)
+		}
+		folder, name := outDir, baseName
 		if len(bundles) > 1 {
 			// bundles contain identically named files (e.g. SYSTEM/kernel); keep them separate
-			folder = filepath.Join(folder, baseName)
+			folder = filepath.Join(outDir, baseName)
+			name = filepath.Join(baseName, baseName)
 		}
-		if err := os.MkdirAll(folder, 0o750); err != nil {
-			return outfiles, fmt.Errorf("failed to create output directory '%s': %v", folder, err)
-		}
-		// save BUND file
-		excFile := filepath.Join(folder, baseName)
-		if err := os.WriteFile(excFile, excData, 0o644); err != nil {
-			return outfiles, fmt.Errorf("failed to write '%s': %v", excFile, err)
+		excFile, err := saveExclaveBundle(outDir, name, excData)
+		if err != nil {
+			return outfiles, err
 		}
 		outfiles = append(outfiles, excFile)
 		cores, err := fwcmd.ExtractExclaveCores(excData, folder)

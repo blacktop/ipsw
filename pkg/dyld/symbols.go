@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -303,22 +304,72 @@ func (f *File) ParsePublicSymbols(dump bool) error {
 	return nil
 }
 
-// FindPublicSymForAddress returns the public symbol at a given address
+// FindPublicSymForAddress returns the public symbol at a given address. If no image
+// has it parsed, the image that contains the address is parsed.
 func (f *File) FindPublicSymForAddress(addr uint64) (*Symbol, error) {
+	f.symParseMu.Lock()
+	defer f.symParseMu.Unlock()
 	for _, image := range f.Images {
-		for _, sym := range image.PublicSymbols {
-			if sym.Address == addr {
-				return sym, nil
-			}
+		if sym := image.publicSymbolAt(addr); sym != nil {
+			return sym, nil
 		}
 	}
+	image, err := f.GetImageContainingVMAddr(addr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find public symbol for address %#x: %w", addr, err)
+	}
+	if err := image.ParsePublicSymbols(false); err != nil {
+		return nil, fmt.Errorf("failed to parse public symbols of %s: %w", image.Name, err)
+	}
+	if sym := image.publicSymbolAt(addr); sym != nil {
+		return sym, nil
+	}
 	return nil, fmt.Errorf("failed to find public symbol for address %#x in shared cache", addr)
+}
+
+// inImage returns a copy of s, which other lookups return too, with its Image set.
+func (s Symbol) inImage(i *CacheImage) *Symbol {
+	s.Image = i.Name
+	return &s
+}
+
+// publicSymbolAt returns the parsed public symbol at addr, or nil if there is none.
+func (i *CacheImage) publicSymbolAt(addr uint64) *Symbol {
+	for _, sym := range i.PublicSymbols {
+		if sym.Address == addr {
+			return sym.inImage(i)
+		}
+	}
+	return nil
+}
+
+// findDefinedPublicSymbol returns the public symbol matching name that has an address.
+// An image that only imports name lists it at address 0, and an indirect symtab entry,
+// which can precede the export of the same name, has a string table offset instead.
+func (i *CacheImage) findDefinedPublicSymbol(name string) *Symbol {
+	defer i.lockSymbols()()
+	if err := i.ParsePublicSymbols(false); err != nil {
+		return nil
+	}
+	first := sort.Search(len(i.PublicSymbols), func(n int) bool {
+		return i.PublicSymbols[n].Name >= name
+	})
+	for _, sym := range i.PublicSymbols[first:] {
+		if sym.Name != name {
+			break
+		}
+		indirect := sym.Kind == SYMTAB && slices.Contains(strings.Split(sym.Type, "|"), "indirect")
+		if sym.Address != 0 && !indirect {
+			return sym.inImage(i)
+		}
+	}
+	return nil
 }
 
 // FindPublicSymbol returns the public symbol for a given name
 func (f *File) FindPublicSymbol(name string) (*Symbol, error) {
 	for _, image := range f.Images {
-		if sym, err := image.GetPublicSymbol(name); err == nil {
+		if sym := image.findDefinedPublicSymbol(name); sym != nil {
 			return sym, nil
 		}
 	}
@@ -367,11 +418,8 @@ func (f *File) GetSymbol(name string) (*Symbol, error) {
 		if sym, err := image.findLocalSymbol(name); sym != nil || err != nil {
 			return sym, err
 		}
-		// An image that only imports name lists it at address 0.
-		if sym, err := image.GetPublicSymbol(name); err == nil && sym.Address > 0 {
-			found := *sym // other lookups return the same sym
-			found.Image = image.Name
-			return &found, nil
+		if sym := image.findDefinedPublicSymbol(name); sym != nil {
+			return sym, nil
 		}
 	}
 

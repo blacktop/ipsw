@@ -300,7 +300,7 @@ func TestCStringReaders(t *testing.T) {
 	}
 }
 
-func TestFileGetSymbolSearchesEveryImage(t *testing.T) {
+func TestFileSymbolLookupsSearchEveryImage(t *testing.T) {
 	parsed := func(name string, symbols ...*Symbol) *CacheImage {
 		image := &CacheImage{Name: name, PublicSymbols: symbols}
 		image.Analysis.State.SetPrivates(true)
@@ -308,25 +308,66 @@ func TestFileGetSymbolSearchesEveryImage(t *testing.T) {
 		return image
 	}
 	shared := &Symbol{Name: "_foo", Address: 0x1000}
+	indirect := func(name string) *Symbol { // its address is a string table offset
+		kind := types.N_INDR | types.N_EXT
+		return &Symbol{Name: name, Address: 42, Kind: SYMTAB, Type: kind.String("")}
+	}
 	f := &File{Images: cacheImages{
 		parsed("/usr/lib/libA.dylib"),
 		parsed("/usr/lib/libImporter.dylib", &Symbol{Name: "_bar"}, &Symbol{Name: "_foo"}),
+		parsed("/usr/lib/libAlias.dylib", indirect("_alias"),
+			&Symbol{Name: "_alias", Address: 0x2000, Kind: EXPORT}, indirect("_foo")),
 		parsed("/usr/lib/libB.dylib", shared),
 	}}
 
-	sym, err := f.GetSymbol("_foo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sym == nil || sym.Address != 0x1000 || sym.Image != "/usr/lib/libB.dylib" {
-		t.Fatalf("GetSymbol(_foo) = %+v, want the export of libB", sym)
-	}
-	if shared.Image != "" {
-		t.Errorf("GetSymbol changed the image's own symbol: %+v", shared)
-	}
-	for _, name := range []string{"_missing", "_bar"} { // _bar is only imported
-		if sym, err := f.GetSymbol(name); err == nil {
-			t.Errorf("GetSymbol(%s) = %+v, want an error", name, sym)
+	for lookup, get := range map[string]func(string) (*Symbol, error){
+		"GetSymbol": f.GetSymbol, "FindPublicSymbol": f.FindPublicSymbol,
+	} {
+		sym, err := get("_foo")
+		if err != nil {
+			t.Fatal(err)
 		}
+		if sym == nil || sym.Address != 0x1000 || sym.Image != "/usr/lib/libB.dylib" {
+			t.Fatalf("%s(_foo) = %+v, want the export of libB", lookup, sym)
+		}
+		if shared.Image != "" {
+			t.Errorf("%s changed the image's own symbol: %+v", lookup, shared)
+		}
+		if sym, err := get("_alias"); err != nil || sym.Address != 0x2000 {
+			t.Errorf("%s(_alias) = %+v, %v; want the export", lookup, sym, err)
+		}
+		for _, name := range []string{"_missing", "_bar"} { // _bar is only imported
+			if sym, err := get(name); err == nil {
+				t.Errorf("%s(%s) = %+v, want an error", lookup, name, sym)
+			}
+		}
+	}
+}
+
+func TestFindPublicSymForAddressParsesReleasedImage(t *testing.T) {
+	f := a2sFixture(t, false)
+	buildA2S(t, f)
+	requireReleased(t, f)
+
+	sym, err := f.FindPublicSymForAddress(a2sTargetAddr)
+	if err != nil || sym.Name != "_real" || sym.Image != f.Images[1].Name {
+		t.Fatalf("symbol = %+v, %v; want _real of %s", sym, err, f.Images[1].Name)
+	}
+	if f.Images[0].PublicSymbols != nil {
+		t.Error("parsed an image that does not contain the address")
+	}
+	for _, addr := range []uint64{a2sTargetAddr + 1, 1} { // unnamed, in no image
+		if sym, err := f.FindPublicSymForAddress(addr); err == nil {
+			t.Errorf("symbol at %#x = %+v, want an error", addr, sym)
+		}
+	}
+}
+
+func TestFindPublicSymForAddressUsesParsedSymbols(t *testing.T) {
+	f := &File{Images: cacheImages{{
+		Name: "/usr/lib/libA.dylib", PublicSymbols: []*Symbol{{Name: "_foo", Address: 0x1000}},
+	}}}
+	if sym, err := f.FindPublicSymForAddress(0x1000); err != nil || sym.Name != "_foo" {
+		t.Fatalf("symbol = %+v, %v; want _foo", sym, err)
 	}
 }
