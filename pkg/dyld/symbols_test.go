@@ -275,8 +275,8 @@ func TestCStringReaders(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			f := fileReading(data)
 			f.r[f.UUID] = r
-			f.Mappings = map[types.UUID]cacheMappings{f.UUID: {{CacheMappingInfo: CacheMappingInfo{
-				Address: 0x1000, Size: uint64(len(data))}}}}
+			f.Mappings = map[types.UUID]cacheMappings{f.UUID: {{
+				Address: 0x1000, Size: uint64(len(data))}}}
 			for _, tt := range []struct {
 				off     uint64
 				want    string

@@ -112,7 +112,7 @@ func TestParseFilesRejectsMistypedMetadata(t *testing.T) {
 }
 
 func TestType4WithoutHeader(t *testing.T) {
-	b := Bundle{Header: Header{Type: 4}}
+	b := Bundle{Type: 4}
 	if got := b.String(); !strings.Contains(got, "Type: 4") {
 		t.Errorf("String() = %q", got)
 	}
@@ -140,7 +140,7 @@ func TestDumpFilesStaysInOutputAndBundle(t *testing.T) {
 		rng := typ4Range{Offset: 1, Size: tt.size}
 		copy(rng.Name[:], tt.name)
 		slices.Reverse(rng.Name[:])
-		b := Bundle{Header: Header{Type: 4}, r: strings.NewReader("-data")}
+		b := Bundle{Type: 4, r: strings.NewReader("-data")}
 		b.TypeHeader = Type4{Ranges: [0xD]typ4Range{rng}}
 
 		err := b.DumpFiles(out)

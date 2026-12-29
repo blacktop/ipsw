@@ -1223,8 +1223,8 @@ func (c *patchCache) file(infoAddr uint64, dyld4 bool) *File {
 	f := fileReading(c.data)
 	f.IsDyld4 = dyld4
 	f.Headers = map[mtypes.UUID]CacheHeader{f.UUID: {PatchInfoAddr: infoAddr}}
-	f.Mappings = map[mtypes.UUID]cacheMappings{f.UUID: {{CacheMappingInfo: CacheMappingInfo{
-		Address: 0x1000, Size: uint64(len(c.data))}}}}
+	f.Mappings = map[mtypes.UUID]cacheMappings{f.UUID: {{
+		Address: 0x1000, Size: uint64(len(c.data))}}}
 	f.Images = cacheImages{{Name: "a"}, {Name: "b"}}
 	return f
 }
@@ -1294,11 +1294,10 @@ func TestParsePatchInfoClientExports(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := &patchCache{t: t}
-			info := CachePatchInfoV3{CachePatchInfoV2: CachePatchInfoV2{
+			info := CachePatchInfoV3{
 				TableVersion: tt.version, TableArrayCount: 1, ImageExportsArrayCount: 1,
 				ClientsArrayCount: 1, ClientExportsArrayCount: 2, LocationArrayCount: 1,
-				ExportNamesSize: 5,
-			}, GotClientsArrayCount: 1, GotClientExportsArrayCount: 1, GotLocationArrayCount: 1}
+				ExportNamesSize: 5, GotClientsArrayCount: 1, GotClientExportsArrayCount: 1, GotLocationArrayCount: 1}
 			info.TableArrayAddr = c.put([]CacheImagePatchesV2{{ClientsCount: 1}})
 			info.ImageExportsArrayAddr = c.put([]CacheImageExportV2{{DylibOffsetOfImpl: 7}})
 			info.ClientsArrayAddr = c.put(
@@ -1353,8 +1352,8 @@ func TestSlideV1DumpsEachEntryBitmap(t *testing.T) {
 	entries[0].bits[0], entries[0].bits[1] = 0x12, 0x34
 	entries[1].bits[0], entries[1].bits[1] = 0xab, 0xcd
 	w := &slideWalk{
-		slideOptions: slideOptions{dump: true},
-		mapping:      &CacheMappingWithSlideInfo{},
+		dump:    true,
+		mapping: &CacheMappingWithSlideInfo{},
 	}
 	cached := &cachedSlideInfo{entries: entries, starts: []uint16{1, 0, 1}}
 
@@ -1377,7 +1376,7 @@ func TestSlideV1DumpsEachEntryBitmap(t *testing.T) {
 	}
 
 	var rows []string
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		if _, bitmap, ok := strings.Cut(line, "] "); ok {
 			rows = append(rows, bitmap)
 		}

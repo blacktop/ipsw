@@ -464,7 +464,7 @@ func (p *fileParser) addOther(md metadata, val any) error {
 // parseFile returns the file that the compartment's metadata describes.
 func (c Compartment) parseFile() (File, error) {
 	p := fileParser{
-		File:      File{Extra: make(map[string]any)},
+		Extra:     make(map[string]any),
 		endpoints: make(map[int]Endpoint),
 	}
 	for _, md := range c.Metadata {

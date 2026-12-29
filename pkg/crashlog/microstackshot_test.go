@@ -2,12 +2,13 @@ package crashlog
 
 import (
 	"errors"
-	"github.com/blacktop/ipsw/pkg/dyld"
 	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/blacktop/ipsw/pkg/dyld"
 )
 
 // microstackshotSample is a trimmed but structurally faithful SymptomsIO (145)

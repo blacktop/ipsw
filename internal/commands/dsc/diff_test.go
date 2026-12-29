@@ -92,7 +92,7 @@ func TestDiffReadsLibObjCBeforeWorkers(t *testing.T) {
 // whose table entry and name are stored in a section of the image.
 func localCache(t *testing.T, name string) *dyld.File {
 	t.Helper()
-	nlist := types.Nlist64{Nlist: types.Nlist{Type: types.N_SECT}, Value: imageBase(0)}
+	nlist := types.Nlist64{Type: types.N_SECT, Value: imageBase(0)}
 	data := make([]byte, binary.Size(nlist))
 	encode(t, data, nlist)
 	f := newTestCache(t, testImage{name: "/lib/local", sections: []testSection{

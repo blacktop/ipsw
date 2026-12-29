@@ -505,7 +505,7 @@ func TestDiffFirmwaresReportsFirstError(t *testing.T) {
 func TestDiffIm4pRecoversPanic(t *testing.T) {
 	memory := semaphore.NewWeighted(im4pMemory)
 	// It has no archive to read, and its size is more than all of the memory.
-	member := &zip.File{FileHeader: zip.FileHeader{UncompressedSize64: 1 << 40}}
+	member := &zip.File{UncompressedSize64: 1 << 40}
 	pair := search.Im4pPair{Name: "fake.im4p", New: member}
 	if _, err := diffIm4p(pair, firmwareConfig, memory); err == nil ||
 		!strings.Contains(err.Error(), "fake.im4p") {
@@ -518,7 +518,7 @@ func TestDiffIm4pRecoversPanic(t *testing.T) {
 
 func TestIm4pMemoryNeed(t *testing.T) {
 	member := func(size uint64) *zip.File {
-		return &zip.File{FileHeader: zip.FileHeader{UncompressedSize64: size}}
+		return &zip.File{UncompressedSize64: size}
 	}
 	for _, tt := range []struct {
 		pair search.Im4pPair
