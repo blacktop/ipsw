@@ -25,6 +25,7 @@ package idev
 
 import (
 	"archive/zip"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -111,42 +112,8 @@ var ddiCmd = &cobra.Command{
 				defer os.RemoveAll(tmpdir)
 
 				log.Infof("Extracting %s to %s", viper.GetString("idev.img.ddi.source"), tmpdir)
-				zipReader, err := zip.OpenReader(viper.GetString("idev.img.ddi.source"))
-				if err != nil {
-					return fmt.Errorf("failed to open zip file: %v", err)
-				}
-				defer zipReader.Close()
-
-				for _, file := range zipReader.File {
-					filePath := filepath.Join(tmpdir, file.Name)
-					// Create directory tree
-					if file.FileInfo().IsDir() {
-						if err := os.MkdirAll(filePath, os.ModePerm); err != nil {
-							return fmt.Errorf("failed to create directory: %v", err)
-						}
-						continue
-					}
-					// Create parent directory if needed
-					if err := os.MkdirAll(filepath.Dir(filePath), os.ModePerm); err != nil {
-						return fmt.Errorf("failed to create parent directory: %v", err)
-					}
-					// Extract file
-					srcFile, err := file.Open()
-					if err != nil {
-						return fmt.Errorf("failed to open file in zip: %v", err)
-					}
-					dstFile, err := os.Create(filePath)
-					if err != nil {
-						srcFile.Close()
-						return fmt.Errorf("failed to create destination file: %v", err)
-					}
-					if _, err := io.Copy(dstFile, srcFile); err != nil {
-						srcFile.Close()
-						dstFile.Close()
-						return fmt.Errorf("failed to copy file contents: %v", err)
-					}
-					srcFile.Close()
-					dstFile.Close()
+				if err := extractDDIZip(viper.GetString("idev.img.ddi.source"), tmpdir); err != nil {
+					return err
 				}
 				// Update source to use the extracted path
 				viper.Set("idev.img.ddi.source", tmpdir)
@@ -174,4 +141,93 @@ var ddiCmd = &cobra.Command{
 
 		return nil
 	},
+}
+
+func extractDDIZip(src, dest string) (err error) {
+	absDest, err := filepath.Abs(dest)
+	if err != nil {
+		return fmt.Errorf("failed to resolve destination directory: %w", err)
+	}
+	zipReader, err := zip.OpenReader(src)
+	if err != nil {
+		return fmt.Errorf("failed to open zip file: %w", err)
+	}
+	defer func() { err = errors.Join(err, zipReader.Close()) }()
+
+	root, err := os.OpenRoot(absDest)
+	if err != nil {
+		return fmt.Errorf("failed to open destination directory: %w", err)
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
+
+	for _, file := range zipReader.File {
+		if err := extractDDIZipEntry(root, absDest, file); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ddiZipRelPath(absDest, name string) (string, error) {
+	if filepath.IsAbs(name) {
+		return "", fmt.Errorf("zip entry %q must be relative", name)
+	}
+	target, err := utils.SanitizeArchivePath(absDest, name)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absDest, target)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve zip entry %q: %w", name, err)
+	}
+	return rel, nil
+}
+
+func extractDDIZipEntry(root *os.Root, absDest string, file *zip.File) error {
+	rel, err := ddiZipRelPath(absDest, file.Name)
+	if err != nil {
+		return err
+	}
+	if file.FileInfo().IsDir() {
+		if rel == "." {
+			return nil
+		}
+		if err := root.MkdirAll(rel, 0o755); err != nil {
+			return fmt.Errorf("failed to create directory: %w", err)
+		}
+		return nil
+	}
+	if rel == "." {
+		return fmt.Errorf("zip entry %q resolves to destination root", file.Name)
+	}
+	if !file.Mode().IsRegular() {
+		return fmt.Errorf("unsupported zip entry %q (%s)", file.Name, file.Mode().Type())
+	}
+	return copyDDIZipFile(root, rel, file)
+}
+
+func copyDDIZipFile(root *os.Root, rel string, file *zip.File) error {
+	if parent := filepath.Dir(rel); parent != "." {
+		if err := root.MkdirAll(parent, 0o755); err != nil {
+			return fmt.Errorf("failed to create parent directory: %w", err)
+		}
+	}
+	srcFile, err := file.Open()
+	if err != nil {
+		return fmt.Errorf("failed to open file in zip: %w", err)
+	}
+	dstFile, err := root.Create(rel)
+	if err != nil {
+		_ = srcFile.Close()
+		return fmt.Errorf("failed to create destination file: %w", err)
+	}
+	_, copyErr := io.Copy(dstFile, srcFile)
+	closeErr := errors.Join(dstFile.Close(), srcFile.Close())
+	if copyErr != nil {
+		return fmt.Errorf("failed to copy file contents: %w", errors.Join(copyErr, closeErr))
+	}
+	if closeErr != nil {
+		return fmt.Errorf("failed to finalize extracted file: %w", closeErr)
+	}
+	return nil
 }
