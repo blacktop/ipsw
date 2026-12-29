@@ -304,25 +304,29 @@ func (f *File) ParsePublicSymbols(dump bool) error {
 	return nil
 }
 
-// FindPublicSymForAddress returns the public symbol at a given address. If no image
-// has it parsed, the image that contains the address is parsed.
+// FindPublicSymForAddress returns the public symbol at a given address, checking
+// the image that contains the address first (and parsing it if needed) before
+// falling back to already-parsed symbols in other images.
 func (f *File) FindPublicSymForAddress(addr uint64) (*Symbol, error) {
 	f.symParseMu.Lock()
 	defer f.symParseMu.Unlock()
+	if len(f.Mappings) > 0 {
+		if image, err := f.GetImageContainingVMAddr(addr); err == nil {
+			if sym := image.publicSymbolAt(addr); sym != nil {
+				return sym, nil
+			}
+			if err := image.ParsePublicSymbols(false); err != nil {
+				return nil, fmt.Errorf("failed to parse public symbols of %s: %w", image.Name, err)
+			}
+			if sym := image.publicSymbolAt(addr); sym != nil {
+				return sym, nil
+			}
+		}
+	}
 	for _, image := range f.Images {
 		if sym := image.publicSymbolAt(addr); sym != nil {
 			return sym, nil
 		}
-	}
-	image, err := f.GetImageContainingVMAddr(addr)
-	if err != nil {
-		return nil, fmt.Errorf("failed to find public symbol for address %#x: %w", addr, err)
-	}
-	if err := image.ParsePublicSymbols(false); err != nil {
-		return nil, fmt.Errorf("failed to parse public symbols of %s: %w", image.Name, err)
-	}
-	if sym := image.publicSymbolAt(addr); sym != nil {
-		return sym, nil
 	}
 	return nil, fmt.Errorf("failed to find public symbol for address %#x in shared cache", addr)
 }
@@ -333,10 +337,14 @@ func (s Symbol) inImage(i *CacheImage) *Symbol {
 	return &s
 }
 
+func (s *Symbol) isIndirect() bool {
+	return s.Kind == SYMTAB && slices.Contains(strings.Split(s.Type, "|"), "indirect")
+}
+
 // publicSymbolAt returns the parsed public symbol at addr, or nil if there is none.
 func (i *CacheImage) publicSymbolAt(addr uint64) *Symbol {
 	for _, sym := range i.PublicSymbols {
-		if sym.Address == addr {
+		if sym.Address == addr && !sym.isIndirect() {
 			return sym.inImage(i)
 		}
 	}
@@ -358,8 +366,7 @@ func (i *CacheImage) findDefinedPublicSymbol(name string) *Symbol {
 		if sym.Name != name {
 			break
 		}
-		indirect := sym.Kind == SYMTAB && slices.Contains(strings.Split(sym.Type, "|"), "indirect")
-		if sym.Address != 0 && !indirect {
+		if sym.Address != 0 && !sym.isIndirect() {
 			return sym.inImage(i)
 		}
 	}
@@ -402,10 +409,8 @@ func (f *File) GetSymbolAddress(name string) (uint64, *CacheImage, error) {
 		if lsym, err := image.GetLocalSymbol(name); err == nil {
 			return lsym.Value, image, nil
 		}
-		if sym, err := image.GetPublicSymbol(name); err == nil {
-			if sym.Address > 0 {
-				return sym.Address, image, nil
-			}
+		if sym := image.findDefinedPublicSymbol(name); sym != nil {
+			return sym.Address, image, nil
 		}
 	}
 

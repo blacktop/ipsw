@@ -430,6 +430,114 @@ func TestExclaveRetainsSavedBundleOnCoreFailure(t *testing.T) {
 	}
 }
 
+func syntheticType3ExclaveBundle(t *testing.T, code string) []byte {
+	t.Helper()
+	const hdrOff, secOff = 0x100, 0x200
+	seg := types.Segment64{LoadCmd: types.LC_SEGMENT_64, Len: 72, Offset: 32 + 72}
+	copy(seg.Name[:], "__TEXT")
+	var macho bytes.Buffer
+	for _, v := range []any{
+		[]uint32{uint32(types.Magic64), uint32(types.CPUArm64), 0, 2, 1, 72, 0, 0}, seg,
+	} {
+		if err := binary.Write(&macho, binary.LittleEndian, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := func(b []byte) asn1.RawValue {
+		return asn1.RawValue{Tag: asn1.TagOctetString, Bytes: b}
+	}
+	u32 := func(v uint32) []byte { return binary.BigEndian.AppendUint32(nil, v) }
+	var comp bundle.Compartment
+	for _, md := range []struct {
+		k string
+		v []byte
+	}{
+		{"__COMPONENTNAME", []byte("kernel")},
+		{"__COMPONENTTYPE", []byte("SYSTEM")},
+		{"__MACHO__TEXTOFF", u32(secOff)},
+		{"__MACHO__TEXTSZ", u32(uint32(len(code)))},
+	} {
+		comp.Metadata = append(comp.Metadata, struct {
+			Raw        asn1.RawContent
+			Key, Value asn1.RawValue
+		}{Key: raw([]byte(md.k)), Value: raw(md.v)})
+	}
+	cfg, err := asn1.Marshal(bundle.Config{
+		Assets: []bundle.Asset{
+			{Name: raw([]byte("header")), Type: 1, Offset: hdrOff, Size: macho.Len()},
+		},
+		Compartments: []bundle.Compartment{comp},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, secOff+len(code)+len(cfg))
+	var head bytes.Buffer
+	for _, v := range []any{
+		bundle.Header{Magic: [4]byte{'D', 'N', 'U', 'B'}, Type: 3},
+		bundle.Type3{FooterOffset: uint64(len(cfg)), FooterSz: uint64(len(cfg))},
+	} {
+		if err := binary.Write(&head, binary.LittleEndian, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copy(buf, head.Bytes())
+	copy(buf[hdrOff:], macho.Bytes())
+	copy(buf[secOff:], code)
+	copy(buf[secOff+len(code):], cfg)
+	return buf
+}
+
+func TestExclaveExtractsMultipleBundlesIntoSubdirs(t *testing.T) {
+	wrapIM4P := func(data []byte) []byte {
+		payload, err := asn1.Marshal(img4.IM4P{Tag: "IM4P", Type: "excl", Data: data})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return payload
+	}
+
+	bundA := syntheticType3ExclaveBundle(t, "kernA")
+	bundB := syntheticType3ExclaveBundle(t, "kernB")
+	archive := zipArchive(t, append(exclaveTestPlists(),
+		zipEntry{"Firmware/exclavecore_bundle.a.im4p", wrapIM4P(bundA)},
+		zipEntry{"Firmware/exclavecore_bundle.b.im4p", wrapIM4P(bundB)},
+	))
+	c, _ := exclaveTestSource(t, archive, false)
+	defer c.Close()
+	c.Output = t.TempDir()
+
+	out, err := Exclave(c)
+	if err != nil {
+		t.Fatalf("Exclave() error = %v", err)
+	}
+	wantPaths := []string{
+		filepath.Join(c.Output, "exclavecore_bundle.a", "exclavecore_bundle.a"),
+		filepath.Join(c.Output, "exclavecore_bundle.a", "SYSTEM", "kernel"),
+		filepath.Join(c.Output, "exclavecore_bundle.b", "exclavecore_bundle.b"),
+		filepath.Join(c.Output, "exclavecore_bundle.b", "SYSTEM", "kernel"),
+	}
+	if !reflect.DeepEqual(out, wantPaths) {
+		t.Fatalf("Exclave() paths = %v, want %v", out, wantPaths)
+	}
+	for _, tc := range []struct {
+		dir, code string
+		bundle    []byte
+	}{
+		{"exclavecore_bundle.a", "kernA", bundA},
+		{"exclavecore_bundle.b", "kernB", bundB},
+	} {
+		saved, err := os.ReadFile(filepath.Join(c.Output, tc.dir, tc.dir))
+		if err != nil || !bytes.Equal(saved, tc.bundle) {
+			t.Errorf("%s bundle mismatch: len=%d, err=%v", tc.dir, len(saved), err)
+		}
+		core, err := os.ReadFile(filepath.Join(c.Output, tc.dir, "SYSTEM", "kernel"))
+		if err != nil || !bytes.HasSuffix(core, []byte(tc.code)) {
+			t.Errorf("%s core = %q, %v; want suffix %q", tc.dir, core, err, tc.code)
+		}
+	}
+}
+
 func TestExclaveRejectsBundleSymlinkEscape(t *testing.T) {
 	payload, err := asn1.Marshal(img4.IM4P{Tag: "IM4P", Type: "excl", Data: []byte("new")})
 	if err != nil {

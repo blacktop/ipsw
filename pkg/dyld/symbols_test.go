@@ -312,16 +312,27 @@ func TestFileSymbolLookupsSearchEveryImage(t *testing.T) {
 		kind := types.N_INDR | types.N_EXT
 		return &Symbol{Name: name, Address: 42, Kind: SYMTAB, Type: kind.String("")}
 	}
-	f := &File{Images: cacheImages{
-		parsed("/usr/lib/libA.dylib"),
-		parsed("/usr/lib/libImporter.dylib", &Symbol{Name: "_bar"}, &Symbol{Name: "_foo"}),
-		parsed("/usr/lib/libAlias.dylib", indirect("_alias"),
-			&Symbol{Name: "_alias", Address: 0x2000, Kind: EXPORT}, indirect("_foo")),
-		parsed("/usr/lib/libB.dylib", shared),
-	}}
+	f := &File{
+		AddressToSymbol: NewA2STable(0),
+		Images: cacheImages{
+			parsed("/usr/lib/libA.dylib"),
+			parsed("/usr/lib/libImporter.dylib", &Symbol{Name: "_bar"}, &Symbol{Name: "_foo"}),
+			parsed("/usr/lib/libAlias.dylib", indirect("_alias"),
+				&Symbol{Name: "_alias", Address: 0x2000, Kind: EXPORT}, indirect("_foo")),
+			parsed("/usr/lib/libB.dylib", shared),
+		},
+	}
 
 	for lookup, get := range map[string]func(string) (*Symbol, error){
-		"GetSymbol": f.GetSymbol, "FindPublicSymbol": f.FindPublicSymbol,
+		"GetSymbol":        f.GetSymbol,
+		"FindPublicSymbol": f.FindPublicSymbol,
+		"GetSymbolAddress": func(name string) (*Symbol, error) {
+			addr, img, err := f.GetSymbolAddress(name)
+			if err != nil {
+				return nil, err
+			}
+			return &Symbol{Name: name, Address: addr, Image: img.Name}, nil
+		},
 	} {
 		sym, err := get("_foo")
 		if err != nil {
@@ -341,6 +352,18 @@ func TestFileSymbolLookupsSearchEveryImage(t *testing.T) {
 				t.Errorf("%s(%s) = %+v, want an error", lookup, name, sym)
 			}
 		}
+	}
+}
+
+func TestFindPublicSymForAddressPrefersContainingImage(t *testing.T) {
+	f := a2sFixture(t, false)
+	// Earlier image has a re-export pointing at the target address in Images[1].
+	f.Images[0].PublicSymbols = []*Symbol{{Name: "_reexport", Address: a2sTargetAddr, Kind: EXPORT}}
+	f.Images[0].Analysis.State.SetExports(true)
+
+	sym, err := f.FindPublicSymForAddress(a2sTargetAddr)
+	if err != nil || sym.Name != "_real" || sym.Image != f.Images[1].Name {
+		t.Fatalf("symbol = %+v, %v; want _real of %s", sym, err, f.Images[1].Name)
 	}
 }
 
