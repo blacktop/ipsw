@@ -164,3 +164,21 @@ func softLinkTestMem(base disassemble.Register, offset uint64) disassemble.Op {
 	op.Registers[0] = base
 	return op
 }
+
+func TestClassifySoftLinkHelperIgnoresCase(t *testing.T) {
+	for _, tc := range []struct{ helper, suffix, want string }{
+		{"Soft::FooBarLibraryOnce()", "FooBar", "once"},
+		{"ns::getFOOBARClassONCE()", "fooBar", "once"},
+		{"initFooBarThing", "FOOBARTHING", "init"},
+		{"InitFooBarThing", "FooBarThing", ""},
+		{"FOOLibrary", "FooBar", "library"},
+		{"foolibrary()", "FooBar", "library"},
+		{"otherLibrary", "FooBar", ""},
+	} {
+		got := classifySoftLinkHelper(
+			lowerSoftLinkHelper(softLinkSymbol{Name: tc.helper}), lowerSoftLinkSuffix(tc.suffix))
+		if got != tc.want {
+			t.Errorf("classify(%q, %q) = %q, want %q", tc.helper, tc.suffix, got, tc.want)
+		}
+	}
+}

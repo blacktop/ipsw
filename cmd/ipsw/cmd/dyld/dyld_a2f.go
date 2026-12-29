@@ -23,10 +23,12 @@ package dyld
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/apex/log"
 	"github.com/blacktop/go-macho"
@@ -69,10 +71,99 @@ func lookupFunction(m *macho.File, addr uint64, nameAt func(uint64) string) (typ
 	if err != nil {
 		return types.Function{}, err
 	}
+	return withName(fn, nameAt), nil
+}
+
+// withName replaces the function's name when nameAt knows one for its start.
+func withName(fn types.Function, nameAt func(uint64) string) types.Function {
 	if name := nameAt(fn.StartAddr); name != "" {
 		fn.Name = name
 	}
-	return fn, nil
+	return fn
+}
+
+// functionContaining binary searches funcs, sorted by start address, for addr.
+func functionContaining(funcs []types.Function, addr uint64) (types.Function, bool) {
+	i, found := slices.BinarySearchFunc(funcs, addr, func(fn types.Function, addr uint64) int {
+		return cmp.Compare(fn.StartAddr, addr)
+	})
+	if !found {
+		i--
+	}
+	if i < 0 || addr >= funcs[i].EndAddr {
+		return types.Function{}, false
+	}
+	return funcs[i], true
+}
+
+// sortedFunctions returns the image's functions ordered by start address.
+func sortedFunctions(m *macho.File) []types.Function {
+	byStart := func(a, b types.Function) int { return cmp.Compare(a.StartAddr, b.StartAddr) }
+	funcs := m.GetFunctions()
+	if !slices.IsSortedFunc(funcs, byStart) {
+		funcs = slices.Clone(funcs)
+		slices.SortStableFunc(funcs, byStart)
+	}
+	return funcs
+}
+
+// imageResolver resolves the pointers that fall inside one image.
+type imageResolver func(img *dyld.CacheImage, ptrs []uint64) ([]dscFunc, error)
+
+// resolveByImage resolves each image's pointers, visiting images in cache order.
+func resolveByImage(
+	images []*dyld.CacheImage, ptrs map[*dyld.CacheImage][]uint64, resolve imageResolver,
+) ([]dscFunc, error) {
+	var fs []dscFunc
+	for _, img := range images {
+		if len(ptrs[img]) == 0 {
+			continue
+		}
+		found, err := resolve(img, ptrs[img])
+		if err != nil {
+			return nil, err
+		}
+		fs = append(fs, found...)
+	}
+	return fs, nil
+}
+
+// functionResolver looks pointers up in an image's functions and releases the image
+// before returning.
+func functionResolver(f *dyld.File) imageResolver {
+	return func(img *dyld.CacheImage, ptrs []uint64) ([]dscFunc, error) {
+		m, err := img.GetMacho()
+		if err != nil {
+			return nil, err
+		}
+		defer img.Free()
+		defer func() {
+			if err := m.Close(); err != nil {
+				log.WithError(err).Debugf("failed to close %s", filepath.Base(img.Name))
+			}
+		}()
+		primeSymbolNames(img, false)
+
+		funcs := sortedFunctions(m)
+		nameAt := func(addr uint64) string { return functionNameAt(f, m, addr) }
+		var fs []dscFunc
+		for _, ptr := range ptrs {
+			fn, ok := functionContaining(funcs, ptr)
+			if !ok {
+				continue
+			}
+			fn = withName(fn, nameAt)
+			fs = append(fs, dscFunc{
+				Addr:  ptr,
+				Start: fn.StartAddr,
+				End:   fn.EndAddr,
+				Size:  fn.EndAddr - fn.StartAddr,
+				Name:  fn.Name,
+				Image: img.Name,
+			})
+		}
+		return fs, nil
+	}
 }
 
 // primeSymbolNames loads the cached per-image name sources that functionNameAt
@@ -157,7 +248,6 @@ var AddrToFuncCmd = &cobra.Command{
 		defer f.Close()
 
 		if len(ptrFile) > 0 || (len(args) < 2 && stdinHasData()) {
-			var fs []dscFunc
 			var enc *json.Encoder
 			var scanner *bufio.Scanner
 
@@ -216,28 +306,9 @@ var AddrToFuncCmd = &cobra.Command{
 				return err
 			}
 
-			for img, ptrs := range imap {
-				m, err := img.GetMacho()
-				if err != nil {
-					return err
-				}
-				defer m.Close()
-				primeSymbolNames(img, false)
-
-				for _, ptr := range ptrs {
-					if fn, err := lookupFunction(m, ptr, func(addr uint64) string {
-						return functionNameAt(f, m, addr)
-					}); err == nil {
-						fs = append(fs, dscFunc{
-							Addr:  ptr,
-							Start: fn.StartAddr,
-							End:   fn.EndAddr,
-							Size:  fn.EndAddr - fn.StartAddr,
-							Name:  fn.Name,
-							Image: img.Name,
-						})
-					}
-				}
+			fs, err := resolveByImage(f.Images, imap, functionResolver(f))
+			if err != nil {
+				return err
 			}
 
 			if err := enc.Encode(fs); err != nil {

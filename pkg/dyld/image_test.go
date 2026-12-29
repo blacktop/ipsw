@@ -1210,3 +1210,16 @@ func TestLocalAddrIndexIsReleased(t *testing.T) {
 		img.pm = &macho.File{}
 	}
 }
+
+func TestSectionDisplayNames(t *testing.T) {
+	section := func(seg, name string) *mtypes.Section {
+		return &mtypes.Section{SectionHeader: mtypes.SectionHeader{Seg: seg, Name: name}}
+	}
+	got := sectionDisplayNames([]*mtypes.Section{
+		section("__TEXT", "__text"), section("__DATA", "__data"),
+	})
+	want := []string{"", "__TEXT.__text", "__DATA.__data"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("sectionDisplayNames() = %q, want %q", got, want)
+	}
+}

@@ -1585,20 +1585,31 @@ func (p *publicSymbolParser) addExports(
 	return nil
 }
 
+// sectionDisplayNames returns "segment.section" for each section, indexed by the
+// 1-based section number that symbols use. Index 0, no section, is empty.
+func sectionDisplayNames(sections []*types.Section) []string {
+	names := make([]string, len(sections)+1)
+	for i, sec := range sections {
+		names[i+1] = sec.Seg + "." + sec.Name
+	}
+	return names
+}
+
 // addSymtab adds the dylib's symbol table. Stripped cache images may carry no LC_SYMTAB
 // and are named by their export trie alone.
 func (p *publicSymbolParser) addSymtab(m *macho.File) {
 	if m.Symtab == nil {
 		return
 	}
+	sections := sectionDisplayNames(m.Sections)
 	for _, sym := range m.Symtab.Syms {
 		if sym.Name == "<redacted>" {
 			continue
 		}
 		// TODO: Handle ReExports
 		var sec string
-		if sym.Sect > 0 && int(sym.Sect) <= len(m.Sections) {
-			sec = fmt.Sprintf("%s.%s", m.Sections[sym.Sect-1].Seg, m.Sections[sym.Sect-1].Name)
+		if int(sym.Sect) < len(sections) {
+			sec = sections[sym.Sect]
 		}
 		if p.w != nil {
 			fmt.Fprintf(p.w, "%#09x:\t(%s)\t%s\n", sym.Value, sym.Type.String(sec), sym.Name)

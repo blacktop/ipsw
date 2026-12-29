@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1447,5 +1448,121 @@ func TestSlideV1DumpsEachEntryBitmap(t *testing.T) {
 	}
 	if got := strings.Join(rows, " "); got != "abcd 1234 abcd" {
 		t.Fatalf("bitmaps = %q, want %q\n%s", got, "abcd 1234 abcd", out)
+	}
+}
+
+// searchReaders returns data behind a reader that is not mapped and behind the
+// reader Open uses, which is mapped on unix.
+func searchReaders(t *testing.T, data []byte) map[string]io.ReaderAt {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "cache")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opened, closer, _, err := openCacheFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := closer.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return map[string]io.ReaderAt{"reader": bytes.NewReader(data), "opened": opened}
+}
+
+func TestSearchFindsEveryString(t *testing.T) {
+	const size = 2*searchWindowSize + 100
+	data := bytes.Repeat([]byte{'.'}, size)
+	put := func(off int, s string) { copy(data[off:], s) }
+	put(0, "needle first\x00needle two needle\x00a needle\x00")
+	put(searchWindowSize-20, "\x00boundary needle\x00")     // string crosses the window
+	put(searchWindowSize+50, "\x00needle same string\x00")  // wholly in the second window
+	put(2*searchWindowSize-6, "\x00xxneedle\x00")           // match crosses the window
+	put(size-len("\x00at eof needle"), "\x00at eof needle") // no terminator
+	want := []uint64{
+		0, 13, 31,
+		searchWindowSize - 19, searchWindowSize + 51,
+		2*searchWindowSize - 5, uint64(size - len("at eof needle")),
+	}
+	uuid := mtypes.UUID{1}
+	for name, r := range searchReaders(t, data) {
+		f := &File{r: map[mtypes.UUID]io.ReaderAt{uuid: r}}
+		got, err := f.Search([]byte("needle"))
+		if err != nil || !slices.Equal(got[uuid], want) {
+			t.Errorf("%s: Search() = %v, %v; want %v", name, got[uuid], err, want)
+		}
+	}
+}
+
+func TestSearchStringAcrossWindows(t *testing.T) {
+	data := bytes.Repeat([]byte{'.'}, searchWindowSize+64)
+	data[9] = 0
+	copy(data[searchWindowSize-3:], "needle")
+	uuid := mtypes.UUID{1}
+	for name, r := range searchReaders(t, data) {
+		f := &File{r: map[mtypes.UUID]io.ReaderAt{uuid: r}}
+		got, err := f.Search([]byte("needle"))
+		if err != nil || !slices.Equal(got[uuid], []uint64{10}) {
+			t.Errorf("%s: Search() = %v, %v; want [10]", name, got[uuid], err)
+		}
+	}
+}
+
+// TestSearchSingleByte covers a search with no overlap between windows, which must
+// still read past the first one, including when the file ends on a window edge.
+func TestSearchSingleByte(t *testing.T) {
+	for _, size := range []int{searchWindowSize + 100, 2 * searchWindowSize} {
+		data := bytes.Repeat([]byte{'.'}, size)
+		data[searchWindowSize+9] = 0
+		data[searchWindowSize+10] = 'z'
+		data[size-1] = 'z'
+		uuid := mtypes.UUID{1}
+		for name, r := range searchReaders(t, data) {
+			f := &File{r: map[mtypes.UUID]io.ReaderAt{uuid: r}}
+			got, err := f.Search([]byte("z"))
+			want := []uint64{searchWindowSize + 10}
+			if err != nil || !slices.Equal(got[uuid], want) {
+				t.Errorf("%s, size %#x: Search() = %v, %v; want %v",
+					name, size, got[uuid], err, want)
+			}
+		}
+	}
+}
+
+func TestSearchManyAcrossCacheFiles(t *testing.T) {
+	first, second, none := mtypes.UUID{1}, mtypes.UUID{2}, mtypes.UUID{3}
+	f := &File{r: map[mtypes.UUID]io.ReaderAt{
+		first:  bytes.NewReader([]byte("beta\x00alpha beta\x00alpha")),
+		second: bytes.NewReader([]byte("\x00\x00beta")),
+		none:   bytes.NewReader(nil),
+	}}
+	got, err := f.SearchMany([][]byte{[]byte("alpha"), []byte("beta"), []byte("a b")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[mtypes.UUID][][]uint64{
+		first:  {{5, 16}, {0, 5}, {5}},
+		second: {nil, {2}, nil},
+		none:   {nil, nil, nil},
+	}
+	for uuid, lists := range want {
+		if !slices.EqualFunc(got[uuid], lists, slices.Equal[[]uint64]) {
+			t.Errorf("SearchMany()[%s] = %v, want %v", uuid, got[uuid], lists)
+		}
+	}
+	single, err := f.Search([]byte("alpha"))
+	if err != nil || len(single) != 1 || !slices.Equal(single[first], []uint64{5, 16}) {
+		t.Errorf("Search() = %v, %v; want only the first cache file", single, err)
+	}
+}
+
+func TestSearchRejectsEmptyString(t *testing.T) {
+	f := &File{}
+	if _, err := f.Search(nil); err == nil {
+		t.Error("Search(nil) succeeded")
+	}
+	if _, err := f.SearchMany([][]byte{[]byte("a"), {}}); err == nil {
+		t.Error("SearchMany with an empty string succeeded")
 	}
 }

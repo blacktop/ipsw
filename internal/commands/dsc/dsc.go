@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"maps"
 	"math"
 	"path/filepath"
 	"regexp"
@@ -773,7 +774,8 @@ func GetSymbols(f *dyld.File, lookups []Symbol) ([]Symbol, error) {
 	return syms, nil
 }
 
-// GetStrings returns a list of strings from a dyld_shared_cache file for a given regex pattern
+// GetStrings returns the strings of a dyld_shared_cache that contain any of the given
+// strings, grouped by search string, then by cache file and offset.
 func GetStrings(f *dyld.File, in ...string) ([]String, error) {
 	var strs []String
 
@@ -781,39 +783,68 @@ func GetStrings(f *dyld.File, in ...string) ([]String, error) {
 		return nil, fmt.Errorf("search strings cannot be empty")
 	}
 
-	for _, search := range in {
-		matches, err := f.Search([]byte(search))
-		if err != nil {
-			return nil, fmt.Errorf("failed to search for pattern: %v", err)
-		}
-		for uuid, ms := range matches {
-			for _, match := range ms {
-				s := String{Offset: match}
-				if mapping, err := f.GetMappingForOffsetForUUID(uuid, match); err == nil {
-					s.Mapping = mapping.Name
-					if sc := f.GetSubCacheInfo(uuid); sc != nil {
-						s.Mapping += fmt.Sprintf(", sub_cache (%s)", sc.Extention)
-					}
-				} else {
-					if sc := f.GetSubCacheInfo(uuid); sc != nil {
-						s.Mapping += fmt.Sprintf("sub_cache (%s)", sc.Extention)
-					}
-				}
-				if str, err := f.GetCStringAtOffsetForUUID(uuid, match); err == nil {
-					s.String = strings.TrimSuffix(strings.TrimSpace(str), "\n")
-				}
-				if addr, err := f.GetVMAddressForUUID(uuid, match); err == nil {
-					s.Address = addr
-					if image, err := f.GetImageContainingVMAddr(addr); err == nil {
-						s.Image = filepath.Base(image.Name)
-					}
-				}
-				strs = append(strs, s)
+	searches := make([][]byte, len(in))
+	for i, search := range in {
+		searches[i] = []byte(search)
+	}
+	found, err := f.SearchMany(searches)
+	if err != nil {
+		return nil, fmt.Errorf("failed to search for pattern: %v", err)
+	}
+
+	uuids := cacheFileOrder(f, found)
+	for i := range searches {
+		for _, uuid := range uuids {
+			for _, match := range found[uuid][i] {
+				strs = append(strs, stringAtOffset(f, uuid, match))
 			}
 		}
 	}
 
 	return strs, nil
+}
+
+// cacheFileOrder orders the cache files of found: the main cache, the subcaches in
+// header order, then any other file by UUID.
+func cacheFileOrder(f *dyld.File, found map[types.UUID][][]uint64) []types.UUID {
+	known := []types.UUID{f.UUID}
+	for _, sc := range f.SubCacheInfo {
+		known = append(known, sc.UUID)
+	}
+	rank := func(uuid types.UUID) int {
+		if i := slices.Index(known, uuid); i >= 0 {
+			return i
+		}
+		return len(known)
+	}
+	return slices.SortedFunc(maps.Keys(found), func(a, b types.UUID) int {
+		return cmp.Or(cmp.Compare(rank(a), rank(b)), bytes.Compare(a[:], b[:]))
+	})
+}
+
+// stringAtOffset describes the string at a cache file offset.
+func stringAtOffset(f *dyld.File, uuid types.UUID, offset uint64) String {
+	s := String{Offset: offset}
+	mapping, mappingErr := f.GetMappingForOffsetForUUID(uuid, offset)
+	if mappingErr == nil {
+		s.Mapping = mapping.Name
+	}
+	if sc := f.GetSubCacheInfo(uuid); sc != nil {
+		if mappingErr == nil {
+			s.Mapping += ", "
+		}
+		s.Mapping += fmt.Sprintf("sub_cache (%s)", sc.Extention)
+	}
+	if str, err := f.GetCStringAtOffsetForUUID(uuid, offset); err == nil {
+		s.String = strings.TrimSuffix(strings.TrimSpace(str), "\n")
+	}
+	if addr, err := f.GetVMAddressForUUID(uuid, offset); err == nil {
+		s.Address = addr
+		if image, err := f.GetImageContainingVMAddr(addr); err == nil {
+			s.Image = filepath.Base(image.Name)
+		}
+	}
+	return s
 }
 
 // GetStringsRegex returns the C strings, CFStrings and Swift small string literals that match

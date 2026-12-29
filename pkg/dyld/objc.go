@@ -569,13 +569,13 @@ func (f *File) getObjcDylibMap(shash *StringHash) {
 }
 
 func (f *File) dumpOffsets(shash *StringHash, uuid types.UUID) {
-	sr := io.NewSectionReader(f.r[uuid], 0, 1<<63-1)
 	for idx, ptr := range shash.Offsets {
 		if ptr != 0 {
-			sr.Seek(int64(int32(shash.FileOffset)+ptr), io.SeekStart)
+			off := shash.FileOffset + int64(ptr)
+			sr := io.NewSectionReader(f.r[uuid], off, 1<<63-1-off)
 			s, err := bufio.NewReader(sr).ReadString('\x00')
 			if err != nil {
-				log.Errorf("failed to read selector name at %#x: %v", int32(shash.FileOffset)+ptr, err)
+				log.Errorf("failed to read selector name at %#x: %v", off, err)
 			}
 			if len(shash.ObjectOffsets) > 0 {
 				log.Debug(shash.ObjectOffsets[idx].String())
@@ -603,7 +603,7 @@ func (f *File) dumpOffsets(shash *StringHash, uuid types.UUID) {
 					}
 				}
 			} else {
-				addr, _ := f.GetVMAddressForUUID(uuid, uint64(int32(shash.FileOffset)+ptr))
+				addr, _ := f.GetVMAddressForUUID(uuid, uint64(shash.FileOffset+int64(ptr)))
 				fmt.Printf("%s: %s\n", symAddrColor("%#09x", addr), strings.Trim(s, "\x00"))
 			}
 		}
@@ -732,66 +732,99 @@ type objHashMap struct {
 }
 
 func (f *File) offsetsToMap(shash *StringHash, uuid types.UUID) map[uint64]objHashMap {
-
 	objcMap := make(map[uint64]objHashMap)
-	sr := io.NewSectionReader(f.r[uuid], 0, 1<<63-1)
-	br := bufio.NewReader(sr)
+	hasObjects := len(shash.ObjectOffsets) > 0
+	f.walkObjcNames(shash, uuid, func(addr uint64, name string, obj ObjectData) {
+		entry := objHashMap{Name: name}
+		if hasObjects && len(shash.dylibMap) > 0 {
+			entry.Dylib = filepath.Base(shash.dylibMap[obj.DylibObjCIndex()])
+		}
+		objcMap[addr] = entry
+	})
+	return objcMap
+}
 
+// objcRecorder receives a named ObjC address. obj is zero for a hash table that has
+// no object offsets.
+type objcRecorder func(addr uint64, name string, obj ObjectData)
+
+// walkObjcNames adds the names of a string hash table to AddressToSymbol and passes
+// each listed address to record, which may be nil.
+func (f *File) walkObjcNames(shash *StringHash, uuid types.UUID, record objcRecorder) {
+	readName := f.objcNameReader(uuid)
 	for idx, ptr := range shash.Offsets {
-		if ptr != 0 {
-			sr.Seek(int64(int32(shash.FileOffset)+ptr), io.SeekStart)
-			br.Reset(sr) // drop bytes buffered from the previous name
-			s, err := br.ReadString('\x00')
-			if err != nil {
-				log.Errorf("failed to read objc name at %#x: %v", int32(shash.FileOffset)+ptr, err)
+		if ptr == 0 {
+			continue
+		}
+		off := shash.FileOffset + int64(ptr)
+		name := strings.Trim(readName(off), "\x00")
+		addr, err := f.GetVMAddressForUUID(uuid, uint64(off))
+		if err != nil {
+			log.Errorf("failed to get vmaddr for objc object at %#x: %v", off, err)
+		}
+		f.AddressToSymbol.Set(addr, name)
+		if len(shash.ObjectOffsets) == 0 {
+			if record != nil {
+				record(addr, name, 0)
 			}
-			addr, err := f.GetVMAddressForUUID(uuid, uint64(int32(shash.FileOffset)+ptr))
-			if err != nil {
-				log.Errorf("failed to get vmaddr for objc object at %#x: %v", int32(shash.FileOffset)+ptr, err)
-			}
-			s = strings.Trim(s, "\x00")
-			f.AddressToSymbol.Set(addr, s)
-			if len(shash.ObjectOffsets) > 0 {
-				if !shash.ObjectOffsets[idx].IsDuplicate() {
-					_, addr, err := f.GetCacheVMAddress(shash.ObjectOffsets[idx].ObjectCacheOffset())
-					if err != nil {
-						log.Errorf("failed to get cache vmaddr for object at cache vmoffset %#x: %v", shash.ObjectOffsets[idx].ObjectCacheOffset(), err)
-					} else {
-						if len(shash.dylibMap) > 0 {
-							objcMap[addr] = objHashMap{
-								Dylib: filepath.Base(shash.dylibMap[shash.ObjectOffsets[idx].DylibObjCIndex()]),
-								Name:  s,
-							}
-						} else {
-							objcMap[addr] = objHashMap{Name: s}
-						}
-						f.AddressToSymbol.Set(addr, s)
-					}
-				} else {
-					for i := uint16(0); i < shash.ObjectOffsets[idx].DuplicateCount(); i++ {
-						_, addr, err := f.GetCacheVMAddress(shash.DuplicateOffsets[shash.ObjectOffsets[idx].DuplicateIndex()+uint64(i)].ObjectCacheOffset())
-						if err != nil {
-							log.Errorf("failed to get cache vmaddr for object at cache vmoffset %#x: %v", shash.ObjectOffsets[idx].ObjectCacheOffset(), err)
-						} else {
-							if len(shash.dylibMap) > 0 {
-								objcMap[addr] = objHashMap{
-									Dylib: filepath.Base(shash.dylibMap[shash.DuplicateOffsets[shash.ObjectOffsets[idx].DuplicateIndex()+uint64(i)].DylibObjCIndex()]),
-									Name:  s,
-								}
-							} else {
-								objcMap[addr] = objHashMap{Name: s}
-							}
-							f.AddressToSymbol.Set(addr, s)
-						}
-					}
-				}
-			} else {
-				objcMap[addr] = objHashMap{Name: s}
-			}
+			continue
+		}
+		head := shash.ObjectOffsets[idx]
+		if !head.IsDuplicate() {
+			f.addObjcObject(head, name, record)
+			continue
+		}
+		for i := range head.DuplicateCount() {
+			dup := shash.DuplicateOffsets[head.DuplicateIndex()+uint64(i)]
+			f.addObjcObject(dup, name, record)
 		}
 	}
+}
 
-	return objcMap
+// objcNameReader returns a function that reads the C string at a cache file offset.
+func (f *File) objcNameReader(uuid types.UUID) func(off int64) string {
+	r := f.r[uuid]
+	sr := io.NewSectionReader(r, 0, 1<<63-1)
+	br := bufio.NewReader(sr)
+	return func(off int64) string {
+		if name, ok := mappedCString(r, uint64(off)); ok {
+			return name
+		}
+		_, err := sr.Seek(off, io.SeekStart)
+		br.Reset(sr) // drop bytes buffered from the previous name
+		var name string
+		if err == nil {
+			name, err = br.ReadString('\x00')
+		}
+		if err != nil {
+			log.Errorf("failed to read objc name at %#x: %v", off, err)
+		}
+		return name
+	}
+}
+
+func (f *File) addObjcObject(obj ObjectData, name string, record objcRecorder) {
+	_, addr, err := f.GetCacheVMAddress(obj.ObjectCacheOffset())
+	if err != nil {
+		log.Errorf("failed to get cache vmaddr for object at cache vmoffset %#x: %v",
+			obj.ObjectCacheOffset(), err)
+		return
+	}
+	if record != nil {
+		record(addr, name, obj)
+	}
+	f.AddressToSymbol.Set(addr, name)
+}
+
+// populateObjcNames adds one string hash table to AddressToSymbol without building
+// the listing that GetAllObjC* return.
+func (f *File) populateObjcNames(hash func() (*StringHash, *types.UUID, error)) error {
+	shash, uuid, err := hash()
+	if err != nil {
+		return err
+	}
+	f.walkObjcNames(shash, *uuid, nil)
+	return nil
 }
 
 // GetAllSelectors is a dumb brute force way to get all the ObjC selector/class etc address
@@ -1626,17 +1659,17 @@ func (f *File) ParseAllObjc() error {
 // parseAllObjc is ParseAllObjc with a callback that runs each time a pass is
 // done with an image, so the caller can release what the pass parsed.
 func (f *File) parseAllObjc(done func(*CacheImage)) error {
-	if _, err := f.GetAllObjCClasses(false); err != nil {
+	if err := f.populateObjcNames(f.getClassStringHash); err != nil {
 		return fmt.Errorf("failed to parse objc classes: %v", err)
 	}
 	// TODO: should I put this back in? The same info is in the symbols
 	if err := forEachImage(f.Images, f.addObjCMethods, done); err != nil {
 		return fmt.Errorf("failed to parse objc methods: %v", err)
 	}
-	if _, err := f.GetAllObjCSelectors(false); err != nil {
+	if err := f.populateObjcNames(f.getSelectorStringHash); err != nil {
 		return fmt.Errorf("failed to parse objc selectors: %v", err)
 	}
-	if _, err := f.GetAllObjCProtocols(false); err != nil {
+	if err := f.populateObjcNames(f.getProtocolStringHash); err != nil {
 		return fmt.Errorf("failed to parse objc protocols: %v", err)
 	}
 	if err := forEachImage(f.Images, f.addObjCStubs, done); err != nil {

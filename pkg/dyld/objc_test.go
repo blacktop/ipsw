@@ -236,33 +236,59 @@ func TestLibObjCImagePrefersCanonicalPath(t *testing.T) {
 // TestOffsetsToMapReadsEachNameAtItsOffset reads names out of order, so a
 // reader that kept bytes buffered from the previous name would return them.
 func TestOffsetsToMapReadsEachNameAtItsOffset(t *testing.T) {
-	const base, hashOff, namesOff = 0x180000000, 0xf0, 0x100
+	data, want, shash := offsetsToMapFixture()
+	for name, r := range searchReaders(t, data) {
+		f := offsetsToMapFile(r, uint64(len(data)))
+		got := f.offsetsToMap(shash, f.UUID)
+		if len(got) != len(want) {
+			t.Fatalf("%s: got %d names, want %d: %v", name, len(got), len(want), got)
+		}
+		for addr, symbol := range want {
+			if got[addr].Name != symbol {
+				t.Errorf("%s: name at %#x = %q, want %q", name, addr, got[addr].Name, symbol)
+			}
+			if sym, _ := f.AddressToSymbol.Get(addr); sym != symbol {
+				t.Errorf("%s: AddressToSymbol at %#x = %q, want %q", name, addr, sym, symbol)
+			}
+		}
+	}
+}
+
+// TestWalkObjcNamesPopulatesWithoutListing covers the .a2s path, which keeps no map.
+func TestWalkObjcNamesPopulatesWithoutListing(t *testing.T) {
+	data, want, shash := offsetsToMapFixture()
+	for name, r := range searchReaders(t, data) {
+		f := offsetsToMapFile(r, uint64(len(data)))
+		f.walkObjcNames(shash, f.UUID, nil)
+		for addr, symbol := range want {
+			if sym, _ := f.AddressToSymbol.Get(addr); sym != symbol {
+				t.Errorf("%s: AddressToSymbol at %#x = %q, want %q", name, addr, sym, symbol)
+			}
+		}
+	}
+}
+
+const offsetsToMapBase = 0x180000000
+
+func offsetsToMapFixture() ([]byte, map[uint64]string, *StringHash) {
+	const hashOff, namesOff = 0xf0, 0x100
 	data := make([]byte, 0x200)
 	copy(data[namesOff:], "alpha\x00beta\x00gamma\x00")
-	uuid := types.UUID{1}
-	f := &File{
-		UUID: uuid,
-		MappingsWithSlideInfo: map[types.UUID]cacheMappingsWithSlideInfo{uuid: {
-			&CacheMappingWithSlideInfo{Address: base, Size: uint64(len(data))},
-		}},
-		AddressToSymbol: NewA2STable(0),
-		r:               map[types.UUID]io.ReaderAt{uuid: bytes.NewReader(data)},
-	}
 	rel := func(off int) int32 { return int32(namesOff + off - hashOff) }
 	shash := &StringHash{FileOffset: hashOff, Offsets: []int32{rel(11), 0, rel(0), rel(6)}}
+	const names = offsetsToMapBase + namesOff
+	return data, map[uint64]string{names: "alpha", names + 6: "beta", names + 11: "gamma"}, shash
+}
 
-	want := map[uint64]string{base + namesOff: "alpha", base + namesOff + 6: "beta", base + namesOff + 11: "gamma"}
-	got := f.offsetsToMap(shash, uuid)
-	if len(got) != len(want) {
-		t.Fatalf("offsetsToMap returned %d names, want %d: %v", len(got), len(want), got)
-	}
-	for addr, name := range want {
-		if got[addr].Name != name {
-			t.Errorf("name at %#x = %q, want %q", addr, got[addr].Name, name)
-		}
-		if sym, _ := f.AddressToSymbol.Get(addr); sym != name {
-			t.Errorf("AddressToSymbol at %#x = %q, want %q", addr, sym, name)
-		}
+func offsetsToMapFile(r io.ReaderAt, size uint64) *File {
+	uuid := types.UUID{1}
+	return &File{
+		UUID: uuid,
+		MappingsWithSlideInfo: map[types.UUID]cacheMappingsWithSlideInfo{uuid: {
+			&CacheMappingWithSlideInfo{Address: offsetsToMapBase, Size: size},
+		}},
+		AddressToSymbol: NewA2STable(0),
+		r:               map[types.UUID]io.ReaderAt{uuid: r},
 	}
 }
 

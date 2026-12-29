@@ -111,7 +111,7 @@ func (s *Swift) DumpType(pattern string) error {
 				} else {
 					sout = typ.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(typ.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 				}
 				if s.conf.Color {
@@ -163,7 +163,7 @@ func (s *Swift) DumpProtocol(pattern string) error {
 				} else {
 					sout = proto.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(proto.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 				}
 				if s.conf.Color {
@@ -215,7 +215,7 @@ func (s *Swift) DumpExtension(pattern string) error {
 				} else {
 					sout = ext.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(ext.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 				}
 				if s.conf.Color {
@@ -267,7 +267,7 @@ func (s *Swift) DumpAssociatedType(pattern string) error {
 				} else {
 					sout = typ.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(typ.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 				}
 				if s.conf.Color {
@@ -321,7 +321,7 @@ func (s *Swift) Dump() error {
 				} else {
 					sout = typ.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(typ.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 				}
 				if s.conf.Color {
@@ -357,7 +357,7 @@ func (s *Swift) Dump() error {
 				} else {
 					sout = proto.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(proto.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 				}
 				if s.conf.Color {
@@ -393,7 +393,7 @@ func (s *Swift) Dump() error {
 				} else {
 					sout = proto.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(proto.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 				}
 				if s.conf.Color {
@@ -429,7 +429,7 @@ func (s *Swift) Dump() error {
 				} else {
 					sout = at.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(at.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 				}
 				if s.conf.Color {
@@ -471,7 +471,7 @@ func (s *Swift) Dump() error {
 					} else {
 						sout = bin.String()
 						if s.conf.Demangle {
-							sout = swift.DemangleSimpleBlob(bin.String())
+							sout = swift.DemangleSimpleBlob(sout)
 						}
 					}
 					if s.conf.Color {
@@ -505,7 +505,7 @@ func (s *Swift) Dump() error {
 				for _, mpenum := range mpenums {
 					sout = mpenum.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(mpenum.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 					if s.conf.Color {
 						quick.Highlight(os.Stdout, sout+"\n", "swift", "terminal256", s.conf.Theme)
@@ -526,7 +526,7 @@ func (s *Swift) Dump() error {
 				for _, closure := range closures {
 					sout = closure.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(closure.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 					if s.conf.Color {
 						quick.Highlight(os.Stdout, sout+"\n", "swift", "terminal256", s.conf.Theme)
@@ -639,7 +639,7 @@ func (s *Swift) WriteHeaders() error {
 				} else {
 					sout = typ.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(typ.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 				}
 
@@ -673,7 +673,7 @@ func (s *Swift) WriteHeaders() error {
 				} else {
 					sout = proto.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(proto.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 				}
 
@@ -707,7 +707,7 @@ func (s *Swift) WriteHeaders() error {
 				} else {
 					sout = ext.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(ext.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 				}
 
@@ -741,7 +741,7 @@ func (s *Swift) WriteHeaders() error {
 				} else {
 					sout = at.String()
 					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(at.String())
+						sout = swift.DemangleSimpleBlob(sout)
 					}
 				}
 

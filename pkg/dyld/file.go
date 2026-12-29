@@ -12,6 +12,7 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	mtypes "github.com/blacktop/go-macho/types"
 	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/disass"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/term"
 )
 
@@ -2320,42 +2322,157 @@ func (f *File) Image(name string) (*CacheImage, error) {
 	return nil, &ImageNotFoundError{Name: name}
 }
 
+// searchWindowSize is how much of a cache file one search step covers. It sizes the
+// buffer for readers that are not mapped; it does not limit the file or the matches.
+const searchWindowSize = 2 << 20
+
+// Search finds the C strings that contain search in every cache file.
+//
+// Args:
+//
+//	search: the bytes to look for. It must not be empty.
+//
+// Returns:
+//
+//	For each cache file UUID with a match, the sorted, unique file offsets at which
+//	the matching strings start.
 func (f *File) Search(search []byte) (map[mtypes.UUID][]uint64, error) {
-	chunkSize := uint64(4096)
-	tailLen := uint64(len(search) - 1)
-	chunk := make([]byte, chunkSize+tailLen)
-	matches := make(map[mtypes.UUID][]uint64)
-	for uuid, cache := range f.r {
-		var offset uint64
-		sr := io.NewSectionReader(cache, 0, 1<<63-1)
-		n, err := sr.Read(chunk[tailLen:])
-		idx := bytes.Index(chunk[tailLen:uint64(n)+tailLen], search)
-		for {
-			if idx >= 0 {
-				// scan backwards to find the start of the line
-				nullIdx := bytes.LastIndexByte(chunk[:uint64(idx)+tailLen], 0x00)
-				if nullIdx >= 0 {
-					if uint64(offset+uint64(nullIdx+1)) > 0 && uint64(offset+uint64(nullIdx+1)) >= uint64(len(search)-1) {
-						matches[uuid] = append(matches[uuid], uint64(offset+uint64(nullIdx+1))-uint64(len(search)-1))
-					} else {
-						matches[uuid] = append(matches[uuid], uint64(offset+uint64(nullIdx+1)))
-					}
-				} else {
-					matches[uuid] = append(matches[uuid], uint64(offset+uint64(idx)))
-				}
-			}
-			if err == io.EOF {
-				break
-			} else if err != nil {
-				return matches, err
-			}
-			copy(chunk, chunk[chunkSize:])
-			offset += chunkSize
-			n, err = sr.Read(chunk[tailLen:])
-			idx = bytes.Index(chunk[:uint64(n)+tailLen], search)
+	found, err := f.SearchMany([][]byte{search})
+	if err != nil {
+		return nil, err
+	}
+	matches := make(map[mtypes.UUID][]uint64, len(found))
+	for uuid, offsets := range found {
+		if len(offsets[0]) > 0 {
+			matches[uuid] = offsets[0]
 		}
 	}
 	return matches, nil
+}
+
+// SearchMany is Search for several strings, passing over each cache file once.
+//
+// Args:
+//
+//	searches: the byte strings to look for. None may be empty.
+//
+// Returns:
+//
+//	For each cache file UUID, one offset list per entry of searches, in the same order.
+func (f *File) SearchMany(searches [][]byte) (map[mtypes.UUID][][]uint64, error) {
+	for _, search := range searches {
+		if len(search) == 0 {
+			return nil, errors.New("search string cannot be empty")
+		}
+	}
+	uuids := slices.Collect(maps.Keys(f.r))
+	results := make([][][]uint64, len(uuids))
+	var group errgroup.Group
+	group.SetLimit(runtime.GOMAXPROCS(0))
+	for i, uuid := range uuids {
+		group.Go(func() error {
+			offsets, err := searchCacheFile(f.r[uuid], searches)
+			if err != nil {
+				return fmt.Errorf("failed to search cache file %s: %w", uuid, err)
+			}
+			results[i] = offsets
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	found := make(map[mtypes.UUID][][]uint64, len(uuids))
+	for i, uuid := range uuids {
+		found[uuid] = results[i]
+	}
+	return found, nil
+}
+
+// cstringSearch collects the starts of the C strings that contain needle.
+type cstringSearch struct {
+	needle  []byte
+	start   uint64 // start of the C string at scanned
+	scanned uint64 // offset up to which terminators have been looked for
+	offsets []uint64
+}
+
+// scan records the matches that begin in the first own bytes of win, which is at
+// offset base. The rest of win completes matches that cross into the next window.
+func (s *cstringSearch) scan(base uint64, win []byte, own int) {
+	hay := win[:min(len(win), own+len(s.needle)-1)]
+	for pos := 0; ; {
+		i := bytes.Index(hay[pos:], s.needle)
+		if i < 0 {
+			break
+		}
+		s.skipTo(base, win, pos+i)
+		if n := len(s.offsets); n == 0 || s.offsets[n-1] != s.start {
+			s.offsets = append(s.offsets, s.start)
+		}
+		pos += i + 1
+	}
+	s.skipTo(base, win, min(own, len(win)))
+}
+
+// skipTo moves start past the last terminator before win[to].
+func (s *cstringSearch) skipTo(base uint64, win []byte, to int) {
+	from := int(s.scanned - base)
+	if to <= from {
+		return
+	}
+	if i := bytes.LastIndexByte(win[from:to], 0); i >= 0 {
+		s.start = base + uint64(from+i+1)
+	}
+	s.scanned = base + uint64(to)
+}
+
+// searchWindows returns a function that reads up to size bytes of r at an offset.
+// A mapped cache file is sliced in place; other readers share one buffer.
+func searchWindows(r io.ReaderAt, size int) func(off int) ([]byte, error) {
+	if data, ok := mappedBytes(r); ok {
+		return func(off int) ([]byte, error) {
+			return data[off:min(off+size, len(data))], nil
+		}
+	}
+	buf := make([]byte, size)
+	return func(off int) ([]byte, error) {
+		n, err := r.ReadAt(buf, int64(off))
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+		return buf[:n], err
+	}
+}
+
+func searchCacheFile(r io.ReaderAt, searches [][]byte) ([][]uint64, error) {
+	states := make([]cstringSearch, len(searches))
+	longest := 1
+	for i, search := range searches {
+		states[i].needle = search
+		longest = max(longest, len(search))
+	}
+	step := max(searchWindowSize, longest)
+	// A window runs at least one byte past its step, even for a one byte search,
+	// so a read of step bytes or fewer means the file has no more.
+	window := searchWindows(r, step+longest)
+	for base := 0; ; base += step {
+		win, err := window(base)
+		if err != nil {
+			return nil, err
+		}
+		for i := range states {
+			states[i].scan(uint64(base), win, step)
+		}
+		if len(win) <= step {
+			break
+		}
+	}
+	offsets := make([][]uint64, len(states))
+	for i := range states {
+		offsets[i] = states[i].offsets
+	}
+	return offsets, nil
 }
 
 // GetImageContainingTextAddr returns a dylib whose __TEXT segment contains a given virtual address.
