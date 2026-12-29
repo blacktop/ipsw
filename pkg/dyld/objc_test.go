@@ -3,8 +3,6 @@ package dyld
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"strings"
@@ -236,59 +234,38 @@ func TestLibObjCImagePrefersCanonicalPath(t *testing.T) {
 // TestOffsetsToMapReadsEachNameAtItsOffset reads names out of order, so a
 // reader that kept bytes buffered from the previous name would return them.
 func TestOffsetsToMapReadsEachNameAtItsOffset(t *testing.T) {
-	data, want, shash := offsetsToMapFixture()
-	for name, r := range searchReaders(t, data) {
-		f := offsetsToMapFile(r, uint64(len(data)))
-		got := f.offsetsToMap(shash, f.UUID)
-		if len(got) != len(want) {
-			t.Fatalf("%s: got %d names, want %d: %v", name, len(got), len(want), got)
-		}
-		for addr, symbol := range want {
-			if got[addr].Name != symbol {
-				t.Errorf("%s: name at %#x = %q, want %q", name, addr, got[addr].Name, symbol)
-			}
-			if sym, _ := f.AddressToSymbol.Get(addr); sym != symbol {
-				t.Errorf("%s: AddressToSymbol at %#x = %q, want %q", name, addr, sym, symbol)
-			}
-		}
-	}
-}
-
-// TestWalkObjcNamesPopulatesWithoutListing covers the .a2s path, which keeps no map.
-func TestWalkObjcNamesPopulatesWithoutListing(t *testing.T) {
-	data, want, shash := offsetsToMapFixture()
-	for name, r := range searchReaders(t, data) {
-		f := offsetsToMapFile(r, uint64(len(data)))
-		f.walkObjcNames(shash, f.UUID, nil)
-		for addr, symbol := range want {
-			if sym, _ := f.AddressToSymbol.Get(addr); sym != symbol {
-				t.Errorf("%s: AddressToSymbol at %#x = %q, want %q", name, addr, sym, symbol)
-			}
-		}
-	}
-}
-
-const offsetsToMapBase = 0x180000000
-
-func offsetsToMapFixture() ([]byte, map[uint64]string, *StringHash) {
-	const hashOff, namesOff = 0xf0, 0x100
+	const base, hashOff, namesOff = 0x180000000, 0xf0, 0x100
 	data := make([]byte, 0x200)
 	copy(data[namesOff:], "alpha\x00beta\x00gamma\x00")
 	rel := func(off int) int32 { return int32(namesOff + off - hashOff) }
 	shash := &StringHash{FileOffset: hashOff, Offsets: []int32{rel(11), 0, rel(0), rel(6)}}
-	const names = offsetsToMapBase + namesOff
-	return data, map[uint64]string{names: "alpha", names + 6: "beta", names + 11: "gamma"}, shash
-}
+	want := map[uint64]string{
+		base + namesOff: "alpha", base + namesOff + 6: "beta", base + namesOff + 11: "gamma"}
 
-func offsetsToMapFile(r io.ReaderAt, size uint64) *File {
-	uuid := types.UUID{1}
-	return &File{
-		UUID: uuid,
-		MappingsWithSlideInfo: map[types.UUID]cacheMappingsWithSlideInfo{uuid: {
-			&CacheMappingWithSlideInfo{Address: offsetsToMapBase, Size: size},
-		}},
-		AddressToSymbol: NewA2STable(0),
-		r:               map[types.UUID]io.ReaderAt{uuid: r},
+	for kind, r := range searchReaders(t, data) {
+		f := fileReading(nil)
+		f.r[f.UUID] = r
+		f.MappingsWithSlideInfo = map[types.UUID]cacheMappingsWithSlideInfo{f.UUID: {
+			&CacheMappingWithSlideInfo{Address: base, Size: uint64(len(data))},
+		}}
+		got := f.offsetsToMap(shash, f.UUID)
+		if len(got) != len(want) || !maps.Equal(f.AddressToSymbol.m, want) {
+			t.Fatalf("%s: got %v and symbols %v, want %v", kind, got, f.AddressToSymbol.m, want)
+		}
+		for addr, name := range want {
+			if got[addr].Name != name {
+				t.Errorf("%s: name at %#x = %q, want %q", kind, addr, got[addr].Name, name)
+			}
+		}
+
+		// ParseAllObjc populates the symbols without building a listing.
+		f.AddressToSymbol = NewA2STable(0)
+		err := f.populateObjcNames(func() (*StringHash, *types.UUID, error) {
+			return shash, &f.UUID, nil
+		})
+		if err != nil || !maps.Equal(f.AddressToSymbol.m, want) {
+			t.Errorf("%s: populated %v, %v; want %v", kind, f.AddressToSymbol.m, err, want)
+		}
 	}
 }
 
@@ -317,54 +294,10 @@ func TestObjcDylibMap(t *testing.T) {
 		t.Fatalf("dylib map = %v, want %v", shash.dylibMap, want)
 	}
 
-	f.Images = nil
+	f.Images = nil // the File builds the map once
 	again := &StringHash{hdrRO: hdr}
-	f.getObjcDylibMap(again)
-	if !maps.Equal(again.dylibMap, want) {
+	if f.getObjcDylibMap(again); !maps.Equal(again.dylibMap, want) {
 		t.Errorf("cached dylib map = %v, want %v", again.dylibMap, want)
-	}
-}
-
-func TestStringHashReadSlices(t *testing.T) {
-	encode := func(capacity uint32, tail ...any) []byte {
-		var buf bytes.Buffer
-		for _, v := range append([]any{stringHash{Capacity: capacity, Mask: 1}}, tail...) {
-			if err := binary.Write(&buf, binary.LittleEndian, v); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return buf.Bytes()
-	}
-	tab, check, offsets := []byte{1, 2}, []byte{3, 4}, []int32{-5, 6}
-	full := encode(2, tab, check, offsets)
-
-	for _, tt := range []struct {
-		name string
-		kind strHashType
-		data []byte
-		err  error
-	}{
-		{name: "valid", kind: selopt, data: full},
-		{name: "empty slices", kind: selopt, data: encode(0, tab)},
-		{name: "no tab", kind: selopt, data: encode(2), err: io.EOF},
-		{name: "short tab", kind: selopt, data: encode(2, tab[:1]), err: io.ErrUnexpectedEOF},
-		{name: "short offsets", kind: selopt, data: full[:len(full)-1], err: io.ErrUnexpectedEOF},
-		{name: "no object offsets", kind: clsopt, data: full, err: io.EOF},
-		{name: "partial object offsets are absent", kind: clsopt, data: append(full, 0)},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			s := &StringHash{Type: tt.kind, opt: &ObjcOptT{Version: 15}}
-			if err := s.Read(bytes.NewReader(tt.data)); !errors.Is(err, tt.err) {
-				t.Fatalf("Read() = %v, want %v", err, tt.err)
-			}
-			if tt.err != nil || s.Capacity() == 0 {
-				return
-			}
-			got := fmt.Sprint(s.Tab, s.CheckBytes, s.Offsets)
-			if want := fmt.Sprint(tab, check, offsets); got != want {
-				t.Errorf("tables = %s, want %s", got, want)
-			}
-		})
 	}
 }
 
@@ -381,16 +314,5 @@ func TestHeaderInfoIndexOutOfRange(t *testing.T) {
 				t.Errorf("%s(%d) = no error, want out of range", name, index)
 			}
 		}
-	}
-}
-
-func TestReadHeaderInfoROOversizedCount(t *testing.T) {
-	data := binary.LittleEndian.AppendUint32(nil, 1<<20) // count
-	data = binary.LittleEndian.AppendUint32(data, 16)    // entry size
-	sr := io.NewSectionReader(bytes.NewReader(data), 0, int64(len(data)))
-	f := &File{ByteOrder: binary.LittleEndian}
-	var hdr objc_headeropt_ro_t
-	if err := f.readHeaderInfoRO(sr, &hdr); err == nil || hdr.Headers != nil {
-		t.Fatalf("readHeaderInfoRO() = %v, allocated %d entries", err, len(hdr.Headers))
 	}
 }

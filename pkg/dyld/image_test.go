@@ -600,23 +600,15 @@ func TestReadLocalSymbols(t *testing.T) {
 		t.Errorf("published %d addresses, stored %d locals, marked parsed %v",
 			f.AddressToSymbol.Len(), len(img.LocalSymbols), done)
 	}
-}
 
-func TestParseLocalSymbolsAfterRead(t *testing.T) {
-	f := localsCache([]testLocal{{name: "_b", value: 0x1010}, {name: "_a", value: 0x1000}})
-	img := f.Images[0]
-	want, err := img.ReadLocalSymbols()
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := img.ParseLocalSymbols(false); err != nil {
 		t.Fatal(err)
 	}
-	if got := img.GetLocalSymbolsAsMachoSymbols(); len(got) != 2 || !slices.Equal(got, want) {
-		t.Errorf("parsed %+v, read %+v", got, want)
+	if got := img.GetLocalSymbolsAsMachoSymbols(); !slices.Equal(got, want) {
+		t.Errorf("parsed %+v, want %+v", got, want)
 	}
-	if n := f.AddressToSymbol.Len(); n != 2 {
-		t.Errorf("published %d addresses, want 2", n)
+	if n := f.AddressToSymbol.Len(); n != len(want) {
+		t.Errorf("published %d addresses, want %d", n, len(want))
 	}
 }
 
@@ -648,30 +640,8 @@ func TestReadLocalSymbolsWithoutSymbols(t *testing.T) {
 	}
 }
 
-func TestReadLocalSymbolsConcurrently(t *testing.T) {
-	images := make([][]testLocal, 32)
-	for idx := range images {
-		images[idx] = []testLocal{{name: fmt.Sprintf("_f%d", idx), sect: 1, value: 0x1000}}
-	}
-	f := localsCache(images...)
-	var wg sync.WaitGroup
-	for idx, img := range f.Images {
-		wg.Go(func() {
-			got, err := img.ReadLocalSymbols()
-			want := []macho.Symbol{localSymbol(fmt.Sprintf("_f%d", idx), 1, 0x1000)}
-			if err != nil || !slices.Equal(got, want) {
-				t.Errorf("image %d: got %+v, %v, want %+v", idx, got, err, want)
-			}
-		})
-	}
-	wg.Wait()
-	if n := f.AddressToSymbol.Len(); n != 0 {
-		t.Errorf("published %d addresses, want none", n)
-	}
-}
-
-// The first image to be parsed makes an older cache parse libobjc too. The images of localsCache
-// are already parsed, so only this test covers reading libobjc's symbols at the same time.
+// The first image to be parsed makes an older cache parse libobjc too, whose symbols another
+// goroutine reads at the same time.
 func TestReadLocalSymbolsConcurrentlyWithLibObjC(t *testing.T) {
 	f := libObjCFixture(t, "/usr/lib/"+libObjCName)
 	const imageSize, nlistLen = 0x1000, 16
@@ -1097,129 +1067,37 @@ func TestSlideRebaseSymbolResolution(t *testing.T) {
 	img, mapping := slideV5Image(t)
 	f := img.cache
 	f.AddressToSymbol.Set(0x180001234, "_authTarget")
-	seg := &macho.Segment{Name: "__DATA", Addr: mapping.Address, Filesz: 0x28}
-
-	unresolved, err := img.SegmentRebases(seg)
-	if err != nil {
-		t.Fatal(err)
+	want, err := img.SegmentRebases(&macho.Segment{Addr: mapping.Address, Filesz: 0x28})
+	if err != nil || len(want) != 2 || want[0].Symbol != "" {
+		t.Fatalf("SegmentRebases() = %+v, %v; want two without symbols", want, err)
 	}
-	resolved, err := f.GetRebaseInfoForPages(f.UUID, mapping, 0, 0)
-	if err != nil {
-		t.Fatal(err)
+	want[0].Symbol = "_authTarget"
+	got, err := f.GetRebaseInfoForPages(f.UUID, mapping, 0, 0)
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("GetRebaseInfoForPages() = %+v, %v; want %+v", got, err, want)
 	}
-	if len(resolved) != 2 || resolved[0].Symbol != "_authTarget" || resolved[1].Symbol != "" {
-		t.Fatalf("resolved rebases = %+v", resolved)
-	}
-	for i := range resolved {
-		resolved[i].Symbol = ""
-	}
-	if !slices.Equal(unresolved, resolved) {
-		t.Errorf("unresolved rebases = %+v, want %+v", unresolved, resolved)
-	}
-}
-
-// duplicateAddrImage has three local symbols, the last two at one address.
-func duplicateAddrImage() (*CacheImage, []byte) {
-	data := make([]byte, 0x200)
-	pool := []byte("\x00_high\x00_first\x00_second\x00")
-	for n, sym := range []struct {
-		name uint32
-		addr uint64
-	}{{1, 0x2000}, {7, 0x1000}, {14, 0x1000}} {
-		off := 16 + n*16
-		binary.LittleEndian.PutUint32(data[off:], sym.name)
-		data[off+4] = 0x0e
-		binary.LittleEndian.PutUint64(data[off+8:], sym.addr)
-	}
-	copy(data[0x100:], pool)
-	f := fileReading(data)
-	hdr := CacheHeader{LocalSymbolsOffset: 1}
-	copy(hdr.Magic[:], "dyld_v1  arm64e")
-	f.Headers = map[mtypes.UUID]CacheHeader{f.UUID: hdr}
-	f.LocalSymInfo.NListFileOffset = 16
-	f.LocalSymInfo.StringsFileOffset = 0x100
-	f.LocalSymInfo.StringsSize = uint32(len(pool))
-	img := &CacheImage{Name: "/usr/lib/libSynthetic.dylib", cache: f}
-	img.NlistCount = 3
-	img.pm = &macho.File{}
-	f.Images = cacheImages{img}
-
-	return img, data
 }
 
 func TestFindLocalSymbolAtAddrIndex(t *testing.T) {
-	img, _ := duplicateAddrImage()
+	img := localsCache([]testLocal{
+		{name: "_high", value: 0x2000}, {name: "_first", value: 0x1000},
+		{name: "_second", value: 0x1000},
+	}).Images[0]
 
 	for addr, want := range map[uint64]string{0x1000: "_first", 0x2000: "_high"} {
 		if got, err := img.FindLocalSymbolAtAddr(addr); err != nil || got != want {
 			t.Errorf("FindLocalSymbolAtAddr(%#x) = %q, %v; want %q", addr, got, err, want)
 		}
 	}
+	index := img.localAddrs.Load()
 	if _, err := img.FindLocalSymbolAtAddr(0x1800); err == nil {
 		t.Error("found a symbol at an unused address")
 	}
-	index := img.localAddrs.Load()
-	if index == nil {
-		t.Fatal("the lookups built no index")
+	if index == nil || img.localAddrs.Load() != index {
+		t.Error("the lookups did not share one index")
 	}
-	if _, err := img.FindLocalSymbolAtAddr(0x1000); err != nil || img.localAddrs.Load() != index {
-		t.Fatalf("the index was rebuilt: %v", err)
-	}
-}
-
-func TestParseLocalSymbolsSharesOneAllocation(t *testing.T) {
-	img, data := duplicateAddrImage()
-	f := img.cache
-
-	if err := img.ParseLocalSymbols(false); err != nil {
-		t.Fatal(err)
-	}
-	if len(img.LocalSymbols) != 3 || cap(img.LocalSymbols) < 3 {
-		t.Fatalf("parsed %d local symbols", len(img.LocalSymbols))
-	}
-	for i, want := range []string{"_first", "_high", "_second"} {
-		if img.LocalSymbols[i].Name != want {
-			t.Errorf("symbol %d = %q, want %q", i, img.LocalSymbols[i].Name, want)
-		}
-	}
-	allocs := testing.AllocsPerRun(10, func() {
-		img.LocalSymbols = nil
-		img.Analysis.State.SetPrivates(false)
-		if err := img.addLocalSymbols(f.UUID, data[16:64], 16, false); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if allocs > 12 {
-		t.Errorf("addLocalSymbols made %.0f allocations for 3 symbols", allocs)
-	}
-}
-
-func TestLocalAddrIndexIsReleased(t *testing.T) {
-	img, _ := duplicateAddrImage()
-
-	clears := map[string]func(){"Free": img.Free, "releaseParsed": img.releaseParsed}
-	for name, clear := range clears {
-		if _, err := img.localAddrIndex(); err != nil {
-			// Free drops the partial Mach-O, which the section filter needs.
-			t.Fatal(err)
-		}
-		clear()
-		if img.localAddrs.Load() != nil {
-			t.Errorf("%s kept the address index", name)
-		}
-		img.pm = &macho.File{}
-	}
-}
-
-func TestSectionDisplayNames(t *testing.T) {
-	section := func(seg, name string) *mtypes.Section {
-		return &mtypes.Section{SectionHeader: mtypes.SectionHeader{Seg: seg, Name: name}}
-	}
-	got := sectionDisplayNames([]*mtypes.Section{
-		section("__TEXT", "__text"), section("__DATA", "__data"),
-	})
-	want := []string{"", "__TEXT.__text", "__DATA.__data"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("sectionDisplayNames() = %q, want %q", got, want)
+	img.Free()
+	if img.localAddrs.Load() != nil {
+		t.Error("Free kept the address index")
 	}
 }

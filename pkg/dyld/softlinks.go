@@ -244,12 +244,19 @@ func applySoftLinkHelpers(records map[string]*SoftLinkRecord, helpers []softLink
 	}
 	lowered := make([]loweredSoftLinkHelper, len(helpers))
 	for i, helper := range helpers {
-		lowered[i] = lowerSoftLinkHelper(helper)
+		short := softLinkShortName(helper.Name)
+		lowered[i] = loweredSoftLinkHelper{
+			softLinkSymbol: helper,
+			short:          short,
+			lowerShort:     strings.ToLower(short),
+			lowerName:      strings.ToLower(helper.Name),
+		}
 	}
 	for suffix, rec := range records {
-		target := lowerSoftLinkSuffix(suffix)
+		lowerSuffix := strings.ToLower(suffix)
+		framework := strings.ToLower(softLinkFrameworkPrefix(suffix))
 		for _, helper := range lowered {
-			applySoftLinkHelper(rec, helper, target)
+			applySoftLinkHelper(rec, helper, lowerSuffix, framework)
 		}
 	}
 }
@@ -260,47 +267,25 @@ type loweredSoftLinkHelper struct {
 	short, lowerShort, lowerName string
 }
 
-func lowerSoftLinkHelper(helper softLinkSymbol) loweredSoftLinkHelper {
-	short := softLinkShortName(helper.Name)
-	return loweredSoftLinkHelper{
-		softLinkSymbol: helper,
-		short:          short,
-		lowerShort:     strings.ToLower(short),
-		lowerName:      strings.ToLower(helper.Name),
-	}
-}
-
-// loweredSoftLinkSuffix holds the lower-case forms of a soft-link global's suffix.
-type loweredSoftLinkSuffix struct {
-	name, framework string
-}
-
-func lowerSoftLinkSuffix(suffix string) loweredSoftLinkSuffix {
-	return loweredSoftLinkSuffix{
-		name:      strings.ToLower(suffix),
-		framework: strings.ToLower(softLinkFrameworkPrefix(suffix)),
-	}
-}
-
+// applySoftLinkHelper records the helper if it belongs to the global with the
+// lower-case suffix and framework.
 func applySoftLinkHelper(
-	record *SoftLinkRecord, helper loweredSoftLinkHelper, suffix loweredSoftLinkSuffix,
-) {
-	switch classifySoftLinkHelper(helper, suffix) {
-	case "init":
-		if shouldReplaceSoftLinkHelper(record.InitFuncAddr, helper.Address) {
-			record.InitFuncAddr = helper.Address
-			record.InitFuncName = helper.Name
-		}
-	case "once":
-		if shouldReplaceSoftLinkHelper(record.OnceAddr, helper.Address) {
-			record.OnceAddr = helper.Address
-			record.OnceName = helper.Name
-		}
-	case "library":
-		if shouldReplaceSoftLinkHelper(record.FrameworkLibAddr, helper.Address) {
-			record.FrameworkLibAddr = helper.Address
-			record.FrameworkLibName = helper.Name
-		}
+	record *SoftLinkRecord, helper loweredSoftLinkHelper, suffix, framework string) {
+	var addr *uint64
+	var name *string
+	switch {
+	case strings.Contains(helper.lowerShort, "once") && strings.Contains(helper.lowerName, suffix):
+		addr, name = &record.OnceAddr, &record.OnceName
+	case strings.HasPrefix(helper.short, "init") && strings.Contains(helper.lowerShort, suffix):
+		addr, name = &record.InitFuncAddr, &record.InitFuncName
+	case strings.Contains(helper.lowerShort, "library") &&
+		strings.Contains(helper.lowerShort, framework):
+		addr, name = &record.FrameworkLibAddr, &record.FrameworkLibName
+	default:
+		return
+	}
+	if shouldReplaceSoftLinkHelper(*addr, helper.Address) {
+		*addr, *name = helper.Address, helper.Name
 	}
 }
 
@@ -323,22 +308,6 @@ func softLinkShortName(name string) string {
 	}
 	name = strings.TrimSuffix(name, "()")
 	return strings.TrimSpace(name)
-}
-
-func classifySoftLinkHelper(helper loweredSoftLinkHelper, suffix loweredSoftLinkSuffix) string {
-	switch {
-	case strings.Contains(helper.lowerShort, "once") &&
-		strings.Contains(helper.lowerName, suffix.name):
-		return "once"
-	case strings.HasPrefix(helper.short, "init") &&
-		strings.Contains(helper.lowerShort, suffix.name):
-		return "init"
-	case strings.Contains(helper.lowerShort, "library") && suffix.framework != "" &&
-		strings.Contains(helper.lowerShort, suffix.framework):
-		return "library"
-	default:
-		return ""
-	}
 }
 
 func softLinkFrameworkPrefix(suffix string) string {

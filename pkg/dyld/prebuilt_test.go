@@ -201,7 +201,7 @@ func TestPrebuiltArrayExtent(t *testing.T) {
 			if _, err := sr.Seek(tc.offset, io.SeekStart); err != nil {
 				t.Fatal(err)
 			}
-			err := checkPrebuiltArray(sr, tc.size, tc.count, "testCount")
+			err := checkArrayExtent(sr, tc.size, tc.count, "testCount")
 			if (err != nil) != tc.wantError || (err != nil && !strings.Contains(err.Error(), "testCount")) {
 				t.Fatalf("unexpected error: %v", err)
 			}

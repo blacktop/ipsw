@@ -67,18 +67,3 @@ func TestResolveByImageFollowsCacheOrder(t *testing.T) {
 		t.Fatalf("resolveByImage() error = %v, want %v", err, failed)
 	}
 }
-
-func TestFunctionContaining(t *testing.T) {
-	funcs := []types.Function{{StartAddr: 0x10, EndAddr: 0x20}, {StartAddr: 0x30, EndAddr: 0x40}}
-	for addr, want := range map[uint64]uint64{
-		0xf: 0, 0x10: 0x10, 0x1f: 0x10, 0x20: 0, 0x30: 0x30, 0x3f: 0x30, 0x40: 0,
-	} {
-		fn, ok := functionContaining(funcs, addr)
-		if ok != (want != 0) || fn.StartAddr != want {
-			t.Errorf("functionContaining(%#x) = %#x, %v; want %#x", addr, fn.StartAddr, ok, want)
-		}
-	}
-	if _, ok := functionContaining(nil, 1); ok {
-		t.Error("functionContaining found a function in an empty list")
-	}
-}

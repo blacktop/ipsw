@@ -186,20 +186,14 @@ var MachoCmd = &cobra.Command{
 				images = append(images, image)
 			}
 
-			extraction := machoExtraction{
-				f: f,
-				// default to folder of shared cache
-				folder: cmp.Or(extractPath, filepath.Dir(dscPath)),
-				all:    dumpALL,
-				force:  forceExtract,
-			}
-			var root *os.Root
+			extraction := machoExtraction{f: f, all: dumpALL, force: forceExtract}
 			if extractDylib {
-				root, err = utils.OpenFolder(extraction.folder, os.ModePerm)
+				folder := cmp.Or(extractPath, filepath.Dir(dscPath)) // default to folder of shared cache
+				extraction.root, err = utils.OpenFolder(folder, os.ModePerm)
 				if err != nil {
-					return fmt.Errorf("failed to open output folder %s: %w", extraction.folder, err)
+					return fmt.Errorf("failed to open output folder %s: %w", folder, err)
 				}
-				defer root.Close()
+				defer extraction.root.Close()
 			}
 
 			for _, image := range dyld.FreeEach(images) {
@@ -220,7 +214,7 @@ var MachoCmd = &cobra.Command{
 				}
 
 				if extractDylib {
-					if err := extraction.extract(root, image, m); err != nil {
+					if err := extraction.extract(image, m); err != nil {
 						return err
 					}
 					continue
@@ -585,21 +579,21 @@ func reexportLibraryName(importedLibraries []string, ordinal uint64) (string, er
 	return importedLibraries[int(ordinal)-1], nil
 }
 
-// machoExtraction writes images of an open cache below folder.
+// machoExtraction writes images of an open cache below root.
 type machoExtraction struct {
-	f      *dyld.File
-	folder string
-	all    bool
-	force  bool
+	f     *dyld.File
+	root  *os.Root
+	all   bool
+	force bool
 }
 
-// extract writes the image unless it is extracted already. root is the open folder.
-func (e machoExtraction) extract(root *os.Root, image *dyld.CacheImage, m *macho.File) error {
-	name, exists, err := findOutput(root, image.Name, e.all)
+// extract writes the image unless it is extracted already.
+func (e machoExtraction) extract(image *dyld.CacheImage, m *macho.File) error {
+	name, exists, err := findOutput(e.root, image.Name, e.all)
 	if err != nil {
 		return fmt.Errorf("failed to extract dylib %q: %w", image.Name, err)
 	}
-	fname := filepath.Join(e.folder, name)
+	fname := filepath.Join(e.root.Name(), name)
 	if exists && !e.force {
 		if !e.all {
 			log.Warnf("dylib already exists: %s", fname)

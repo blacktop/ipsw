@@ -316,7 +316,9 @@ func extractFromCache(dscPath string, dylibs []string, o extractOptions) error {
 		}
 	}
 
-	extraction := newCacheExtraction(f, folder, o)
+	extraction := cacheExtraction{
+		f: f, folder: folder, o: o, stubs: stubSymbols(f.GetStubIslands),
+	}
 	if o.all {
 		return extraction.extractAll(dscPath)
 	}
@@ -343,10 +345,6 @@ type cacheExtraction struct {
 	// stubs returns the stub islands, which are the same for each image. The
 	// result is shared and must not be changed.
 	stubs func() ([]macho.Symbol, error)
-}
-
-func newCacheExtraction(f *dyld.File, folder string, o extractOptions) cacheExtraction {
-	return cacheExtraction{f: f, folder: folder, o: o, stubs: stubSymbols(f.GetStubIslands)}
 }
 
 // stubSymbols returns the stub islands in address order, which is a total order
@@ -539,14 +537,10 @@ type symbolSections struct {
 func newSymbolSections(sections []*types.Section) symbolSections {
 	s := symbolSections{sections[:min(len(sections), math.MaxUint8)], math.MaxUint64, 0}
 	for _, sec := range s.sections {
-		if sec.Size == 0 {
-			continue
+		if sec.Size > 0 {
+			last := sec.Addr + min(sec.Size-1, math.MaxUint64-sec.Addr)
+			s.first, s.last = min(s.first, sec.Addr), max(s.last, last)
 		}
-		last := sec.Addr + sec.Size - 1
-		if last < sec.Addr {
-			last = math.MaxUint64
-		}
-		s.first, s.last = min(s.first, sec.Addr), max(s.last, last)
 	}
 	return s
 }

@@ -358,14 +358,13 @@ func readStringPool(r io.ReaderAt, poolBase, poolSize, nameIdx int64, buf []byte
 		return "", buf, fmt.Errorf("string index %d out of range (pool size %d)", nameIdx, poolSize)
 	}
 	if data, ok := mappedBytes(r); ok {
-		s, err := mappedPoolString(data, readOff, maxLen)
-		return s, buf, err
+		if readOff < 0 || readOff >= int64(len(data)) {
+			return "", buf, fmt.Errorf("failed to read string at offset %#x: %w", readOff, io.EOF)
+		}
+		data = data[readOff:]
+		name, _, _ := bytes.Cut(data[:min(maxLen, int64(len(data)))], []byte{0})
+		return string(name), buf, nil
 	}
-	return readPoolString(r, readOff, maxLen, buf)
-}
-
-// readPoolString is readStringPool for a reader that is not mapped.
-func readPoolString(r io.ReaderAt, readOff, maxLen int64, buf []byte) (string, []byte, error) {
 	const initSize = 512
 	if len(buf) < initSize {
 		buf = make([]byte, initSize)
@@ -386,20 +385,4 @@ func readPoolString(r io.ReaderAt, readOff, maxLen int64, buf []byte) (string, [
 			return string(buf[:nr]), buf, nil
 		}
 	}
-}
-
-// mappedPoolString is readStringPool for a mapped file: the name is copied straight out
-// of the mapping, ending at its NUL, the pool's end or the file's end.
-func mappedPoolString(data []byte, off, maxLen int64) (string, error) {
-	if off < 0 || off >= int64(len(data)) {
-		return "", fmt.Errorf("failed to read string at offset %#x: %w", off, io.EOF)
-	}
-	str := data[off:]
-	if maxLen < int64(len(str)) {
-		str = str[:maxLen]
-	}
-	if end := bytes.IndexByte(str, 0); end >= 0 {
-		str = str[:end]
-	}
-	return string(str), nil
 }

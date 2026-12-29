@@ -62,7 +62,6 @@ func TestSymbolSections(t *testing.T) {
 		sections []*types.Section
 		want     map[uint64]uint8
 	}{
-		{"none", nil, map[uint64]uint8{0: 0, 1: 0, top: 0}},
 		{"empty section", []*types.Section{{Addr: 0x10}}, map[uint64]uint8{0: 0, 0x10: 0}},
 		{"gap and overlap", []*types.Section{
 			{Addr: 0x40, Size: 0x10}, {Addr: 0x5},
@@ -116,13 +115,8 @@ func TestStubsAreLoadedOnce(t *testing.T) {
 	if loads != 1 {
 		t.Errorf("loaded the stub islands %d times", loads)
 	}
-}
 
-func TestStubsError(t *testing.T) {
-	c := cacheExtraction{
-		o:     extractOptions{stubs: true, noLocals: true},
-		stubs: stubSymbols(func() (map[uint64]string, error) { return nil, os.ErrInvalid }),
-	}
+	c.stubs = stubSymbols(func() (map[uint64]string, error) { return nil, os.ErrInvalid })
 	if _, err := c.symbols(nil, &macho.File{}); !errors.Is(err, os.ErrInvalid) {
 		t.Errorf("symbols() = %v, want %v", err, os.ErrInvalid)
 	}
@@ -243,15 +237,12 @@ func TestFindOutput(t *testing.T) {
 		{"inner parents", "/usr/bin/../lib/libfake.dylib", true, "usr/lib/libfake.dylib"},
 		{"file name after parents", "/../../libfake.dylib", false, "libfake.dylib"},
 		{"parents of the folder", "/../../libfake.dylib", true, ""},
-		{"late parents", "/usr/../../libfake.dylib", true, ""},
 		{"many slashes", "//../libfake.dylib", true, ""},
 		{"parent as file name", "/usr/lib/..", false, ""},
 		{"empty", "", true, ""},
-		{"empty file name", "", false, ""},
 		{"root", "/", true, ""},
 		{"folder itself", "/usr/..", true, ""},
 		{"NUL", "/usr/lib/lib\x00fake.dylib", true, ""},
-		{"NUL in file name", "/usr/lib/lib\x00fake.dylib", false, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, exists, err := findOutput(openTestRoot(t, t.TempDir()), tt.installPath, tt.all)

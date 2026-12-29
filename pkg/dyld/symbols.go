@@ -364,22 +364,8 @@ func (f *File) GetSymbolAddress(name string) (uint64, *CacheImage, error) {
 func (f *File) GetSymbol(name string) (*Symbol, error) {
 	// search each image
 	for _, image := range f.Images {
-		if lsym, err := image.GetLocalSymbol(name); err == nil {
-			m, err := image.lockedPartialMacho()
-			if err != nil {
-				return nil, err
-			}
-			var sec string
-			if lsym.Sect > 0 && int(lsym.Sect) <= len(m.Sections) {
-				sec = fmt.Sprintf("%s.%s", m.Sections[lsym.Sect-1].Seg, m.Sections[lsym.Sect-1].Name)
-			}
-			return &Symbol{
-				Name:    lsym.Name,
-				Address: lsym.Value,
-				Type:    lsym.Type.String(sec),
-				Image:   image.Name,
-				Kind:    LOCAL,
-			}, nil
+		if sym, err := image.findLocalSymbol(name); sym != nil || err != nil {
+			return sym, err
 		}
 		// An image that only imports name lists it at address 0.
 		if sym, err := image.GetPublicSymbol(name); err == nil && sym.Address > 0 {
@@ -575,8 +561,13 @@ func (f *File) createA2SCache(cacheFile string) error {
 	}
 	if f.Headers[f.UUID].CacheType == CacheTypeUniversal {
 		log.Info("parsing stub islands...")
-		if err := f.addStubIslands(); err != nil {
-			return err
+		if err := f.ParseStubIslands(); err != nil {
+			return fmt.Errorf("failed to parse stub islands: %v", err)
+		}
+		for stub, target := range f.islandStubs {
+			if symName, ok := f.AddressToSymbol.Get(target); ok {
+				f.AddressToSymbol.Set(stub, symName+"_stub")
+			}
 		}
 	}
 	log.Info("parsing objc info...")
@@ -612,19 +603,6 @@ func (f *File) hasDyldInfo() bool {
 		m, err := image.GetPartialMacho()
 		return err != nil || m.DyldInfo() != nil || m.DyldInfoOnly() != nil
 	})
-}
-
-// addStubIslands names each stub island after the symbol it jumps to.
-func (f *File) addStubIslands() error {
-	if err := f.ParseStubIslands(); err != nil {
-		return fmt.Errorf("failed to parse stub islands: %v", err)
-	}
-	for stub, target := range f.islandStubs {
-		if symName, ok := f.AddressToSymbol.Get(target); ok {
-			f.AddressToSymbol.Set(stub, symName+"_stub")
-		}
-	}
-	return nil
 }
 
 // OpenOrCreateA2SCache returns an address to symbol map if the cache file exists otherwise it will create a NEW one

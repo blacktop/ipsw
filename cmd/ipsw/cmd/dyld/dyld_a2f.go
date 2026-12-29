@@ -23,12 +23,10 @@ package dyld
 
 import (
 	"bufio"
-	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 
 	"github.com/apex/log"
 	"github.com/blacktop/go-macho"
@@ -71,49 +69,15 @@ func lookupFunction(m *macho.File, addr uint64, nameAt func(uint64) string) (typ
 	if err != nil {
 		return types.Function{}, err
 	}
-	return withName(fn, nameAt), nil
-}
-
-// withName replaces the function's name when nameAt knows one for its start.
-func withName(fn types.Function, nameAt func(uint64) string) types.Function {
 	if name := nameAt(fn.StartAddr); name != "" {
 		fn.Name = name
 	}
-	return fn
+	return fn, nil
 }
-
-// functionContaining binary searches funcs, sorted by start address, for addr.
-func functionContaining(funcs []types.Function, addr uint64) (types.Function, bool) {
-	i, found := slices.BinarySearchFunc(funcs, addr, func(fn types.Function, addr uint64) int {
-		return cmp.Compare(fn.StartAddr, addr)
-	})
-	if !found {
-		i--
-	}
-	if i < 0 || addr >= funcs[i].EndAddr {
-		return types.Function{}, false
-	}
-	return funcs[i], true
-}
-
-// sortedFunctions returns the image's functions ordered by start address.
-func sortedFunctions(m *macho.File) []types.Function {
-	byStart := func(a, b types.Function) int { return cmp.Compare(a.StartAddr, b.StartAddr) }
-	funcs := m.GetFunctions()
-	if !slices.IsSortedFunc(funcs, byStart) {
-		funcs = slices.Clone(funcs)
-		slices.SortStableFunc(funcs, byStart)
-	}
-	return funcs
-}
-
-// imageResolver resolves the pointers that fall inside one image.
-type imageResolver func(img *dyld.CacheImage, ptrs []uint64) ([]dscFunc, error)
 
 // resolveByImage resolves each image's pointers, visiting images in cache order.
-func resolveByImage(
-	images []*dyld.CacheImage, ptrs map[*dyld.CacheImage][]uint64, resolve imageResolver,
-) ([]dscFunc, error) {
+func resolveByImage(images []*dyld.CacheImage, ptrs map[*dyld.CacheImage][]uint64,
+	resolve func(*dyld.CacheImage, []uint64) ([]dscFunc, error)) ([]dscFunc, error) {
 	var fs []dscFunc
 	for _, img := range images {
 		if len(ptrs[img]) == 0 {
@@ -128,31 +92,21 @@ func resolveByImage(
 	return fs, nil
 }
 
-// functionResolver looks pointers up in an image's functions and releases the image
-// before returning.
-func functionResolver(f *dyld.File) imageResolver {
-	return func(img *dyld.CacheImage, ptrs []uint64) ([]dscFunc, error) {
-		m, err := img.GetMacho()
-		if err != nil {
-			return nil, err
-		}
-		defer img.Free()
-		defer func() {
-			if err := m.Close(); err != nil {
-				log.WithError(err).Debugf("failed to close %s", filepath.Base(img.Name))
-			}
-		}()
-		primeSymbolNames(img, false)
+// functionsAt returns the functions of img that contain ptrs, and frees img.
+func functionsAt(f *dyld.File, img *dyld.CacheImage, ptrs []uint64) ([]dscFunc, error) {
+	m, err := img.GetMacho()
+	if err != nil {
+		return nil, err
+	}
+	defer img.Free()
+	defer m.Close()
+	primeSymbolNames(img, false)
 
-		funcs := sortedFunctions(m)
-		nameAt := func(addr uint64) string { return functionNameAt(f, m, addr) }
-		var fs []dscFunc
-		for _, ptr := range ptrs {
-			fn, ok := functionContaining(funcs, ptr)
-			if !ok {
-				continue
-			}
-			fn = withName(fn, nameAt)
+	var fs []dscFunc
+	for _, ptr := range ptrs {
+		if fn, err := lookupFunction(m, ptr, func(addr uint64) string {
+			return functionNameAt(f, m, addr)
+		}); err == nil {
 			fs = append(fs, dscFunc{
 				Addr:  ptr,
 				Start: fn.StartAddr,
@@ -162,8 +116,8 @@ func functionResolver(f *dyld.File) imageResolver {
 				Image: img.Name,
 			})
 		}
-		return fs, nil
 	}
+	return fs, nil
 }
 
 // primeSymbolNames loads the cached per-image name sources that functionNameAt
@@ -306,7 +260,10 @@ var AddrToFuncCmd = &cobra.Command{
 				return err
 			}
 
-			fs, err := resolveByImage(f.Images, imap, functionResolver(f))
+			fs, err := resolveByImage(f.Images, imap,
+				func(img *dyld.CacheImage, ptrs []uint64) ([]dscFunc, error) {
+					return functionsAt(f, img, ptrs)
+				})
 			if err != nil {
 				return err
 			}

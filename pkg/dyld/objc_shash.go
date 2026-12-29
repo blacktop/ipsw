@@ -128,113 +128,101 @@ func (s *StringHash) Scramble() [256]uint32 {
 	return [256]uint32{0}
 }
 
-func (s *StringHash) Read(r io.ReadSeeker) error {
-	if err := s.readHeader(r); err != nil {
-		return err
-	}
-
-	if err := checkExtents(r,
-		int64(s.Mask())+1, int64(s.Capacity()), 4*int64(s.Capacity())); err != nil {
-		return err
-	}
-
-	s.Tab = make([]byte, int64(s.Mask())+1)
-	if _, err := io.ReadFull(r, s.Tab); err != nil {
-		return err
-	}
-
-	s.CheckBytes = make([]byte, s.Capacity())
-	if _, err := io.ReadFull(r, s.CheckBytes); err != nil {
-		return err
-	}
-
-	s.Offsets = make([]int32, s.Capacity())
-	if err := binary.Read(r, binary.LittleEndian, s.Offsets); err != nil {
-		return err
-	}
-
-	if s.Type == clsopt {
-		return s.readObjectOffsets(r)
-	}
-	return nil
-}
-
-// checkExtents fails on the first table that r cannot hold in full, so that a bad count
-// fails before anything is allocated. The tables have the given byte sizes and follow each
-// other from r's position, which is kept. The errors are the ones reading the table would
-// give: io.EOF when none of it is there, io.ErrUnexpectedEOF when part of it is.
-func checkExtents(r io.ReadSeeker, sizes ...int64) error {
-	start, err := r.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return err
-	}
-	end := start
-	for _, size := range sizes {
-		if size == 0 {
-			continue
-		}
-		if err := probeByte(r, end+size-1); err != nil {
-			if firstErr := probeByte(r, end); firstErr != nil {
-				return firstErr
-			}
-			if errors.Is(err, io.EOF) {
-				return io.ErrUnexpectedEOF
-			}
-			return err
-		}
-		end += size
-	}
-	_, err = r.Seek(start, io.SeekStart)
-	return err
-}
-
-// probeByte reports whether r has a byte at off.
-func probeByte(r io.ReadSeeker, off int64) error {
-	if _, err := r.Seek(off, io.SeekStart); err != nil {
-		return err
-	}
-	var b [1]byte
-	_, err := io.ReadFull(r, b[:])
-	return err
-}
-
-func (s *StringHash) readHeader(r io.Reader) error {
+func (s *StringHash) Read(r io.ReadSeeker) (err error) {
 	if s.opt.GetVersion() >= 16 {
 		var sh stringHashV16
 		if err := binary.Read(r, binary.LittleEndian, &sh); err != nil {
 			return fmt.Errorf("failed to read %T: %v", sh, err)
 		}
 		s.shash = sh
+	} else {
+		var sh stringHash
+		if err := binary.Read(r, binary.LittleEndian, &sh); err != nil {
+			return fmt.Errorf("failed to read %T: %v", sh, err)
+		}
+		s.shash = sh
+	}
+
+	s.Tab, s.CheckBytes, s.Offsets, err = readHashTables(r, s.Mask(), s.Capacity(), "string hash")
+	if err != nil {
+		return err
+	}
+
+	if s.Type != clsopt {
 		return nil
 	}
-	var sh stringHash
-	if err := binary.Read(r, binary.LittleEndian, &sh); err != nil {
-		return fmt.Errorf("failed to read %T: %v", sh, err)
-	}
-	s.shash = sh
-	return nil
-}
-
-func (s *StringHash) readObjectOffsets(r io.ReadSeeker) error {
+	order := binary.LittleEndian
 	s.ObjectOffsets = make([]ObjectData, s.Capacity())
-	if err := binary.Read(r, binary.LittleEndian, s.ObjectOffsets); err != nil {
+	if err := binary.Read(r, order, s.ObjectOffsets); err != nil {
 		if err == io.ErrUnexpectedEOF { // FIXME: gross hack (selectors don't use these fields)
 			s.ObjectOffsets = nil
 			return nil
 		}
 		return err
 	}
-
-	if err := binary.Read(r, binary.LittleEndian, &s.DuplicateCount); err != nil {
+	if err := binary.Read(r, order, &s.DuplicateCount); err != nil {
 		return err
 	}
-
-	size := int64(binary.Size(ObjectData(0))) * int64(s.DuplicateCount)
-	if err := checkExtents(r, size); err != nil {
+	const what = "string hash duplicate offsets"
+	count := uint64(s.DuplicateCount)
+	if err := checkTableExtents(r, tableExtent{what, 8 * count}); err != nil {
 		return err
 	}
-	s.DuplicateOffsets = make([]ObjectData, s.DuplicateCount)
-	return binary.Read(r, binary.LittleEndian, s.DuplicateOffsets)
+	s.DuplicateOffsets, err = readArray[ObjectData](r, order, count, what)
+	return err
+}
+
+// readHashTables reads the tab, check bytes and offsets that follow a hash table header,
+// after checking that r holds all three.
+func readHashTables(r io.ReadSeeker, mask, capacity uint32, kind string) (
+	tab, checkBytes []byte, offsets []int32, err error) {
+	order, tabSize, count := binary.LittleEndian, uint64(mask)+1, uint64(capacity)
+	tabName, checkName, offsetsName := kind+" tab", kind+" check bytes", kind+" offsets"
+	if err = checkTableExtents(r, tableExtent{tabName, tabSize},
+		tableExtent{checkName, count}, tableExtent{offsetsName, 4 * count}); err != nil {
+		return nil, nil, nil, err
+	}
+	if tab, err = readArray[byte](r, order, tabSize, tabName); err != nil {
+		return nil, nil, nil, err
+	}
+	if checkBytes, err = readArray[byte](r, order, count, checkName); err != nil {
+		return nil, nil, nil, err
+	}
+	if offsets, err = readArray[int32](r, order, count, offsetsName); err != nil {
+		return nil, nil, nil, err
+	}
+	return tab, checkBytes, offsets, nil
+}
+
+type tableExtent struct {
+	what string
+	size uint64 // in bytes
+}
+
+// checkTableExtents fails on the first of the consecutive tables at r's position that r
+// cannot hold in full, and keeps that position. The error wraps io.EOF when none of the
+// table is there and io.ErrUnexpectedEOF when only part of it is.
+func checkTableExtents(r io.ReadSeeker, tables ...tableExtent) error {
+	start, err := r.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	for _, table := range tables {
+		if err := checkArrayExtent(r, 1, table.size, table.what); err != nil {
+			if firstErr := checkArrayExtent(r, 1, 1, table.what); firstErr != nil {
+				return firstErr
+			}
+			if errors.Is(err, io.EOF) {
+				return fmt.Errorf("%s final byte: %w", table.what, io.ErrUnexpectedEOF)
+			}
+			return err
+		}
+		if _, err := r.Seek(int64(table.size), io.SeekCurrent); err != nil {
+			return err
+		}
+	}
+	_, err = r.Seek(start, io.SeekStart)
+	return err
 }
 
 func (s StringHash) String() string {

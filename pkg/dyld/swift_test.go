@@ -16,68 +16,54 @@ func TestSwiftOptimizationReadersRejectAbsentFields(t *testing.T) {
 	f := &File{UUID: uuid, IsDyld4: true, Headers: map[types.UUID]CacheHeader{
 		uuid: {MappingOffset: 0x140, SwiftOptsOffset: 0x5000, SwiftOptsSize: 0x1000},
 	}}
-	for _, tc := range []struct {
-		name string
-		read func() (*SwiftHashTable, error)
-	}{
-		{"type", f.getSwiftTypeHashTable},
-		{"metadata", f.getSwiftMetadataTable},
-		{"foreign type", f.getSwiftForeignTypeHashTable},
+	for name, kind := range map[string]swiftHashTableType{
+		"type": TypeConformance, "metadata": MetadataConformance, "foreign type": ForeignTypeConformance,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if table, err := tc.read(); table != nil || err == nil || err.Error() != "no swift optimization header" {
+		t.Run(name, func(t *testing.T) {
+			table, err := f.getSwiftHashTable(kind)
+			if table != nil || err == nil || err.Error() != "no swift optimization header" {
 				t.Fatalf("absent Swift opts = %v, %v", table, err)
 			}
 		})
 	}
 }
 
-// swiftHashTableFixture ends with Tab[2], CheckBytes[2] and Offsets[2]int32.
-func swiftHashTableFixture(t *testing.T) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	header := swiftHashTable{Capacity: 2, Mask: 1}
-	for _, v := range []any{header, []byte{1, 2}, []byte{3, 4}, []int32{-5, 6}} {
-		if err := binary.Write(&buf, binary.LittleEndian, v); err != nil {
+func TestSwiftHashTableRead(t *testing.T) {
+	tables := []byte{1, 2, 3, 4, 0xfb, 0xff, 0xff, 0xff, 6, 0, 0, 0}
+	for _, tt := range []struct {
+		name     string
+		capacity uint32
+		present  int
+		wantErr  string
+	}{
+		{"complete", 2, 12, ""},
+		{"partial offsets", 2, 11, "failed to read swift hash offsets final byte: unexpected EOF"},
+		{"no offsets", 2, 4, "failed to read swift hash offsets final byte: EOF"},
+		{"partial check bytes", 2, 3, "failed to read swift hash check bytes final byte: unexpected EOF"},
+		{"partial tab", 2, 1, "failed to read swift hash tab final byte: unexpected EOF"},
+		{"huge capacity", 1 << 20, 12,
+			"failed to read swift hash check bytes final byte: unexpected EOF"},
+	} {
+		data, err := binary.Append(nil, binary.LittleEndian,
+			swiftHashTable{Capacity: tt.capacity, Mask: 1})
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	return buf.Bytes()
-}
-
-func readSwiftHashTable(data []byte) (*SwiftHashTable, error) {
-	s := &SwiftHashTable{}
-	return s, s.Read(io.NewSectionReader(bytes.NewReader(data), 0, int64(len(data))))
-}
-
-func TestSwiftHashTableReadSlices(t *testing.T) {
-	s, err := readSwiftHashTable(swiftHashTableFixture(t))
-	want := []int32{-5, 6}
-	if err != nil || !slices.Equal(s.Tab, []byte{1, 2}) || !slices.Equal(s.Offsets, want) {
-		t.Fatalf("Read() = %v, tables %v %v", err, s.Tab, s.Offsets)
-	}
-}
-
-func TestSwiftHashTableReadTruncated(t *testing.T) {
-	data := swiftHashTableFixture(t)
-	for _, tc := range []struct {
-		name    string
-		missing int
-		want    string
-	}{
-		{"partial Offsets", 1, "failed to read []int32: unexpected EOF"},
-		{"no Offsets", 8, "failed to read []int32: EOF"},
-		{"partial CheckBytes", 9, "failed to read []uint8: unexpected EOF"},
-		{"no CheckBytes", 10, "failed to read []uint8: EOF"},
-		{"partial Tab", 11, "failed to read []uint8: unexpected EOF"},
-		{"no Tab", 12, "failed to read []uint8: EOF"},
-	} {
-		s, err := readSwiftHashTable(data[:len(data)-tc.missing])
-		if err == nil || err.Error() != tc.want || errors.Is(err, io.EOF) {
-			t.Errorf("%s: Read() = %v, want unwrapped %q", tc.name, err, tc.want)
+		data = append(data, tables[:tt.present]...)
+		s := &SwiftHashTable{}
+		err = s.Read(io.NewSectionReader(bytes.NewReader(data), 0, int64(len(data))))
+		if tt.wantErr != "" {
+			if err == nil || err.Error() != tt.wantErr || errors.Unwrap(err) != nil {
+				t.Errorf("%s: Read() = %v, want unwrapped %q", tt.name, err, tt.wantErr)
+			}
+			if s.Tab != nil || s.CheckBytes != nil || s.Offsets != nil {
+				t.Errorf("%s: Read() kept tables %v %v %v", tt.name, s.Tab, s.CheckBytes, s.Offsets)
+			}
+			continue
 		}
-		if s.Tab != nil || s.CheckBytes != nil || s.Offsets != nil {
-			t.Errorf("%s: Read() allocated tables", tc.name)
+		if err != nil || !slices.Equal(s.Tab, []byte{1, 2}) ||
+			!slices.Equal(s.CheckBytes, []byte{3, 4}) || !slices.Equal(s.Offsets, []int32{-5, 6}) {
+			t.Errorf("%s: Read() = %v, tables %v %v %v", tt.name, err, s.Tab, s.CheckBytes, s.Offsets)
 		}
 	}
 }
@@ -85,19 +71,4 @@ func TestSwiftHashTableReadTruncated(t *testing.T) {
 func TestDumpSwiftOffsetsWithoutSelectorTable(t *testing.T) {
 	f := &File{}                          // no ObjC optimization, so no selector table
 	f.dumpSwiftOffsets(&SwiftHashTable{}) // must not panic
-}
-
-func TestSwiftHashTableReadOversizedCapacity(t *testing.T) {
-	var buf bytes.Buffer
-	header := swiftHashTable{Capacity: 1 << 20, Mask: 1}
-	for _, v := range []any{header, []byte{1, 2}} {
-		if err := binary.Write(&buf, binary.LittleEndian, v); err != nil {
-			t.Fatal(err)
-		}
-	}
-	s := &SwiftHashTable{}
-	err := s.Read(io.NewSectionReader(bytes.NewReader(buf.Bytes()), 0, int64(buf.Len())))
-	if err == nil || s.Tab != nil || s.CheckBytes != nil {
-		t.Fatalf("Read() = %v, allocated %d and %d bytes", err, len(s.Tab), len(s.CheckBytes))
-	}
 }

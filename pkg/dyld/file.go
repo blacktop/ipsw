@@ -3,6 +3,7 @@ package dyld
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1535,63 +1536,81 @@ func (w *slideWalk) walkV2(info CacheSlideInfo2, starts, extras []uint16) error 
 	output(w.dump, "page_starts_count  = %d\n", info.PageStartsCount)
 	output(w.dump, "page_extras_count  = %d\n", info.PageExtrasCount)
 
-	return w.pages(starts, info.PageSize, func(page slidePage, start uint16) error {
-		return w.pageV2(info, extras, page, start)
+	return w.walkDelta(starts, info.PageSize, deltaSlide{
+		extras:      extras,
+		noRebase:    DYLD_CACHE_SLIDE_PAGE_ATTR_NO_REBASE,
+		indexMask:   0x3FFF,
+		deltaMask:   info.DeltaMask,
+		pointerSize: 8,
+		startFormat: "%#04X",
+		extraFormat: "%#04x",
+		entryFormat: "%#016x = %#016x",
+		decode: func(word []byte) (CacheSlidePointer, uint64, uint64) {
+			raw := w.f.ByteOrder.Uint64(word)
+			return CacheSlidePointer2(raw), raw, info.SlidePointer(raw)
+		},
 	})
 }
 
-// pageV2 walks the chains of one page; a chain that cannot be read ends there.
-func (w *slideWalk) pageV2(
-	info CacheSlideInfo2, extras []uint16, page slidePage, start uint16) error {
-	if start == DYLD_CACHE_SLIDE_PAGE_ATTR_NO_REBASE {
-		output(w.dump, "page[% 5d]: no rebasing\n", page.index)
-		return nil
-	}
-	if start&DYLD_CACHE_SLIDE_PAGE_ATTR_EXTRA == 0 {
-		output(w.dump, "page[% 5d]: start=%#04X\n", page.index, start)
-		w.chainV2(info, page, uint32(start*4))
-		return nil
-	}
-	output(w.dump, "page[% 5d]: ", page.index)
-	j := int(start & 0x3FFF)
-	for done := false; !done; j++ {
-		if j >= len(extras) {
-			return extrasRangeError(page, j, len(extras))
+// deltaSlide is what differs between slide info versions 2 and 4, whose links
+// are deltas packed into each pointer.
+type deltaSlide struct {
+	extras      []uint16
+	noRebase    uint16
+	indexMask   uint16 // selects an extras index or a chain start
+	deltaMask   uint64
+	pointerSize int
+	decode      func(word []byte) (pointer CacheSlidePointer, raw, target uint64)
+
+	startFormat, extraFormat, entryFormat string
+}
+
+// walkDelta walks the pages of a version 2 or 4 mapping, which share their flag bits.
+func (w *slideWalk) walkDelta(starts []uint16, pageSize uint32, s deltaSlide) error {
+	return w.pages(starts, pageSize, func(page slidePage, start uint16) error {
+		if start == s.noRebase {
+			output(w.dump, "page[% 5d]: no rebasing\n", page.index)
+			return nil
 		}
-		aStart := extras[j]
-		output(w.dump, "start=%#04x ", aStart&0x3FFF)
-		w.chainV2(info, page, uint32((aStart&0x3FFF)*4))
-		done = (extras[j] & DYLD_CACHE_SLIDE_PAGE_ATTR_END) != 0
-	}
-	output(w.dump, "\n")
-	return nil
+		if start&DYLD_CACHE_SLIDE_PAGE_ATTR_EXTRA == 0 {
+			output(w.dump, "page[% 5d]: start="+s.startFormat+"\n", page.index, start)
+			w.chainDelta(page, start*4, s)
+			return nil
+		}
+		output(w.dump, "page[% 5d]: ", page.index)
+		for j, done := int(start&s.indexMask), false; !done; j++ {
+			if j >= len(s.extras) {
+				return fmt.Errorf("slide info page %d uses extra start %d of %d",
+					page.index, j, len(s.extras))
+			}
+			extra := s.extras[j]
+			output(w.dump, "start="+s.extraFormat+" ", extra&s.indexMask)
+			w.chainDelta(page, (extra&s.indexMask)*4, s)
+			done = extra&DYLD_CACHE_SLIDE_PAGE_ATTR_END != 0
+		}
+		output(w.dump, "\n")
+		return nil
+	})
 }
 
-func extrasRangeError(page slidePage, index, count int) error {
-	return fmt.Errorf("slide info page %d uses extra start %d of %d", page.index, index, count)
-}
-
-func (w *slideWalk) chainV2(info CacheSlideInfo2, page slidePage, startOffset uint32) {
-	deltaShift := uint64(bits.TrailingZeros64(info.DeltaMask) - 2)
-	delta := uint32(1)
-	for delta != 0 {
-		at := int64(page.offset + uint64(startOffset))
-		if _, err := w.reader.ReadAt(w.word[:], at); err != nil {
+// chainDelta walks one version 2 or 4 chain, which ends where it cannot be read.
+func (w *slideWalk) chainDelta(page slidePage, start uint16, s deltaSlide) {
+	deltaShift := bits.TrailingZeros64(s.deltaMask) - 2
+	word := w.word[:s.pointerSize]
+	offset := uint32(start)
+	for delta := uint32(1); delta != 0; offset += delta {
+		fileOffset := page.offset + uint64(offset)
+		if _, err := w.reader.ReadAt(word, int64(fileOffset)); err != nil {
 			return
 		}
-		pointer := CacheSlidePointer2(w.f.ByteOrder.Uint64(w.word[:]))
-
-		delta = uint32(uint64(pointer) & info.DeltaMask >> deltaShift)
-		target := info.SlidePointer(uint64(pointer))
-
+		pointer, raw, target := s.decode(word)
+		delta = uint32(raw & s.deltaMask >> uint64(deltaShift))
 		if w.dump {
-			fmt.Printf("    [% 5d + %#04x]: %#016x = %#016x, sym: %s\n",
-				page.index, startOffset, pointer, target, w.symbol(target))
+			fmt.Printf("    [% 5d + %#04x]: "+s.entryFormat+", sym: %s\n",
+				page.index, offset, pointer, target, w.symbol(target))
 		} else {
-			from := uint64(startOffset)
-			w.add(from+page.offset, from+page.address, target, pointer)
+			w.add(fileOffset, page.address+uint64(offset), target, pointer)
 		}
-		startOffset += delta
 	}
 }
 
@@ -1661,60 +1680,20 @@ func (w *slideWalk) walkV4(info CacheSlideInfo4, starts, extras []uint16) error 
 	output(w.dump, "page_starts_count  = %d\n", info.PageStartsCount)
 	output(w.dump, "page_extras_count  = %d\n", info.PageExtrasCount)
 
-	return w.pages(starts, info.PageSize, func(page slidePage, start uint16) error {
-		return w.pageV4(info, extras, page, start)
+	return w.walkDelta(starts, info.PageSize, deltaSlide{
+		extras:      extras,
+		noRebase:    DYLD_CACHE_SLIDE4_PAGE_NO_REBASE,
+		indexMask:   DYLD_CACHE_SLIDE4_PAGE_INDEX,
+		deltaMask:   info.DeltaMask,
+		pointerSize: 4,
+		startFormat: "0x%04X",
+		extraFormat: "0x%04X",
+		entryFormat: "%#08x = %#08x",
+		decode: func(word []byte) (CacheSlidePointer, uint64, uint64) {
+			raw := w.f.ByteOrder.Uint32(word)
+			return CacheSlidePointer4(raw), uint64(raw), info.SlidePointer(uint64(raw))
+		},
 	})
-}
-
-// pageV4 walks the chains of one page; a chain that cannot be read ends there.
-func (w *slideWalk) pageV4(
-	info CacheSlideInfo4, extras []uint16, page slidePage, start uint16) error {
-	if start == DYLD_CACHE_SLIDE4_PAGE_NO_REBASE {
-		output(w.dump, "page[% 5d]: no rebasing\n", page.index)
-		return nil
-	}
-	if start&DYLD_CACHE_SLIDE4_PAGE_USE_EXTRA == 0 {
-		output(w.dump, "page[% 5d]: start=0x%04X\n", page.index, start)
-		w.chainV4(info, page, start*4)
-		return nil
-	}
-	output(w.dump, "page[% 5d]: ", page.index)
-	j := int(start & DYLD_CACHE_SLIDE4_PAGE_INDEX)
-	for done := false; !done; j++ {
-		if j >= len(extras) {
-			return extrasRangeError(page, j, len(extras))
-		}
-		aStart := extras[j]
-		output(w.dump, "start=0x%04X ", aStart&DYLD_CACHE_SLIDE4_PAGE_INDEX)
-		w.chainV4(info, page, (aStart&DYLD_CACHE_SLIDE4_PAGE_INDEX)*4)
-		done = (extras[j] & DYLD_CACHE_SLIDE4_PAGE_EXTRA_END) != 0
-	}
-	output(w.dump, "\n")
-	return nil
-}
-
-func (w *slideWalk) chainV4(info CacheSlideInfo4, page slidePage, startOffset uint16) {
-	deltaShift := uint64(bits.TrailingZeros64(info.DeltaMask) - 2)
-	pageOffset := uint32(startOffset)
-	delta := uint32(1)
-	for delta != 0 {
-		at := int64(page.offset + uint64(pageOffset))
-		if _, err := w.reader.ReadAt(w.word[:4], at); err != nil {
-			return
-		}
-		pointer := CacheSlidePointer4(w.f.ByteOrder.Uint32(w.word[:4]))
-
-		delta = uint32(uint64(pointer) & info.DeltaMask >> deltaShift)
-		target := info.SlidePointer(uint64(pointer))
-
-		if w.dump {
-			fmt.Printf("    [% 5d + %#04x]: %#08x = %#08x, sym: %s\n",
-				page.index, pageOffset, pointer, target, w.symbol(target))
-		} else {
-			w.add(page.offset+uint64(pageOffset), page.address+uint64(pageOffset), target, pointer)
-		}
-		pageOffset += delta
-	}
 }
 
 func (w *slideWalk) walkV5(info CacheSlideInfo5, starts []uint16) error {
@@ -1743,47 +1722,30 @@ func (f *File) parseSlideInfo(
 		return nil, nil
 	}
 	w := &slideWalk{slideOptions: opts, f: f, reader: f.r[uuid], mapping: mapping}
-	if err := w.walk(cached); err != nil {
+	switch info := cached.header.(type) {
+	case CacheSlideInfo:
+		err = w.walkV1(info, cached)
+	case CacheSlideInfo2:
+		err = w.walkV2(info, cached.starts, cached.extras)
+	case CacheSlideInfo3:
+		err = w.walkV3(info, cached.starts)
+	case CacheSlideInfo4:
+		err = w.walkV4(info, cached.starts, cached.extras)
+	case CacheSlideInfo5:
+		err = w.walkV5(info, cached.starts)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return w.rebases, nil
 }
 
-func (w *slideWalk) walk(cached *cachedSlideInfo) error {
-	switch info := cached.header.(type) {
-	case CacheSlideInfo:
-		return w.walkV1(info, cached)
-	case CacheSlideInfo2:
-		return w.walkV2(info, cached.starts, cached.extras)
-	case CacheSlideInfo3:
-		return w.walkV3(info, cached.starts)
-	case CacheSlideInfo4:
-		return w.walkV4(info, cached.starts, cached.extras)
-	case CacheSlideInfo5:
-		return w.walkV5(info, cached.starts)
-	}
-	return nil
-}
-
 func (f *File) patchInfoVersion() (uint32, error) {
-	if f.IsDyld4 {
-		uuid, patchInfoOffset, err := f.GetOffset(f.Headers[f.UUID].PatchInfoAddr)
-		if err != nil {
-			return 0, fmt.Errorf("failed to get patch info v2 offset: %v", err)
-		}
-
-		sr := io.NewSectionReader(f.r[uuid], 0, 1<<63-1)
-		sr.Seek(int64(patchInfoOffset), io.SeekStart)
-
-		var pinfo CachePatchInfoV2
-		if err := binary.Read(sr, f.ByteOrder, &pinfo); err != nil {
-			return 0, fmt.Errorf("failed to read patch info v2: %v", err)
-		}
-
-		return pinfo.TableVersion, nil
+	if !f.IsDyld4 {
+		return 1, nil
 	}
-
-	return 1, nil
+	info, err := patchInfoAt[CachePatchInfoV2](f)
+	return info.TableVersion, err
 }
 
 // ParsePatchInfo parses dyld patch info
@@ -1825,12 +1787,17 @@ type patchNames struct {
 	cache   map[uint32]string
 }
 
-func newPatchNames(r io.ReaderAt, off, size uint64) *patchNames {
+// patchNamesAt reads the region from whichever cache file maps addr.
+func (f *File) patchNamesAt(addr, size uint64) (*patchNames, error) {
+	uuid, off, err := f.GetOffset(addr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get patch export names offset: %v", err)
+	}
 	// ReadAll grows with the bytes present, not with the declared size
-	data, err := io.ReadAll(io.NewSectionReader(r, int64(off), int64(size)))
+	data, err := io.ReadAll(io.NewSectionReader(f.r[uuid], int64(off), int64(size)))
 	return &patchNames{
 		data: data, size: size, fileOff: off, readErr: err, cache: map[uint32]string{},
-	}
+	}, nil
 }
 
 // nameAt returns the NUL-terminated name at off, or "" when off is outside the region.
@@ -1848,19 +1815,8 @@ func (n *patchNames) nameAt(off uint32) (string, error) {
 			return name, nil
 		}
 	}
-	if n.readErr != nil {
-		return "", n.readErr
-	}
-	return "", io.EOF
-}
-
-func (n *patchNames) exportName(off, rawOff uint32) (string, error) {
-	name, err := n.nameAt(off)
-	if err != nil {
-		at := uint32(n.fileOff) + rawOff
-		return "", fmt.Errorf("failed to read patch info export string at %x: %v", at, err)
-	}
-	return name, nil
+	return "", fmt.Errorf("failed to read patch info export string at %x: %w",
+		n.fileOff+uint64(off), cmp.Or(n.readErr, io.EOF))
 }
 
 // patchRange returns table[start:start+count] with its capacity clipped.
@@ -1875,35 +1831,11 @@ func patchRange[T any](table []T, start, count uint32, what string) ([]T, error)
 	return table[start:end:end], nil
 }
 
-func patchEntry[T any](table []T, index uint32, what string) (T, error) {
-	entry, err := patchRange(table, index, 1, what)
-	if err != nil {
-		var zero T
-		return zero, err
-	}
-	return entry[0], nil
-}
-
 func (f *File) patchImage(index int) (*CacheImage, error) {
 	if index >= len(f.Images) {
 		return nil, fmt.Errorf("patch table index %d exceeds %d images", index, len(f.Images))
 	}
 	return f.Images[index], nil
-}
-
-func readPatchTable[T any](
-	r io.ReaderAt, order binary.ByteOrder, off, count uint64, what string) ([]T, error) {
-	var entry T
-	sr := io.NewSectionReader(r, int64(off), 1<<63-1)
-	// The count comes from the cache, so check that the file holds it first.
-	if err := checkArrayExtent(sr, uint64(binary.Size(entry)), count, "array"); err != nil {
-		return nil, fmt.Errorf("failed to read %s array of %d entries: %w", what, count, err)
-	}
-	table := make([]T, count)
-	if err := binary.Read(sr, order, table); err != nil {
-		return nil, fmt.Errorf("failed to read %s array: %v", what, err)
-	}
-	return table, nil
 }
 
 // patchTableAt reads a table from whichever cache file maps addr.
@@ -1912,108 +1844,79 @@ func patchTableAt[T any](f *File, addr, count uint64, what string) ([]T, error) 
 	if err != nil {
 		return nil, fmt.Errorf("failed to get %s array offset: %v", what, err)
 	}
-	return readPatchTable[T](f.r[uuid], f.ByteOrder, off, count, what)
+	sr := io.NewSectionReader(f.r[uuid], int64(off), 1<<63-1)
+	return readArray[T](sr, f.ByteOrder, count, what)
 }
 
-type patchTablesV1 struct {
-	images    []CacheImagePatchesV1
-	exports   []CachePatchableExportV1
-	locations []CachePatchableLocationV1
-	names     *patchNames
-}
-
-// patchTableV1 reads the table at addr through reader, the file holding the
-// patch info header, which every v1 table is read from.
-func patchTableV1[T any](
-	f *File, reader io.ReaderAt, addr, count uint64, what string) ([]T, error) {
-	_, off, err := f.GetOffset(addr)
+// patchInfoAt reads the patch info header, whose type depends on its version.
+func patchInfoAt[T any](f *File) (info T, err error) {
+	uuid, off, err := f.GetOffset(f.Headers[f.UUID].PatchInfoAddr)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get %s array offset: %v", what, err)
+		return info, fmt.Errorf("failed to get patch info offset: %v", err)
 	}
-	return readPatchTable[T](reader, f.ByteOrder, off, count, what)
-}
-
-func (f *File) loadPatchTablesV1() (*patchTablesV1, error) {
-	// Read dyld patch_info entries.
-	uuid, patchInfoOffset, err := f.GetOffset(f.Headers[f.UUID].PatchInfoAddr)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get patch info v1 offset: %v", err)
-	}
-	reader := f.r[uuid]
-	sr := io.NewSectionReader(reader, int64(patchInfoOffset), 1<<63-1)
-	var info CachePatchInfoV1
+	sr := io.NewSectionReader(f.r[uuid], int64(off), 1<<63-1)
 	if err := binary.Read(sr, f.ByteOrder, &info); err != nil {
-		return nil, fmt.Errorf("failed to read patch info v1: %v", err)
+		return info, fmt.Errorf("failed to read patch info: %v", err)
 	}
-
-	var t patchTablesV1
-	t.images, err = patchTableV1[CacheImagePatchesV1](
-		f, reader, info.PatchTableArrayAddr, info.PatchTableArrayCount, "patch table v1")
-	if err != nil {
-		return nil, err
-	}
-	namesUUID, namesOff, err := f.GetOffset(info.PatchExportNamesAddr)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get patch export v1 names offset: %v", err)
-	}
-	t.exports, err = patchTableV1[CachePatchableExportV1](
-		f, reader, info.PatchExportArrayAddr, info.PatchExportArrayCount, "patch export v1")
-	if err != nil {
-		return nil, err
-	}
-	t.locations, err = patchTableV1[CachePatchableLocationV1](
-		f, reader, info.PatchLocationArrayAddr, info.PatchLocationArrayCount, "patch location v1")
-	if err != nil {
-		return nil, err
-	}
-	t.names = newPatchNames(f.r[namesUUID], namesOff, info.PatchExportNamesSize)
-	return &t, nil
+	return info, nil
 }
 
 func (f *File) parsePatchInfoV1() error {
-	t, err := f.loadPatchTablesV1()
+	info, err := patchInfoAt[CachePatchInfoV1](f)
 	if err != nil {
 		return err
 	}
+	patches, err := patchTableAt[CacheImagePatchesV1](
+		f, info.PatchTableArrayAddr, info.PatchTableArrayCount, "patch table v1")
+	if err != nil {
+		return err
+	}
+	exports, err := patchTableAt[CachePatchableExportV1](
+		f, info.PatchExportArrayAddr, info.PatchExportArrayCount, "patch export v1")
+	if err != nil {
+		return err
+	}
+	locations, err := patchTableAt[CachePatchableLocationV1](
+		f, info.PatchLocationArrayAddr, info.PatchLocationArrayCount, "patch location v1")
+	if err != nil {
+		return err
+	}
+	names, err := f.patchNamesAt(info.PatchExportNamesAddr, info.PatchExportNamesSize)
+	if err != nil {
+		return err
+	}
+
 	// Add patchabled export info to images
-	for i, iPatch := range t.images {
-		if iPatch.PatchExportsCount == 0 {
+	for i, patch := range patches {
+		if patch.PatchExportsCount == 0 {
 			continue
 		}
-		if err := f.addPatchExportsV1(t, i, iPatch); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (f *File) addPatchExportsV1(t *patchTablesV1, index int, patch CacheImagePatchesV1) error {
-	image, err := f.patchImage(index)
-	if err != nil {
-		return err
-	}
-	exports, err := patchRange(
-		t.exports, patch.PatchExportsStartIndex, patch.PatchExportsCount, "patch export")
-	if err != nil {
-		return err
-	}
-	image.PatchableExports = slices.Grow(image.PatchableExports, len(exports))
-	for _, export := range exports {
-		name, err := t.names.exportName(export.ExportNameOffset, export.ExportNameOffset)
+		image, err := f.patchImage(i)
 		if err != nil {
 			return err
 		}
-		locations, err := patchRange(
-			t.locations, export.PatchLocationsStartIndex, export.PatchLocationsCount,
-			"patch location")
+		imageExports, err := patchRange(
+			exports, patch.PatchExportsStartIndex, patch.PatchExportsCount, "patch export")
 		if err != nil {
 			return err
 		}
-		image.PatchableExports = append(image.PatchableExports, PatchableExport{
-			Name:           name,
-			OffsetOfImpl:   export.CacheOffsetOfImpl,
-			PatchLocations: locations,
-		})
+		image.PatchableExports = slices.Grow(image.PatchableExports, len(imageExports))
+		for _, export := range imageExports {
+			name, err := names.nameAt(export.ExportNameOffset)
+			if err != nil {
+				return err
+			}
+			exportLocations, err := patchRange(locations,
+				export.PatchLocationsStartIndex, export.PatchLocationsCount, "patch location")
+			if err != nil {
+				return err
+			}
+			image.PatchableExports = append(image.PatchableExports, PatchableExport{
+				Name:           name,
+				OffsetOfImpl:   export.CacheOffsetOfImpl,
+				PatchLocations: exportLocations,
+			})
+		}
 	}
 	return nil
 }
@@ -2028,102 +1931,75 @@ type patchTables[L, G any] struct {
 	clientExports []CachePatchableExportV2
 	locations     []L
 	names         *patchNames
-
-	gotClients   []CacheImageGotClientsV3
-	gotExports   []CachePatchableExportV3
-	gotLocations []G
 }
 
 func loadPatchTables[L, G any](f *File) (*patchTables[L, G], error) {
-	uuid, off, err := f.GetOffset(f.Headers[f.UUID].PatchInfoAddr)
+	info, err := patchInfoAt[CachePatchInfoV3](f)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get patch info offset: %v", err)
-	}
-	t := &patchTables[L, G]{}
-	sr := io.NewSectionReader(f.r[uuid], int64(off), 1<<63-1)
-	if err := binary.Read(sr, f.ByteOrder, &t.info); err != nil {
-		return nil, fmt.Errorf("failed to read patch info: %v", err)
-	}
-	if err := t.readClientTables(f); err != nil {
 		return nil, err
 	}
-	namesUUID, namesOff, err := f.GetOffset(t.info.ExportNamesAddr)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get patch export names offset: %v", err)
-	}
-	t.names = newPatchNames(f.r[namesUUID], namesOff, t.info.ExportNamesSize)
-	return t, nil
-}
-
-func (t *patchTables[L, G]) readClientTables(f *File) (err error) {
-	info := &t.info
+	t := &patchTables[L, G]{info: info}
 	t.images, err = patchTableAt[CacheImagePatchesV2](
 		f, info.TableArrayAddr, info.TableArrayCount, "patch table")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	t.imageExports, err = patchTableAt[CacheImageExportV2](
-		f, info.ImageExportsArrayAddr, info.ImageExportsArrayCount,
-		"patch image exports")
+		f, info.ImageExportsArrayAddr, info.ImageExportsArrayCount, "patch image exports")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	t.clients, err = patchTableAt[CacheImageClientsV2](
 		f, info.ClientsArrayAddr, info.ClientsArrayCount, "patch clients")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	t.clientExports, err = patchTableAt[CachePatchableExportV2](
-		f, info.ClientExportsArrayAddr, info.ClientExportsArrayCount,
-		"patch client exports")
+		f, info.ClientExportsArrayAddr, info.ClientExportsArrayCount, "patch client exports")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	t.locations, err = patchTableAt[L](
 		f, info.LocationArrayAddr, info.LocationArrayCount, "patch location")
-	return err
-}
-
-func (t *patchTables[L, G]) readGotTables(f *File) (err error) {
-	info := &t.info
-	t.gotClients, err = patchTableAt[CacheImageGotClientsV3](
-		f, info.GotClientsArrayAddr, info.GotClientsArrayCount, "patch GOT clients")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	t.gotExports, err = patchTableAt[CachePatchableExportV3](
-		f, info.GotClientExportsArrayAddr, info.GotClientExportsArrayCount,
-		"patch GOT client exports")
-	if err != nil {
-		return err
-	}
-	t.gotLocations, err = patchTableAt[G](
-		f, info.GotLocationArrayAddr, info.GotLocationArrayCount, "patch GOT location")
-	return err
+	t.names, err = f.patchNamesAt(info.ExportNamesAddr, info.ExportNamesSize)
+	return t, err
 }
 
 // export resolves the image export that a client or GOT export refers to.
-func (t *patchTables[L, G]) export(index uint32) (CacheImageExportV2, string, error) {
-	export, err := patchEntry(t.imageExports, index, "patch image export")
-	if err != nil {
-		return export, "", err
+func (t *patchTables[L, G]) export(index uint32) (
+	export CacheImageExportV2, name string, err error) {
+	if uint64(index) >= uint64(len(t.imageExports)) {
+		return export, "", fmt.Errorf(
+			"patch image export %d exceeds %d entries", index, len(t.imageExports))
 	}
-	name, err := t.names.exportName(export.GetExportNameOffset(), export.ExportNameOffset)
+	export = t.imageExports[index]
+	name, err = t.names.nameAt(export.GetExportNameOffset())
 	return export, name, err
 }
 
 // addClientExports appends the exports each client of each image patches.
 func (t *patchTables[L, G]) addClientExports(
 	f *File, setLocations func(*PatchableExport, []L)) error {
+	var perClient [][]CachePatchableExportV2
 	for i, patch := range t.images {
 		clients, err := patchRange(
 			t.clients, patch.ClientsStartIndex, patch.ClientsCount, "patch client")
 		if err != nil {
 			return err
 		}
-		total, err := t.countClientExports(clients)
-		if err != nil {
-			return err
+		total := 0
+		perClient = perClient[:0]
+		for _, client := range clients {
+			exports, err := patchRange(t.clientExports,
+				client.PatchExportsStartIndex, client.PatchExportsCount, "patch client export")
+			if err != nil {
+				return err
+			}
+			perClient = append(perClient, exports)
+			total += len(exports)
 		}
 		if total == 0 {
 			continue
@@ -2133,60 +2009,27 @@ func (t *patchTables[L, G]) addClientExports(
 			return err
 		}
 		image.PatchableExports = slices.Grow(image.PatchableExports, total)
-		for _, client := range clients {
-			if err := t.addClient(image, client, setLocations); err != nil {
-				return err
+		for j, exports := range perClient {
+			for _, clientExport := range exports {
+				export, name, err := t.export(clientExport.ImageExportIndex)
+				if err != nil {
+					return err
+				}
+				locations, err := patchRange(t.locations, clientExport.PatchLocationsStartIndex,
+					clientExport.PatchLocationsCount, "patch location")
+				if err != nil {
+					return err
+				}
+				patchable := PatchableExport{
+					Name:         name,
+					Kind:         export.GetPatchKind().String(),
+					ClientIndex:  clients[j].ClientDylibIndex,
+					OffsetOfImpl: export.DylibOffsetOfImpl,
+				}
+				setLocations(&patchable, locations)
+				image.PatchableExports = append(image.PatchableExports, patchable)
 			}
 		}
-	}
-	return nil
-}
-
-func (t *patchTables[L, G]) exportsOf(
-	client CacheImageClientsV2) ([]CachePatchableExportV2, error) {
-	return patchRange(
-		t.clientExports, client.PatchExportsStartIndex, client.PatchExportsCount,
-		"patch client export")
-}
-
-// countClientExports returns how many exports the clients patch between them.
-func (t *patchTables[L, G]) countClientExports(clients []CacheImageClientsV2) (int, error) {
-	total := 0
-	for _, client := range clients {
-		exports, err := t.exportsOf(client)
-		if err != nil {
-			return 0, err
-		}
-		total += len(exports)
-	}
-	return total, nil
-}
-
-func (t *patchTables[L, G]) addClient(
-	image *CacheImage, client CacheImageClientsV2, setLocations func(*PatchableExport, []L)) error {
-	exports, err := t.exportsOf(client)
-	if err != nil {
-		return err
-	}
-	for _, clientExport := range exports {
-		export, name, err := t.export(clientExport.ImageExportIndex)
-		if err != nil {
-			return err
-		}
-		locations, err := patchRange(t.locations,
-			clientExport.PatchLocationsStartIndex, clientExport.PatchLocationsCount,
-			"patch location")
-		if err != nil {
-			return err
-		}
-		patchable := PatchableExport{
-			Name:         name,
-			Kind:         export.GetPatchKind().String(),
-			ClientIndex:  client.ClientDylibIndex,
-			OffsetOfImpl: export.DylibOffsetOfImpl,
-		}
-		setLocations(&patchable, locations)
-		image.PatchableExports = append(image.PatchableExports, patchable)
 	}
 	return nil
 }
@@ -2194,9 +2037,24 @@ func (t *patchTables[L, G]) addClient(
 // addGotExports appends the exports each image reaches through a GOT.
 func (t *patchTables[L, G]) addGotExports(
 	f *File, setLocations func(*PatchableGotExport, CachePatchableExportV3, []G)) error {
-	for i, client := range t.gotClients {
+	clients, err := patchTableAt[CacheImageGotClientsV3](
+		f, t.info.GotClientsArrayAddr, t.info.GotClientsArrayCount, "patch GOT clients")
+	if err != nil {
+		return err
+	}
+	gotExports, err := patchTableAt[CachePatchableExportV3](f, t.info.GotClientExportsArrayAddr,
+		t.info.GotClientExportsArrayCount, "patch GOT client exports")
+	if err != nil {
+		return err
+	}
+	gotLocations, err := patchTableAt[G](
+		f, t.info.GotLocationArrayAddr, t.info.GotLocationArrayCount, "patch GOT location")
+	if err != nil {
+		return err
+	}
+	for i, client := range clients {
 		exports, err := patchRange(
-			t.gotExports, client.PatchExportsStartIndex, client.PatchExportsCount,
+			gotExports, client.PatchExportsStartIndex, client.PatchExportsCount,
 			"patch GOT export")
 		if err != nil {
 			return err
@@ -2214,7 +2072,7 @@ func (t *patchTables[L, G]) addGotExports(
 			if err != nil {
 				return err
 			}
-			locations, err := patchRange(t.gotLocations,
+			locations, err := patchRange(gotLocations,
 				gotExport.PatchLocationsStartIndex, gotExport.PatchLocationsCount,
 				"patch GOT location")
 			if err != nil {
@@ -2245,9 +2103,6 @@ func (f *File) parsePatchInfoV2() error {
 	if f.PatchInfoVersion != 3 {
 		return nil
 	}
-	if err := t.readGotTables(f); err != nil {
-		return err
-	}
 	return t.addGotExports(f,
 		func(e *PatchableGotExport, _ CachePatchableExportV3, l []CachePatchableLocationV3) {
 			e.GotLocationsV3 = l
@@ -2262,9 +2117,6 @@ func (f *File) parsePatchInfoV4() error {
 	if err := t.addClientExports(f, func(e *PatchableExport, l []CachePatchableLocationV4) {
 		e.PatchLocationsV4 = l
 	}); err != nil {
-		return err
-	}
-	if err := t.readGotTables(f); err != nil {
 		return err
 	}
 	return t.addGotExports(f,

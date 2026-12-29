@@ -383,124 +383,46 @@ func (f *File) getHeaderInfoRO() (*objc_headeropt_ro_t, error) {
 	switch o := opt.(type) {
 	case *ObjCOptimizationHeader:
 		hdr.offset = o.GetHeaderInfoRoCacheOffset()
-		u, off, err = f.GetOffset(f.Headers[f.UUID].SharedRegionStart + o.GetHeaderInfoRoCacheOffset())
-		if err != nil {
-			return nil, err
-		}
-		sr := io.NewSectionReader(f.r[u], int64(off), 1<<63-1)
-		if err := f.readHeaderInfoRO(sr, &hdr); err != nil {
-			return nil, err
-		}
+		u, off, err = f.GetOffset(f.Headers[f.UUID].SharedRegionStart + hdr.offset)
 	case *ObjcOptT:
 		u, off, err = f.GetOffset(f.Headers[f.UUID].SharedRegionStart + f.Headers[f.UUID].ObjcOptsOffset + uint64(o.HeaderOptRoOffset))
-		if err != nil {
-			return nil, err
-		}
 		hdr.offset = off
-		sr := io.NewSectionReader(f.r[u], 0, 1<<63-1)
-		sr.Seek(int64(off), io.SeekStart)
-		if err := f.readHeaderInfoRO(sr, &hdr); err != nil {
-			return nil, err
-		}
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	sr := io.NewSectionReader(f.r[u], int64(off), 1<<63-1)
+	if err := binary.Read(sr, f.ByteOrder, &hdr.Count); err != nil {
+		return nil, err
+	}
+	if err := binary.Read(sr, f.ByteOrder, &hdr.Entsize); err != nil {
+		return nil, err
+	}
+	hdr.Headers, err = readArray[header_info_ro](
+		sr, f.ByteOrder, uint64(hdr.Count), "objc header info")
+	if err != nil {
+		return nil, err
 	}
 
 	return &hdr, nil
 }
 
-// readHeaderInfoRO reads the count, entry size and entries at sr's position.
-func (f *File) readHeaderInfoRO(sr *io.SectionReader, hdr *objc_headeropt_ro_t) error {
-	if err := binary.Read(sr, f.ByteOrder, &hdr.Count); err != nil {
-		return err
-	}
-	if err := binary.Read(sr, f.ByteOrder, &hdr.Entsize); err != nil {
-		return err
-	}
-	size := uint64(binary.Size(header_info_ro{}))
-	if err := checkArrayExtent(sr, size, uint64(hdr.Count), "objc header info"); err != nil {
-		return fmt.Errorf("%d entries: %w", hdr.Count, err)
-	}
-	hdr.Headers = make([]header_info_ro, hdr.Count)
-	return binary.Read(sr, f.ByteOrder, &hdr.Headers)
-}
-
 func (f *File) getSelectorStringHash() (*StringHash, *types.UUID, error) {
-
-	var off uint64
-	var u types.UUID
-	var shash StringHash
-
-	opt, err := f.GetOptimizations()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	hdr, err := f.getHeaderInfoRO()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	switch o := opt.(type) {
-	case *ObjCOptimizationHeader:
-		u, off, err = f.GetOffset(f.Headers[f.UUID].SharedRegionStart + o.SelectorHashTableOffset(0))
-		if err != nil {
-			return nil, nil, err
-		}
-		shash = StringHash{Type: selopt, FileOffset: int64(off), hdrRO: hdr, opt: opt}
-		if err = shash.Read(io.NewSectionReader(f.r[u], int64(off), 1<<63-1)); err != nil {
-			return nil, nil, err
-		}
-	case *ObjcOptT:
-		shash = StringHash{Type: selopt, FileOffset: int64(opt.SelectorHashTableOffset(0)), hdrRO: hdr, opt: opt}
-		if err = shash.Read(io.NewSectionReader(f.r[u], int64(opt.SelectorHashTableOffset(0)), 1<<63-1)); err != nil {
-			return nil, nil, err
-		}
-	}
-
-	return &shash, &u, nil
+	return f.getStringHash(selopt, Optimization.SelectorHashTableOffset)
 }
 
 func (f *File) getClassStringHash() (*StringHash, *types.UUID, error) {
-
-	var off uint64
-	var u types.UUID
-	var shash StringHash
-
-	opt, err := f.GetOptimizations()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	hdr, err := f.getHeaderInfoRO()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	switch o := opt.(type) {
-	case *ObjCOptimizationHeader:
-		u, off, err = f.GetOffset(f.Headers[f.UUID].SharedRegionStart + o.ClassHashTableOffset(0))
-		if err != nil {
-			return nil, nil, err
-		}
-		shash = StringHash{Type: clsopt, FileOffset: int64(off), hdrRO: hdr, opt: opt}
-		if err = shash.Read(io.NewSectionReader(f.r[u], int64(off), 1<<63-1)); err != nil {
-			return nil, nil, err
-		}
-	case *ObjcOptT:
-		shash = StringHash{Type: clsopt, FileOffset: int64(opt.ClassHashTableOffset(0)), hdrRO: hdr, opt: opt}
-		if err = shash.Read(io.NewSectionReader(f.r[u], int64(opt.ClassHashTableOffset(0)), 1<<63-1)); err != nil {
-			return nil, nil, err
-		}
-	}
-
-	return &shash, &u, nil
+	return f.getStringHash(clsopt, Optimization.ClassHashTableOffset)
 }
 
 func (f *File) getProtocolStringHash() (*StringHash, *types.UUID, error) {
+	return f.getStringHash(clsopt, Optimization.ProtocolHashTableOffset)
+}
 
-	var off uint64
-	var u types.UUID
-	var shash StringHash
-
+// getStringHash reads the string hash table that tableOffset locates.
+func (f *File) getStringHash(kind strHashType, tableOffset func(Optimization, uint64) uint64) (
+	*StringHash, *types.UUID, error) {
 	opt, err := f.GetOptimizations()
 	if err != nil {
 		return nil, nil, err
@@ -511,24 +433,20 @@ func (f *File) getProtocolStringHash() (*StringHash, *types.UUID, error) {
 		return nil, nil, err
 	}
 
-	switch o := opt.(type) {
-	case *ObjCOptimizationHeader:
-		u, off, err = f.GetOffset(f.Headers[f.UUID].SharedRegionStart + o.ProtocolHashTableOffset(0))
+	var u types.UUID
+	off := tableOffset(opt, 0)
+	if _, ok := opt.(*ObjCOptimizationHeader); ok {
+		u, off, err = f.GetOffset(f.Headers[f.UUID].SharedRegionStart + off)
 		if err != nil {
 			return nil, nil, err
 		}
-		shash = StringHash{Type: clsopt, FileOffset: int64(off), hdrRO: hdr, opt: opt}
-		if err = shash.Read(io.NewSectionReader(f.r[u], int64(off), 1<<63-1)); err != nil {
-			return nil, nil, err
-		}
-	case *ObjcOptT:
-		shash = StringHash{Type: clsopt, FileOffset: int64(opt.ProtocolHashTableOffset(0)), hdrRO: hdr, opt: opt}
-		if err = shash.Read(io.NewSectionReader(f.r[u], int64(opt.ProtocolHashTableOffset(0)), 1<<63-1)); err != nil {
-			return nil, nil, err
-		}
+	}
+	shash := &StringHash{Type: kind, FileOffset: int64(off), hdrRO: hdr, opt: opt}
+	if err := shash.Read(io.NewSectionReader(f.r[u], int64(off), 1<<63-1)); err != nil {
+		return nil, nil, err
 	}
 
-	return &shash, &u, nil
+	return shash, &u, nil
 }
 
 // objcImageBase is added to header info offsets to form image load addresses.
@@ -744,13 +662,11 @@ func (f *File) offsetsToMap(shash *StringHash, uuid types.UUID) map[uint64]objHa
 	return objcMap
 }
 
-// objcRecorder receives a named ObjC address. obj is zero for a hash table that has
-// no object offsets.
-type objcRecorder func(addr uint64, name string, obj ObjectData)
-
 // walkObjcNames adds the names of a string hash table to AddressToSymbol and passes
-// each listed address to record, which may be nil.
-func (f *File) walkObjcNames(shash *StringHash, uuid types.UUID, record objcRecorder) {
+// each listed address to record, which may be nil. obj is zero for a table that has
+// no object offsets.
+func (f *File) walkObjcNames(shash *StringHash, uuid types.UUID,
+	record func(addr uint64, name string, obj ObjectData)) {
 	readName := f.objcNameReader(uuid)
 	for idx, ptr := range shash.Offsets {
 		if ptr == 0 {
@@ -803,7 +719,8 @@ func (f *File) objcNameReader(uuid types.UUID) func(off int64) string {
 	}
 }
 
-func (f *File) addObjcObject(obj ObjectData, name string, record objcRecorder) {
+func (f *File) addObjcObject(
+	obj ObjectData, name string, record func(uint64, string, ObjectData)) {
 	_, addr, err := f.GetCacheVMAddress(obj.ObjectCacheOffset())
 	if err != nil {
 		log.Errorf("failed to get cache vmaddr for object at cache vmoffset %#x: %v",

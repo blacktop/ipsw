@@ -3,7 +3,6 @@ package dyld
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -110,7 +109,7 @@ func (k SwiftForeignTypeProtocolConformanceLocationKey) String() string {
 
 func (f *File) GetAllSwiftTypes(print, demangle bool) error {
 
-	shash, err := f.getSwiftTypeHashTable()
+	shash, err := f.getSwiftHashTable(TypeConformance)
 	if err != nil {
 		return fmt.Errorf("failed read type conformance SwiftHashTable: %v", err)
 	}
@@ -127,7 +126,7 @@ func (f *File) GetAllSwiftTypes(print, demangle bool) error {
 
 func (f *File) GetAllSwiftMetadatas(print, demangle bool) error {
 
-	shash, err := f.getSwiftMetadataTable()
+	shash, err := f.getSwiftHashTable(MetadataConformance)
 	if err != nil {
 		return fmt.Errorf("failed read metadata conformance SwiftHashTable: %v", err)
 	}
@@ -144,7 +143,7 @@ func (f *File) GetAllSwiftMetadatas(print, demangle bool) error {
 
 func (f *File) GetAllSwiftForeignTypes(print, demangle bool) error {
 
-	shash, err := f.getSwiftForeignTypeHashTable()
+	shash, err := f.getSwiftHashTable(ForeignTypeConformance)
 	if err != nil {
 		return fmt.Errorf("failed read foreign type conformance SwiftHashTable: %v", err)
 	}
@@ -190,171 +189,52 @@ type SwiftHashTable struct {
 	dylibMap   map[uint16]string
 }
 
-func (s *SwiftHashTable) Read(r *io.SectionReader) error {
+func (s *SwiftHashTable) Read(r *io.SectionReader) (err error) {
 	if err := binary.Read(r, binary.LittleEndian, &s.swiftHashTable); err != nil {
 		return fmt.Errorf("failed to read %T: %v", s.swiftHashTable, err)
 	}
-	if err := s.checkTableExtents(r); err != nil {
-		return err
-	}
-
-	s.Tab = make([]byte, int64(s.Mask)+1)
-	if _, err := io.ReadFull(r, s.Tab); err != nil {
-		return fmt.Errorf("failed to read %T: %v", s.Tab, err)
-	}
-
-	s.CheckBytes = make([]byte, s.Capacity)
-	if _, err := io.ReadFull(r, s.CheckBytes); err != nil {
-		return fmt.Errorf("failed to read %T: %v", s.CheckBytes, err)
-	}
-
-	s.Offsets = make([]int32, s.Capacity)
-	if err := binary.Read(r, binary.LittleEndian, s.Offsets); err != nil {
-		return fmt.Errorf("failed to read %T: %v", s.Offsets, err)
-	}
-
-	return nil
-}
-
-// checkTableExtents fails on the first table that r cannot hold in full, so
-// that a bad count fails before anything is allocated.
-func (s *SwiftHashTable) checkTableExtents(r *io.SectionReader) error {
-	start, err := r.Seek(0, io.SeekCurrent)
+	s.Tab, s.CheckBytes, s.Offsets, err = readHashTables(r, s.Mask, s.Capacity, "swift hash")
 	if err != nil {
-		return fmt.Errorf("failed to locate swift hash tables: %v", err)
-	}
-	tables := []struct {
-		kind any
-		size int64
-	}{
-		{s.Tab, int64(s.Mask) + 1},
-		{s.CheckBytes, int64(s.Capacity)},
-		{s.Offsets, 4 * int64(s.Capacity)},
-	}
-	var b [1]byte
-	for _, table := range tables {
-		if table.size == 0 {
-			continue
-		}
-		if n, err := r.ReadAt(b[:], start+table.size-1); n != len(b) {
-			if n, firstErr := r.ReadAt(b[:], start); n != len(b) {
-				err = firstErr
-			} else if errors.Is(err, io.EOF) {
-				err = io.ErrUnexpectedEOF
-			}
-			return fmt.Errorf("failed to read %T: %v", table.kind, err)
-		}
-		start += table.size
+		return fmt.Errorf("failed to read %v", err) // callers must not see a bare io.EOF
 	}
 	return nil
 }
 
-func (f *File) getSwiftTypeHashTable() (*SwiftHashTable, error) {
-	if f.IsDyld4 && f.Headers[f.UUID].HasSwiftOptsFields() && f.Headers[f.UUID].SwiftOptsOffset > 0 {
-		uuid, off, err := f.GetCacheOffset(f.Headers[f.UUID].SwiftOptsOffset)
-		if err != nil {
-			return nil, err
-		}
-
-		sr := io.NewSectionReader(f.r[uuid], 0, 1<<63-1)
-		sr.Seek(int64(off), io.SeekStart)
-
-		var h SwiftOptimizationHeader
-		if err := binary.Read(sr, binary.LittleEndian, &h); err != nil {
-			return nil, fmt.Errorf("failed to read %T: %v", h, err)
-		}
-
-		if h.Version > 3 {
-			return nil, fmt.Errorf("unsupported Swift optimization version: %d", h.Version)
-		}
-
-		uuid, off, err = f.GetCacheOffset(h.TypeConformanceHashTableCacheOffset)
-		if err != nil {
-			return nil, err
-		}
-
-		shash := SwiftHashTable{CacheOffset: off, UUID: uuid, Type: TypeConformance}
-
-		if err := shash.Read(io.NewSectionReader(f.r[uuid], int64(off), 1<<63-1)); err != nil {
-			return nil, fmt.Errorf("failed to read %T: %v", shash, err)
-		}
-
-		return &shash, nil
+// getSwiftHashTable reads the conformance table of the given kind.
+func (f *File) getSwiftHashTable(kind swiftHashTableType) (*SwiftHashTable, error) {
+	header := f.Headers[f.UUID]
+	if !f.IsDyld4 || !header.HasSwiftOptsFields() || header.SwiftOptsOffset == 0 {
+		return nil, fmt.Errorf("no swift optimization header")
+	}
+	uuid, off, err := f.GetCacheOffset(header.SwiftOptsOffset)
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("no swift optimization header")
-}
-
-func (f *File) getSwiftMetadataTable() (*SwiftHashTable, error) {
-	if f.IsDyld4 && f.Headers[f.UUID].HasSwiftOptsFields() && f.Headers[f.UUID].SwiftOptsOffset > 0 {
-		uuid, off, err := f.GetCacheOffset(f.Headers[f.UUID].SwiftOptsOffset)
-		if err != nil {
-			return nil, err
-		}
-
-		sr := io.NewSectionReader(f.r[uuid], 0, 1<<63-1)
-		sr.Seek(int64(off), io.SeekStart)
-
-		var h SwiftOptimizationHeader
-		if err := binary.Read(sr, binary.LittleEndian, &h); err != nil {
-			return nil, fmt.Errorf("failed to read %T: %v", h, err)
-		}
-
-		if h.Version > 3 {
-			return nil, fmt.Errorf("unsupported Swift optimization version: %d", h.Version)
-		}
-
-		uuid, off, err = f.GetCacheOffset(h.MetadataConformanceHashTableCacheOffset)
-		if err != nil {
-			return nil, err
-		}
-
-		shash := SwiftHashTable{CacheOffset: off, UUID: uuid, Type: MetadataConformance}
-
-		if err := shash.Read(io.NewSectionReader(f.r[uuid], int64(off), 1<<63-1)); err != nil {
-			return nil, fmt.Errorf("failed to read %T: %v", shash, err)
-		}
-
-		return &shash, nil
+	var h SwiftOptimizationHeader
+	sr := io.NewSectionReader(f.r[uuid], int64(off), 1<<63-1)
+	if err := binary.Read(sr, binary.LittleEndian, &h); err != nil {
+		return nil, fmt.Errorf("failed to read %T: %v", h, err)
+	}
+	if h.Version > 3 {
+		return nil, fmt.Errorf("unsupported Swift optimization version: %d", h.Version)
 	}
 
-	return nil, fmt.Errorf("no swift optimization header")
-}
-
-func (f *File) getSwiftForeignTypeHashTable() (*SwiftHashTable, error) {
-	if f.IsDyld4 && f.Headers[f.UUID].HasSwiftOptsFields() && f.Headers[f.UUID].SwiftOptsOffset > 0 {
-		uuid, off, err := f.GetCacheOffset(f.Headers[f.UUID].SwiftOptsOffset)
-		if err != nil {
-			return nil, err
-		}
-
-		sr := io.NewSectionReader(f.r[uuid], 0, 1<<63-1)
-		sr.Seek(int64(off), io.SeekStart)
-
-		var h SwiftOptimizationHeader
-		if err := binary.Read(sr, binary.LittleEndian, &h); err != nil {
-			return nil, fmt.Errorf("failed to read %T: %v", h, err)
-		}
-
-		if h.Version > 3 {
-			return nil, fmt.Errorf("unsupported Swift optimization version: %d", h.Version)
-		}
-
-		uuid, off, err = f.GetCacheOffset(h.ForeignTypeConformanceHashTableCacheOffset)
-		if err != nil {
-			return nil, err
-		}
-
-		shash := SwiftHashTable{CacheOffset: off, UUID: uuid, Type: ForeignTypeConformance}
-
-		if err := shash.Read(io.NewSectionReader(f.r[uuid], int64(off), 1<<63-1)); err != nil {
-			return nil, fmt.Errorf("failed to read %T: %v", shash, err)
-		}
-
-		return &shash, nil
+	tableOffset := map[swiftHashTableType]uint64{
+		TypeConformance:        h.TypeConformanceHashTableCacheOffset,
+		MetadataConformance:    h.MetadataConformanceHashTableCacheOffset,
+		ForeignTypeConformance: h.ForeignTypeConformanceHashTableCacheOffset,
+	}[kind]
+	uuid, off, err = f.GetCacheOffset(tableOffset)
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("no swift optimization header")
+	shash := &SwiftHashTable{CacheOffset: off, UUID: uuid, Type: kind}
+	if err := shash.Read(io.NewSectionReader(f.r[uuid], int64(off), 1<<63-1)); err != nil {
+		return nil, fmt.Errorf("failed to read %T: %v", *shash, err)
+	}
+	return shash, nil
 }
 
 func (f *File) dumpSwiftOffsets(h *SwiftHashTable) {

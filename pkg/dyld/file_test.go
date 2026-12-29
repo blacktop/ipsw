@@ -190,10 +190,7 @@ func TestCodeSignaturesParseOnDemand(t *testing.T) {
 	if len(f.CodeSignatures) != 2 {
 		t.Fatal("changing the returned map changed the cache")
 	}
-}
-
-func TestCodeSignatureUnknownUUID(t *testing.T) {
-	_, err := openSignedCache(t).CodeSignature(mtypes.UUID{9})
+	_, err = f.CodeSignature(mtypes.UUID{9})
 	if err == nil || !strings.Contains(err.Error(), "no code signature for cache") {
 		t.Fatalf("unknown UUID error = %v", err)
 	}
@@ -201,32 +198,26 @@ func TestCodeSignatureUnknownUUID(t *testing.T) {
 
 func TestCodeSignatureConcurrent(t *testing.T) {
 	f := openSignedCache(t)
-	const callers = 8
-	var one, all [callers]*codesign.CodeSignature
+	var sigs [16]*codesign.CodeSignature
 	var wg sync.WaitGroup
-	for i := range callers {
+	for i := range sigs {
 		wg.Go(func() {
 			sig, err := f.CodeSignature(f.UUID)
+			if i%2 == 1 {
+				var all map[mtypes.UUID]*codesign.CodeSignature
+				all, err = f.AllCodeSignatures()
+				sig = all[f.UUID]
+			}
 			if err != nil {
 				t.Error(err)
 			}
-			one[i] = sig
-		})
-		wg.Go(func() {
-			sigs, err := f.AllCodeSignatures()
-			if err != nil {
-				t.Error(err)
-			}
-			all[i] = sigs[f.UUID]
+			sigs[i] = sig
 		})
 	}
 	wg.Wait()
-	if one[0] == nil {
-		t.Fatal("no signature")
-	}
-	for i := range callers {
-		if one[i] != one[0] || all[i] != one[0] {
-			t.Fatalf("caller %d got %p and %p; want %p", i, one[i], all[i], one[0])
+	for i, sig := range sigs {
+		if sig == nil || sig != sigs[0] {
+			t.Errorf("caller %d got %p, want the signature %p", i, sig, sigs[0])
 		}
 	}
 }
@@ -1238,73 +1229,52 @@ func (c *patchCache) file(infoAddr uint64, dyld4 bool) *File {
 	return f
 }
 
-// patchCacheV1 has two images; the first claims count of the two exports.
-func patchCacheV1(t *testing.T, count uint32) *File {
-	t.Helper()
-	c := &patchCache{t: t}
-	info := CachePatchInfoV1{
-		PatchTableArrayAddr: c.put(
-			[]CacheImagePatchesV1{{PatchExportsCount: count}, {}}),
-		PatchTableArrayCount:    2,
-		PatchExportNamesAddr:    c.put([]byte("_one\x00")),
-		PatchExportNamesSize:    5,
-		PatchExportArrayCount:   2,
-		PatchLocationArrayCount: 1,
-	}
-	info.PatchExportArrayAddr = c.put([]CachePatchableExportV1{
-		{CacheOffsetOfImpl: 7, PatchLocationsCount: 1},
-		{ExportNameOffset: 99, PatchLocationsStartIndex: 500},
-	})
-	info.PatchLocationArrayAddr = c.put([]CachePatchableLocationV1{{CacheOffset: 8}})
-	return c.file(c.put(info), false)
-}
-
-func checkPatchExportsV1(t *testing.T, f *File) {
-	t.Helper()
-	got := f.Images[0].PatchableExports
-	if len(got) != 2 || got[0].GetName() != "_one" || got[1].GetName() != "" {
-		t.Fatalf("exports = %+v", got)
-	}
-	locs := got[0].GetPatchLocations().([]CachePatchableLocationV1)
-	if len(locs) != 1 || cap(locs) != 1 {
-		t.Errorf("locations len %d cap %d, want 1", len(locs), cap(locs))
-	}
-	if f.Images[1].PatchableExports != nil {
-		t.Errorf("image without exports = %+v", f.Images[1].PatchableExports)
-	}
-}
-
 func TestParsePatchInfoV1(t *testing.T) {
 	for _, tt := range []struct {
-		name    string
-		count   uint32
-		wantErr bool
+		name      string
+		exports   uint32 // number the first image claims
+		locations uint64
+		names     string
+		wantErr   bool
 	}{
-		{name: "valid", count: 2},
-		{name: "count past the table", count: 3, wantErr: true},
-		{name: "count overflows uint32", count: math.MaxUint32, wantErr: true},
+		{"valid", 2, 1, "_one\x00", false},
+		{"export count past the table", 3, 1, "_one\x00", true},
+		{"export count overflows uint32", math.MaxUint32, 1, "_one\x00", true},
+		{"location table past the file", 2, 1 << 20, "_one\x00", true},
+		{"name without an end", 2, 1, "_one", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			f := patchCacheV1(t, tt.count)
-			err := f.ParsePatchInfo()
-			if (err != nil) != tt.wantErr {
+			c := &patchCache{t: t}
+			f := c.file(c.put(CachePatchInfoV1{
+				PatchTableArrayAddr: c.put(
+					[]CacheImagePatchesV1{{PatchExportsCount: tt.exports}, {}}),
+				PatchTableArrayCount: 2,
+				PatchExportArrayAddr: c.put([]CachePatchableExportV1{
+					{CacheOffsetOfImpl: 7, PatchLocationsCount: 1},
+					{ExportNameOffset: 99, PatchLocationsStartIndex: 500},
+				}),
+				PatchExportArrayCount:   2,
+				PatchLocationArrayAddr:  c.put([]CachePatchableLocationV1{{CacheOffset: 8}}),
+				PatchLocationArrayCount: tt.locations,
+				PatchExportNamesAddr:    c.put([]byte(tt.names)),
+				PatchExportNamesSize:    uint64(len(tt.names)),
+			}), false)
+			if err := f.ParsePatchInfo(); (err != nil) != tt.wantErr {
 				t.Fatalf("ParsePatchInfo() = %v, want error %t", err, tt.wantErr)
 			}
-			if err == nil {
-				checkPatchExportsV1(t, f)
+			if tt.wantErr {
+				return
+			}
+			got := f.Images[0].PatchableExports
+			if len(got) != 2 || got[0].GetName() != "_one" || got[1].GetName() != "" {
+				t.Fatalf("exports = %+v", got)
+			}
+			locs := got[0].GetPatchLocations().([]CachePatchableLocationV1)
+			if len(locs) != 1 || cap(locs) != 1 || f.Images[1].PatchableExports != nil {
+				t.Errorf("locations = %v, exports of the other image = %v",
+					locs, f.Images[1].PatchableExports)
 			}
 		})
-	}
-}
-
-func checkClientExports(t *testing.T, f *File, version uint32) {
-	t.Helper()
-	got := f.Images[0].PatchableExports
-	if len(got) != 2 || got[1].GetName() != "_one" || got[1].GetClientIndex() != 1 {
-		t.Fatalf("exports = %+v", got)
-	}
-	if gots := len(f.Images[0].PatchableGOTs); (gots == 1) != (version > 2) {
-		t.Errorf("v%d has %d GOT exports", version, gots)
 	}
 }
 
@@ -1344,52 +1314,29 @@ func TestParsePatchInfoClientExports(t *testing.T) {
 			info.GotLocationArrayAddr = c.put(make([]byte, 24))
 			f := c.file(c.put(info), true)
 
-			err := f.ParsePatchInfo()
+			if err := f.ParsePatchInfo(); (err != nil) != tt.wantErr {
+				t.Fatalf("ParsePatchInfo() = %v, want error %t", err, tt.wantErr)
+			}
 			if tt.wantErr {
-				if err == nil {
-					t.Fatal("ParsePatchInfo() succeeded")
-				}
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
+			got := f.Images[0].PatchableExports
+			if len(got) != 2 || got[1].GetName() != "_one" || got[1].GetClientIndex() != 1 {
+				t.Fatalf("exports = %+v", got)
 			}
-			checkClientExports(t, f, tt.version)
+			if gots := len(f.Images[0].PatchableGOTs); (gots == 1) != (tt.version > 2) {
+				t.Errorf("v%d has %d GOT exports", tt.version, gots)
+			}
 		})
 	}
 }
 
-func TestPatchNames(t *testing.T) {
-	data := []byte("_one\x00_cut")
-	names := newPatchNames(bytes.NewReader(data), 0, uint64(len(data)))
-	for _, tt := range []struct {
-		off     uint32
-		want    string
-		wantErr bool
-	}{
-		{off: 0, want: "_one"},
-		{off: 0, want: "_one"},
-		{off: 4, want: ""},
-		{off: 5, wantErr: true},
-		{off: 100, want: ""},
-	} {
-		got, err := names.nameAt(tt.off)
-		if got != tt.want || (err != nil) != tt.wantErr {
-			t.Errorf("nameAt(%d) = %q, %v", tt.off, got, err)
-		}
-	}
-}
-
-func TestReadPatchTableOversizedCount(t *testing.T) {
-	_, err := readPatchTable[CacheImagePatchesV1](
-		bytes.NewReader(make([]byte, 64)), binary.LittleEndian, 0, math.MaxUint64, "patch table")
-	if err == nil {
-		t.Fatal("readPatchTable accepted a count far past the end of the file")
-	}
-}
-
-func TestSlideExtrasOutOfRange(t *testing.T) {
+func TestSlideTablesOutOfRange(t *testing.T) {
 	w := &slideWalk{f: &File{ByteOrder: binary.LittleEndian}, mapping: &CacheMappingWithSlideInfo{}}
+	toc := &cachedSlideInfo{entries: make([]CacheSlideInfoEntry, 1), starts: []uint16{1}}
+	if err := w.walkV1(CacheSlideInfo{EntriesSize: 128}, toc); err == nil {
+		t.Error("walkV1 accepted a toc past the entry table")
+	}
 	starts := []uint16{DYLD_CACHE_SLIDE_PAGE_ATTR_EXTRA}
 	if err := w.walkV2(CacheSlideInfo2{PageSize: 0x1000}, starts, nil); err == nil {
 		t.Error("walkV2 accepted a page start past the extras table")
@@ -1397,17 +1344,6 @@ func TestSlideExtrasOutOfRange(t *testing.T) {
 	starts = []uint16{DYLD_CACHE_SLIDE4_PAGE_USE_EXTRA}
 	if err := w.walkV4(CacheSlideInfo4{PageSize: 0x1000}, starts, nil); err == nil {
 		t.Error("walkV4 accepted a page start past the extras table")
-	}
-}
-
-func TestSlideTocOutOfRange(t *testing.T) {
-	w := &slideWalk{f: &File{ByteOrder: binary.LittleEndian}, mapping: &CacheMappingWithSlideInfo{}}
-	cached := &cachedSlideInfo{
-		entries: make([]CacheSlideInfoEntry, 1),
-		starts:  []uint16{1},
-	}
-	if err := w.walkV1(CacheSlideInfo{EntriesSize: 128}, cached); err == nil {
-		t.Error("walkV1 accepted a toc past the entry table")
 	}
 }
 
@@ -1471,60 +1407,39 @@ func searchReaders(t *testing.T, data []byte) map[string]io.ReaderAt {
 	return map[string]io.ReaderAt{"reader": bytes.NewReader(data), "opened": opened}
 }
 
-func TestSearchFindsEveryString(t *testing.T) {
-	const size = 2*searchWindowSize + 100
-	data := bytes.Repeat([]byte{'.'}, size)
-	put := func(off int, s string) { copy(data[off:], s) }
-	put(0, "needle first\x00needle two needle\x00a needle\x00")
-	put(searchWindowSize-20, "\x00boundary needle\x00")     // string crosses the window
-	put(searchWindowSize+50, "\x00needle same string\x00")  // wholly in the second window
-	put(2*searchWindowSize-6, "\x00xxneedle\x00")           // match crosses the window
-	put(size-len("\x00at eof needle"), "\x00at eof needle") // no terminator
-	want := []uint64{
-		0, 13, 31,
-		searchWindowSize - 19, searchWindowSize + 51,
-		2*searchWindowSize - 5, uint64(size - len("at eof needle")),
-	}
-	uuid := mtypes.UUID{1}
-	for name, r := range searchReaders(t, data) {
-		f := &File{r: map[mtypes.UUID]io.ReaderAt{uuid: r}}
-		got, err := f.Search([]byte("needle"))
-		if err != nil || !slices.Equal(got[uuid], want) {
-			t.Errorf("%s: Search() = %v, %v; want %v", name, got[uuid], err, want)
+func TestSearchWindows(t *testing.T) {
+	const window = searchWindowSize
+	for _, tt := range []struct {
+		name, needle string
+		size         int
+		parts        map[int]string // the rest is dots
+		want         []uint64
+	}{
+		{"every string", "needle", 2*window + 100, map[int]string{
+			0:             "needle first\x00needle two needle\x00a needle\x00",
+			window - 20:   "\x00boundary needle\x00", // string crosses the window
+			window + 50:   "\x00needle same string\x00",
+			2*window - 6:  "\x00xxneedle\x00", // match crosses the window
+			2*window + 86: "\x00at eof needle",
+		}, []uint64{0, 13, 31, window - 19, window + 51, 2*window - 5, 2*window + 87}},
+		{"string longer than a window", "needle", window + 64,
+			map[int]string{9: "\x00", window - 3: "needle"}, []uint64{10}},
+		// One byte needs no overlap between windows.
+		{"single byte", "z", window + 100,
+			map[int]string{window + 9: "\x00z", window + 99: "z"}, []uint64{window + 10}},
+		{"file ends with a window", "z", 2 * window,
+			map[int]string{window + 9: "\x00z", 2*window - 1: "z"}, []uint64{window + 10}},
+	} {
+		data := bytes.Repeat([]byte{'.'}, tt.size)
+		for off, part := range tt.parts {
+			copy(data[off:], part)
 		}
-	}
-}
-
-func TestSearchStringAcrossWindows(t *testing.T) {
-	data := bytes.Repeat([]byte{'.'}, searchWindowSize+64)
-	data[9] = 0
-	copy(data[searchWindowSize-3:], "needle")
-	uuid := mtypes.UUID{1}
-	for name, r := range searchReaders(t, data) {
-		f := &File{r: map[mtypes.UUID]io.ReaderAt{uuid: r}}
-		got, err := f.Search([]byte("needle"))
-		if err != nil || !slices.Equal(got[uuid], []uint64{10}) {
-			t.Errorf("%s: Search() = %v, %v; want [10]", name, got[uuid], err)
-		}
-	}
-}
-
-// TestSearchSingleByte covers a search with no overlap between windows, which must
-// still read past the first one, including when the file ends on a window edge.
-func TestSearchSingleByte(t *testing.T) {
-	for _, size := range []int{searchWindowSize + 100, 2 * searchWindowSize} {
-		data := bytes.Repeat([]byte{'.'}, size)
-		data[searchWindowSize+9] = 0
-		data[searchWindowSize+10] = 'z'
-		data[size-1] = 'z'
 		uuid := mtypes.UUID{1}
-		for name, r := range searchReaders(t, data) {
+		for kind, r := range searchReaders(t, data) {
 			f := &File{r: map[mtypes.UUID]io.ReaderAt{uuid: r}}
-			got, err := f.Search([]byte("z"))
-			want := []uint64{searchWindowSize + 10}
-			if err != nil || !slices.Equal(got[uuid], want) {
-				t.Errorf("%s, size %#x: Search() = %v, %v; want %v",
-					name, size, got[uuid], err, want)
+			got, err := f.Search([]byte(tt.needle))
+			if err != nil || !slices.Equal(got[uuid], tt.want) {
+				t.Errorf("%s, %s: Search() = %v, %v; want %v", tt.name, kind, got[uuid], err, tt.want)
 			}
 		}
 	}

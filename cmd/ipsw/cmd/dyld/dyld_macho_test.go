@@ -28,14 +28,13 @@ func TestReexportLibraryName(t *testing.T) {
 
 // The images have no Mach-O to write, so extract must return before that.
 func TestMachoExtractionRefusesPathOutsideFolder(t *testing.T) {
-	dir := linkedFolder(t)
-	root := openTestRoot(t, dir)
+	root := openTestRoot(t, linkedFolder(t))
 	for name, all := range map[string]bool{
 		"/../escaped": true, "/usr/../../escaped": true, "/out/new": true, "/file": true,
 		"/usr/lib/..": false, "/usr/lib/file": false,
 	} {
-		e := machoExtraction{folder: dir, all: all, force: true}
-		if err := e.extract(root, &dyldpkg.CacheImage{Name: name}, nil); err == nil {
+		e := machoExtraction{root: root, all: all, force: true}
+		if err := e.extract(&dyldpkg.CacheImage{Name: name}, nil); err == nil {
 			t.Errorf("%s: a path out of the folder was accepted", name)
 		}
 	}
@@ -47,9 +46,8 @@ func TestMachoExtractionKeepsExistingFile(t *testing.T) {
 	if err := os.WriteFile(old, []byte("fake"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	e := machoExtraction{folder: dir, all: true}
-	err := e.extract(openTestRoot(t, dir), &dyldpkg.CacheImage{Name: "/real/old"}, nil)
-	if err != nil {
+	e := machoExtraction{root: openTestRoot(t, dir), all: true}
+	if err := e.extract(&dyldpkg.CacheImage{Name: "/real/old"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if data, err := os.ReadFile(old); err != nil || string(data) != "fake" {

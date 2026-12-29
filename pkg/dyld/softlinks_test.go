@@ -165,20 +165,29 @@ func softLinkTestMem(base disassemble.Register, offset uint64) disassemble.Op {
 	return op
 }
 
-func TestClassifySoftLinkHelperIgnoresCase(t *testing.T) {
-	for _, tc := range []struct{ helper, suffix, want string }{
-		{"Soft::FooBarLibraryOnce()", "FooBar", "once"},
-		{"ns::getFOOBARClassONCE()", "fooBar", "once"},
-		{"initFooBarThing", "FOOBARTHING", "init"},
-		{"InitFooBarThing", "FooBarThing", ""},
-		{"FOOLibrary", "FooBar", "library"},
-		{"foolibrary()", "FooBar", "library"},
-		{"otherLibrary", "FooBar", ""},
+func TestSoftLinkHelperMatchingIgnoresCase(t *testing.T) {
+	const once, initFunc, library = 1, 2, 4
+	for _, tc := range []struct {
+		helper, suffix string
+		want           int
+	}{
+		{"Soft::FooBarLibraryOnce()", "FooBar", once},
+		{"ns::getFOOBARClassONCE()", "fooBar", once},
+		{"initFooBarThing", "FOOBARTHING", initFunc},
+		{"InitFooBarThing", "FooBarThing", 0},
+		{"FOOLibrary", "FooBar", library},
+		{"foolibrary()", "FooBar", library},
+		{"otherLibrary", "FooBar", 0},
 	} {
-		got := classifySoftLinkHelper(
-			lowerSoftLinkHelper(softLinkSymbol{Name: tc.helper}), lowerSoftLinkSuffix(tc.suffix))
-		if got != tc.want {
-			t.Errorf("classify(%q, %q) = %q, want %q", tc.helper, tc.suffix, got, tc.want)
+		records := softLinkRecordsFromSymbols("image", []softLinkSymbol{
+			{Name: "softLink" + tc.suffix, Address: 8}, {Name: tc.helper, Address: 1}})
+		if len(records) != 1 {
+			t.Fatalf("records = %+v, want 1", records)
+		}
+		got := records[0].OnceAddr*once + records[0].InitFuncAddr*initFunc +
+			records[0].FrameworkLibAddr*library
+		if got != uint64(tc.want) {
+			t.Errorf("%q against %q = %d, want %d", tc.helper, tc.suffix, got, tc.want)
 		}
 	}
 }

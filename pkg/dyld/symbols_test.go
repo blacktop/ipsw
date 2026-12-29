@@ -290,13 +290,10 @@ func TestCStringReaders(t *testing.T) {
 			} {
 				byAddr, addrErr := f.GetCString(0x1000 + tt.off)
 				byOff, offErr := f.GetCStringAtOffsetForUUID(f.UUID, tt.off)
-				for _, got := range []struct {
-					s   string
-					err error
-				}{{byAddr, addrErr}, {byOff, offErr}} {
-					if got.s != tt.want || (got.err != nil) != tt.wantErr {
-						t.Errorf("offset %d: got %d bytes, err %v", tt.off, len(got.s), got.err)
-					}
+				if byAddr != tt.want || byOff != tt.want ||
+					(addrErr != nil) != tt.wantErr || (offErr != nil) != tt.wantErr {
+					t.Errorf("offset %d: got %d bytes, %v by address; %d bytes, %v by offset",
+						tt.off, len(byAddr), addrErr, len(byOff), offErr)
 				}
 			}
 		})
