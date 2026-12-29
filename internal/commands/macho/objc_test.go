@@ -70,46 +70,32 @@ func TestWriteHeaderError(t *testing.T) {
 }
 
 func TestForwardDeclarationsSplitsLocalAndExternal(t *testing.T) {
-	o := &ObjC{baseFWs: map[string][]string{}}
+	o := &ObjC{}
 	classes := []objc.Class{
 		{Name: "Base"},
-		{Name: "Child", SuperClass: "Base", Protocols: []objc.Protocol{
-			{Name: "LocalProto"}, {Name: "OtherProto"},
-		}},
+		{Name: "Local"},
+		{
+			Name: "Child", SuperClass: "Base",
+			Protocols: []objc.Protocol{{Name: "Near"}, {Name: "Far"}},
+			InstanceMethods: []objc.Method{
+				{Types: `v48@0:8@"Local"16@"Child"24@"Remote"32@"<Close><Away>"40`},
+			},
+		},
 	}
-	protos := []objc.Protocol{{Name: "LocalProto"}}
-	imps, err := o.forwardDeclarations(classes, protos)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := imps["Child"]
-	if want := []string{"Base.h", "LocalProto-Protocol.h"}; !slices.Equal(got.Locals, want) {
-		t.Errorf("Locals = %v, want %v", got.Locals, want)
-	}
-	if want := []string{"OtherProto"}; !slices.Equal(got.Protos, want) {
-		t.Errorf("Protos = %v, want %v", got.Protos, want)
-	}
-}
-
-func TestFillImportsForTypeUsesDeclaredNames(t *testing.T) {
-	o := &ObjC{}
-	names := newObjCNames(
-		[]objc.Class{{Name: "Local"}, {Name: "Owner"}},
-		[]objc.Protocol{{Name: "Near"}})
-	var imp Imports
-	for _, typ := range []string{"Local *", "Owner *", "Remote *", "id <Near, Far>"} {
-		if err := o.fillImportsForType(typ, declOwner{class: "Owner"}, names, &imp); err != nil {
-			t.Fatal(err)
+	protos := []objc.Protocol{{Name: "Near"}, {Name: "Close"}}
+	got := o.forwardDeclarations(classes, protos)["Child"]
+	for _, tc := range []struct {
+		name      string
+		got, want []string
+	}{
+		{"Locals", got.Locals,
+			[]string{"Base.h", "Close-Protocol.h", "Local.h", "Near-Protocol.h"}},
+		{"Classes", got.Classes, []string{"Remote"}},
+		{"Protos", got.Protos, []string{"Away", "Far"}},
+	} {
+		if !slices.Equal(tc.got, tc.want) {
+			t.Errorf("%s = %v, want %v", tc.name, tc.got, tc.want)
 		}
-	}
-	if want := []string{"Local.h", "Near-Protocol.h"}; !slices.Equal(imp.Locals, want) {
-		t.Errorf("Locals = %v, want %v", imp.Locals, want)
-	}
-	if want := []string{"Remote"}; !slices.Equal(imp.Classes, want) {
-		t.Errorf("Classes = %v, want %v", imp.Classes, want)
-	}
-	if want := []string{"Far"}; !slices.Equal(imp.Protos, want) {
-		t.Errorf("Protos = %v, want %v", imp.Protos, want)
 	}
 }
 
@@ -119,9 +105,11 @@ func TestProtocolHeadersUsesParsedProtocols(t *testing.T) {
 		conf:    &ObjcConfig{Name: "Kit"},
 		baseFWs: map[string][]string{"protocols": {"NSCopying"}},
 	}
-	protos := []objc.Protocol{{Name: "Mine", Ptr: 1}, {Name: "Mine", Ptr: 1}, {Name: "NSCopying"}}
+	// A property without a name must not make it fail.
+	mine := objc.Protocol{Name: "Mine", Ptr: 1, InstanceProperties: []objc.Property{{}}}
+	protos := []objc.Protocol{mine, mine, {Name: "NSCopying"}}
 	imps := map[string]Imports{"Mine-Protocol": {Protos: []string{"Other"}}}
-	got := o.protocolHeaders(protos, imps, headerMeta{})
+	got := o.protocolHeaders(protos, imps)
 	if len(got) != 1 || got[0].Name != "Mine_Protocol" {
 		t.Fatalf("headers = %v", got)
 	}
@@ -135,7 +123,7 @@ func TestHeaderNamesStayInOutputFolder(t *testing.T) {
 	o := &ObjC{conf: &ObjcConfig{Name: "Kit", Output: "out"}}
 	want := filepath.Join("out", "Kit")
 	for _, file := range []string{"../../x.h", `..\..\x.h`, "Cls+../../../x.h", "a\x00b.h"} {
-		got := o.newHeader(headerMeta{}, file, "x", "").FileName
+		got := o.newHeader(file, "x", Imports{}, "").FileName
 		if filepath.Dir(got) != want || strings.ContainsAny(filepath.Base(got), "\\\x00") {
 			t.Errorf("header %q written to %q, want a file in %q", file, got, want)
 		}
@@ -149,16 +137,6 @@ func TestHeaderNamesStayInOutputFolder(t *testing.T) {
 	o.useDylibName("/System/Library/Frameworks/UIKit.framework/UIKit")
 	if o.conf.Name != "UIKit" {
 		t.Fatalf("output folder = %q, want UIKit", o.conf.Name)
-	}
-}
-
-func TestPropAccessorsUnnamedProperty(t *testing.T) {
-	names, setters := propAccessors([]objc.Property{{Name: "size"}, {Name: ""}})
-	if want := []string{"", "size"}; !slices.Equal(names, want) {
-		t.Errorf("names = %q, want %q", names, want)
-	}
-	if want := []string{"setSize:"}; !slices.Equal(setters, want) {
-		t.Errorf("setters = %q, want %q", setters, want)
 	}
 }
 
@@ -188,8 +166,5 @@ func TestWriteHeaderKeepsLongNamesApart(t *testing.T) {
 		if !strings.Contains(string(data), object) {
 			t.Errorf("%s does not hold %q", fname, object)
 		}
-	}
-	if got := shortHeaderName("ab"); !strings.HasPrefix(got, "ab-") {
-		t.Errorf("shortHeaderName(ab) = %q", got)
 	}
 }

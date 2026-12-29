@@ -15,6 +15,7 @@ import (
 	"github.com/apex/log"
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/pkg/swift"
+	stypes "github.com/blacktop/go-macho/types/swift"
 	"github.com/blacktop/ipsw/pkg/dyld"
 )
 
@@ -78,8 +79,51 @@ func NewSwift(file *macho.File, dsc *dyld.File, conf *SwiftConfig) (*Swift, erro
 	return s, nil
 }
 
-// DumpType returns Swift types matching a given pattern from a MachO
-func (s *Swift) DumpType(pattern string) error {
+// swiftDecl is a Swift declaration that can be dumped.
+type swiftDecl interface {
+	fmt.Stringer
+	Verbose() string
+}
+
+// describe renders decl as the config asks for.
+func (s *Swift) describe(decl swiftDecl) string {
+	if !s.conf.Verbose {
+		return s.simple(decl)
+	}
+	if s.conf.Demangle {
+		return swift.DemangleBlob(decl.Verbose())
+	}
+	return decl.Verbose()
+}
+
+func (s *Swift) simple(decl fmt.Stringer) string {
+	if s.conf.Demangle {
+		return swift.DemangleSimpleBlob(decl.String())
+	}
+	return decl.String()
+}
+
+// printDecl prints a rendered declaration, in color with a separator if more follow.
+func (s *Swift) printDecl(decl string, more bool) {
+	if !s.conf.Color {
+		fmt.Println(decl + "\n")
+		return
+	}
+	quick.Highlight(os.Stdout, decl+"\n", "swift", "terminal256", s.conf.Theme)
+	if !more {
+		fmt.Println()
+		return
+	}
+	const separator = "\n/****************************************/\n\n"
+	quick.Highlight(os.Stdout, separator, "swift", "terminal256", s.conf.Theme)
+}
+
+// dumpMatching prints the declarations that get returns and whose name matches pattern.
+// total is how many of them the table of contents counts.
+func dumpMatching[T swiftDecl](
+	s *Swift, pattern string,
+	get func(*macho.File) ([]T, error), name func(T) string, total func(stypes.TOC) int,
+) error {
 	restore := s.setAutoDemangle(s.conf.Demangle)
 	defer restore()
 	re, err := regexp.Compile(pattern)
@@ -92,198 +136,49 @@ func (s *Swift) DumpType(pattern string) error {
 			return fmt.Errorf("failed to precache swift fields/types: %w", err)
 		}
 
-		typs, err := m.GetSwiftTypes()
+		decls, err := get(m)
 		if err != nil {
 			if errors.Is(err, macho.ErrSwiftSectionError) {
 				return nil // skip to next MachO
 			}
 			return err
 		}
-
-		var sout string
-		for i, typ := range typs {
-			if re.MatchString(typ.Name) {
-				if s.conf.Verbose {
-					sout = typ.Verbose()
-					if s.conf.Demangle {
-						sout = swift.DemangleBlob(sout)
-					}
-				} else {
-					sout = typ.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-				}
-				if s.conf.Color {
-					quick.Highlight(os.Stdout, sout+"\n", "swift", "terminal256", s.conf.Theme)
-					if i < (toc.Types - 1) { // skip last
-						quick.Highlight(os.Stdout, "\n/****************************************/\n\n", "swift", "terminal256", s.conf.Theme)
-					} else {
-						fmt.Println()
-					}
-				} else {
-					fmt.Println(sout + "\n")
-				}
+		for i, decl := range decls {
+			if re.MatchString(name(decl)) {
+				s.printDecl(s.describe(decl), i < total(toc)-1)
 			}
 		}
 		return nil
 	})
+}
+
+// DumpType returns Swift types matching a given pattern from a MachO
+func (s *Swift) DumpType(pattern string) error {
+	return dumpMatching(s, pattern, (*macho.File).GetSwiftTypes,
+		func(typ stypes.Type) string { return typ.Name },
+		func(toc stypes.TOC) int { return toc.Types })
 }
 
 // DumpProtocol returns Swift protocols matching a given pattern from a MachO
 func (s *Swift) DumpProtocol(pattern string) error {
-	restore := s.setAutoDemangle(s.conf.Demangle)
-	defer restore()
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		return fmt.Errorf("failed to compile regex: %v", err)
-	}
-	return s.forEachMachO(func(m *macho.File) error {
-		toc := m.GetSwiftTOC()
-		if err := m.PreCache(); err != nil { // cache fields and types
-			return fmt.Errorf("failed to precache swift fields/types: %w", err)
-		}
-
-		protos, err := m.GetSwiftProtocols()
-		if err != nil {
-			if errors.Is(err, macho.ErrSwiftSectionError) {
-				return nil // skip to next MachO
-			}
-			return err
-		}
-
-		var sout string
-		for i, proto := range protos {
-			if re.MatchString(proto.Name) {
-				if s.conf.Verbose {
-					sout = proto.Verbose()
-					if s.conf.Demangle {
-						sout = swift.DemangleBlob(sout)
-					}
-				} else {
-					sout = proto.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-				}
-				if s.conf.Color {
-					quick.Highlight(os.Stdout, sout+"\n", "swift", "terminal256", s.conf.Theme)
-					if i < (toc.Protocols - 1) { // skip last
-						quick.Highlight(os.Stdout, "\n/****************************************/\n\n", "swift", "terminal256", s.conf.Theme)
-					} else {
-						fmt.Println()
-					}
-				} else {
-					fmt.Println(sout + "\n")
-				}
-			}
-		}
-		return nil
-	})
+	return dumpMatching(s, pattern, (*macho.File).GetSwiftProtocols,
+		func(proto stypes.Protocol) string { return proto.Name },
+		func(toc stypes.TOC) int { return toc.Protocols })
 }
 
 // DumpExtension returns Swift extensions matching a given pattern from a MachO
 func (s *Swift) DumpExtension(pattern string) error {
-	restore := s.setAutoDemangle(s.conf.Demangle)
-	defer restore()
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		return fmt.Errorf("failed to compile regex: %v", err)
-	}
-	return s.forEachMachO(func(m *macho.File) error {
-		toc := m.GetSwiftTOC()
-		if err := m.PreCache(); err != nil { // cache fields and types
-			return fmt.Errorf("failed to precache swift fields/types: %w", err)
-		}
-
-		exts, err := m.GetSwiftProtocolConformances()
-		if err != nil {
-			if errors.Is(err, macho.ErrSwiftSectionError) {
-				return nil // skip to next MachO
-			}
-			return err
-		}
-
-		var sout string
-		for i, ext := range exts {
-			if re.MatchString(ext.Protocol) {
-				if s.conf.Verbose {
-					sout = ext.Verbose()
-					if s.conf.Demangle {
-						sout = swift.DemangleBlob(sout)
-					}
-				} else {
-					sout = ext.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-				}
-				if s.conf.Color {
-					quick.Highlight(os.Stdout, sout+"\n", "swift", "terminal256", s.conf.Theme)
-					if i < (toc.ProtocolConformances - 1) { // skip last
-						quick.Highlight(os.Stdout, "\n/****************************************/\n\n", "swift", "terminal256", s.conf.Theme)
-					} else {
-						fmt.Println()
-					}
-				} else {
-					fmt.Println(sout + "\n")
-				}
-			}
-		}
-		return nil
-	})
+	return dumpMatching(s, pattern, (*macho.File).GetSwiftProtocolConformances,
+		func(ext stypes.ConformanceDescriptor) string { return ext.Protocol },
+		func(toc stypes.TOC) int { return toc.ProtocolConformances })
 }
 
 // DumpAssociatedType returns Swift associated types matching a given pattern from a MachO
 func (s *Swift) DumpAssociatedType(pattern string) error {
-	restore := s.setAutoDemangle(s.conf.Demangle)
-	defer restore()
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		return fmt.Errorf("failed to compile regex: %v", err)
-	}
-	return s.forEachMachO(func(m *macho.File) error {
-		toc := m.GetSwiftTOC()
-		if err := m.PreCache(); err != nil { // cache fields and types
-			return fmt.Errorf("failed to precache swift fields/types: %w", err)
-		}
-
-		asstyps, err := m.GetSwiftAssociatedTypes()
-		if err != nil {
-			if errors.Is(err, macho.ErrSwiftSectionError) {
-				return nil // skip to next MachO
-			}
-			return err
-		}
-
-		var sout string
-		for i, typ := range asstyps {
-			if re.MatchString(typ.ConformingTypeName) { // FIXME: is this the right field to match on?
-				if s.conf.Verbose {
-					sout = typ.Verbose()
-					if s.conf.Demangle {
-						sout = swift.DemangleBlob(sout)
-					}
-				} else {
-					sout = typ.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-				}
-				if s.conf.Color {
-					quick.Highlight(os.Stdout, sout+"\n", "swift", "terminal256", s.conf.Theme)
-					if i < (toc.AssociatedTypes - 1) { // skip last
-						quick.Highlight(os.Stdout, "\n/****************************************/\n\n", "swift", "terminal256", s.conf.Theme)
-					} else {
-						fmt.Println()
-					}
-				} else {
-					fmt.Println(sout + "\n")
-				}
-			}
-		}
-		return nil
-	})
+	return dumpMatching(s, pattern, (*macho.File).GetSwiftAssociatedTypes,
+		// FIXME: is this the right field to match on?
+		func(typ stypes.AssociatedType) string { return typ.ConformingTypeName },
+		func(toc stypes.TOC) int { return toc.AssociatedTypes })
 }
 
 // Dump outputs Swift info from a MachO
@@ -300,8 +195,6 @@ func (s *Swift) Dump() error {
 			fmt.Println(toc)
 		}
 
-		var sout string
-
 		/* Swift Types */
 		if typs, err := m.GetSwiftTypes(); err == nil {
 			if s.conf.Verbose {
@@ -313,27 +206,8 @@ func (s *Swift) Dump() error {
 				}
 			}
 			for i, typ := range typs {
-				if s.conf.Verbose {
-					sout = typ.Verbose()
-					if s.conf.Demangle {
-						sout = swift.DemangleBlob(sout)
-					}
-				} else {
-					sout = typ.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-				}
-				if s.conf.Color {
-					quick.Highlight(os.Stdout, sout+"\n", "swift", "terminal256", s.conf.Theme)
-					if i < (toc.Types-1) && (toc.Protocols > 0 || toc.ProtocolConformances > 0) { // skip last type if others follow
-						quick.Highlight(os.Stdout, "\n/****************************************/\n\n", "swift", "terminal256", s.conf.Theme)
-					} else {
-						fmt.Println()
-					}
-				} else {
-					fmt.Println(sout + "\n")
-				}
+				s.printDecl(s.describe(typ),
+					i < (toc.Types-1) && (toc.Protocols > 0 || toc.ProtocolConformances > 0))
 			}
 		} else if !errors.Is(err, macho.ErrSwiftSectionError) {
 			return fmt.Errorf("failed to parse swift types: %w", err)
@@ -349,27 +223,8 @@ func (s *Swift) Dump() error {
 				}
 			}
 			for i, proto := range protos {
-				if s.conf.Verbose {
-					sout = proto.Verbose()
-					if s.conf.Demangle {
-						sout = swift.DemangleBlob(sout)
-					}
-				} else {
-					sout = proto.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-				}
-				if s.conf.Color {
-					quick.Highlight(os.Stdout, sout+"\n", "swift", "terminal256", s.conf.Theme)
-					if i < (toc.Protocols-1) && toc.ProtocolConformances > 0 { // skip last type if others follow
-						quick.Highlight(os.Stdout, "\n/****************************************/\n\n", "swift", "terminal256", s.conf.Theme)
-					} else {
-						fmt.Println()
-					}
-				} else {
-					fmt.Println(sout + "\n")
-				}
+				s.printDecl(s.describe(proto),
+					i < (toc.Protocols-1) && toc.ProtocolConformances > 0)
 			}
 		} else if !errors.Is(err, macho.ErrSwiftSectionError) {
 			return fmt.Errorf("failed to parse swift protocols: %w", err)
@@ -385,27 +240,7 @@ func (s *Swift) Dump() error {
 				}
 			}
 			for i, proto := range protos {
-				if s.conf.Verbose {
-					sout = proto.Verbose()
-					if s.conf.Demangle {
-						sout = swift.DemangleBlob(sout)
-					}
-				} else {
-					sout = proto.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-				}
-				if s.conf.Color {
-					quick.Highlight(os.Stdout, sout+"\n", "swift", "terminal256", s.conf.Theme)
-					if i < (toc.ProtocolConformances - 1) { // skip last type if others follow
-						quick.Highlight(os.Stdout, "\n/****************************************/\n\n", "swift", "terminal256", s.conf.Theme)
-					} else {
-						fmt.Println()
-					}
-				} else {
-					fmt.Println(sout + "\n")
-				}
+				s.printDecl(s.describe(proto), i < (toc.ProtocolConformances-1))
 			}
 		} else if !errors.Is(err, macho.ErrSwiftSectionError) {
 			return fmt.Errorf("failed to parse swift protocol conformances: %w", err)
@@ -421,23 +256,7 @@ func (s *Swift) Dump() error {
 				}
 			}
 			for _, at := range asstyps {
-				if s.conf.Verbose {
-					sout = at.Verbose()
-					if s.conf.Demangle {
-						sout = swift.DemangleBlob(sout)
-					}
-				} else {
-					sout = at.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-				}
-				if s.conf.Color {
-					quick.Highlight(os.Stdout, sout+"\n", "swift", "terminal256", s.conf.Theme)
-					quick.Highlight(os.Stdout, "\n/****************************************/\n\n", "swift", "terminal256", s.conf.Theme)
-				} else {
-					fmt.Println(sout + "\n")
-				}
+				s.printDecl(s.describe(at), true)
 			}
 		} else if !errors.Is(err, macho.ErrSwiftSectionError) {
 			return fmt.Errorf("failed to parse swift associated types: %w", err)
@@ -463,23 +282,7 @@ func (s *Swift) Dump() error {
 				}).Info("Swift Builtin Types")
 				fmt.Println()
 				for _, bin := range bins {
-					if s.conf.Verbose {
-						sout = bin.Verbose()
-						if s.conf.Demangle {
-							sout = swift.DemangleBlob(sout)
-						}
-					} else {
-						sout = bin.String()
-						if s.conf.Demangle {
-							sout = swift.DemangleSimpleBlob(sout)
-						}
-					}
-					if s.conf.Color {
-						quick.Highlight(os.Stdout, sout+"\n", "swift", "terminal256", s.conf.Theme)
-						quick.Highlight(os.Stdout, "\n/****************************************/\n\n", "swift", "terminal256", s.conf.Theme)
-					} else {
-						fmt.Println(sout + "\n")
-					}
+					s.printDecl(s.describe(bin), true)
 				}
 			} else if !errors.Is(err, macho.ErrSwiftSectionError) {
 				return fmt.Errorf("failed to parse swift built-in types: %w", err)
@@ -503,16 +306,7 @@ func (s *Swift) Dump() error {
 				}).Info("Swift MultiPayload Enums")
 				fmt.Println()
 				for _, mpenum := range mpenums {
-					sout = mpenum.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-					if s.conf.Color {
-						quick.Highlight(os.Stdout, sout+"\n", "swift", "terminal256", s.conf.Theme)
-						quick.Highlight(os.Stdout, "\n/****************************************/\n\n", "swift", "terminal256", s.conf.Theme)
-					} else {
-						fmt.Println(sout + "\n")
-					}
+					s.printDecl(s.simple(mpenum), true)
 				}
 			} else if !errors.Is(err, macho.ErrSwiftSectionError) {
 				return fmt.Errorf("failed to parse swift multi-payload enums: %w", err)
@@ -524,16 +318,7 @@ func (s *Swift) Dump() error {
 				}).Info("Swift Closures")
 				fmt.Println()
 				for _, closure := range closures {
-					sout = closure.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-					if s.conf.Color {
-						quick.Highlight(os.Stdout, sout+"\n", "swift", "terminal256", s.conf.Theme)
-						quick.Highlight(os.Stdout, "\n/****************************************/\n\n", "swift", "terminal256", s.conf.Theme)
-					} else {
-						fmt.Println(sout + "\n")
-					}
+					s.printDecl(s.simple(closure), true)
 				}
 			} else if !errors.Is(err, macho.ErrSwiftSectionError) {
 				return fmt.Errorf("failed to parse swift closures: %w", err)
@@ -627,35 +412,25 @@ func (s *Swift) WriteHeaders() error {
 			sourceVersion = svers[0].String()
 		}
 
+		write := func(declName, suffix, object string) error {
+			safeName := safeSwiftFileName(declName, suffix)
+			headers = append(headers, safeName)
+			return writeSwiftHeader(&headerInfo{
+				FileName:      filepath.Join(s.conf.Output, name, safeName),
+				IpswVersion:   s.conf.IpswVersion,
+				BuildVersions: buildVersions,
+				SourceVersion: sourceVersion,
+				Name:          strings.TrimSuffix(safeName, ".swift"),
+				Object:        object,
+			})
+		}
+
 		/* generate Swift type headers */
 		if types, err := m.GetSwiftTypes(); err == nil {
 			for _, typ := range types {
-				var sout string
-				if s.conf.Verbose {
-					sout = typ.Verbose()
-					if s.conf.Demangle {
-						sout = swift.DemangleBlob(sout)
-					}
-				} else {
-					sout = typ.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-				}
-
-				safeName := safeSwiftFileName(typ.Name, ".swift")
-				fname := filepath.Join(s.conf.Output, name, safeName)
-				if err := writeSwiftHeader(&headerInfo{
-					FileName:      fname,
-					IpswVersion:   s.conf.IpswVersion,
-					BuildVersions: buildVersions,
-					SourceVersion: sourceVersion,
-					Name:          strings.TrimSuffix(safeName, ".swift"),
-					Object:        sout,
-				}); err != nil {
+				if err := write(typ.Name, ".swift", s.describe(typ)); err != nil {
 					return err
 				}
-				headers = append(headers, filepath.Base(fname))
 			}
 		} else if !errors.Is(err, macho.ErrSwiftSectionError) {
 			return fmt.Errorf("failed to parse swift types: %w", err)
@@ -664,32 +439,9 @@ func (s *Swift) WriteHeaders() error {
 		/* generate Swift protocol headers */
 		if protos, err := m.GetSwiftProtocols(); err == nil {
 			for _, proto := range protos {
-				var sout string
-				if s.conf.Verbose {
-					sout = proto.Verbose()
-					if s.conf.Demangle {
-						sout = swift.DemangleBlob(sout)
-					}
-				} else {
-					sout = proto.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-				}
-
-				safeName := safeSwiftFileName(proto.Name, "-Protocol.swift")
-				fname := filepath.Join(s.conf.Output, name, safeName)
-				if err := writeSwiftHeader(&headerInfo{
-					FileName:      fname,
-					IpswVersion:   s.conf.IpswVersion,
-					BuildVersions: buildVersions,
-					SourceVersion: sourceVersion,
-					Name:          strings.TrimSuffix(safeName, ".swift"),
-					Object:        sout,
-				}); err != nil {
+				if err := write(proto.Name, "-Protocol.swift", s.describe(proto)); err != nil {
 					return err
 				}
-				headers = append(headers, filepath.Base(fname))
 			}
 		} else if !errors.Is(err, macho.ErrSwiftSectionError) {
 			return fmt.Errorf("failed to parse swift protocols: %w", err)
@@ -698,32 +450,9 @@ func (s *Swift) WriteHeaders() error {
 		/* generate Swift extension headers */
 		if exts, err := m.GetSwiftProtocolConformances(); err == nil {
 			for _, ext := range exts {
-				var sout string
-				if s.conf.Verbose {
-					sout = ext.Verbose()
-					if s.conf.Demangle {
-						sout = swift.DemangleBlob(sout)
-					}
-				} else {
-					sout = ext.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-				}
-
-				safeName := safeSwiftFileName(ext.Protocol, "-Extension.swift")
-				fname := filepath.Join(s.conf.Output, name, safeName)
-				if err := writeSwiftHeader(&headerInfo{
-					FileName:      fname,
-					IpswVersion:   s.conf.IpswVersion,
-					BuildVersions: buildVersions,
-					SourceVersion: sourceVersion,
-					Name:          strings.TrimSuffix(safeName, ".swift"),
-					Object:        sout,
-				}); err != nil {
+				if err := write(ext.Protocol, "-Extension.swift", s.describe(ext)); err != nil {
 					return err
 				}
-				headers = append(headers, filepath.Base(fname))
 			}
 		} else if !errors.Is(err, macho.ErrSwiftSectionError) {
 			return fmt.Errorf("failed to parse swift protocol conformances: %w", err)
@@ -732,32 +461,10 @@ func (s *Swift) WriteHeaders() error {
 		/* generate Swift associated type headers */
 		if asstyps, err := m.GetSwiftAssociatedTypes(); err == nil {
 			for _, at := range asstyps {
-				var sout string
-				if s.conf.Verbose {
-					sout = at.Verbose()
-					if s.conf.Demangle {
-						sout = swift.DemangleBlob(sout)
-					}
-				} else {
-					sout = at.String()
-					if s.conf.Demangle {
-						sout = swift.DemangleSimpleBlob(sout)
-					}
-				}
-
-				safeName := safeSwiftFileName(at.ConformingTypeName, "-AssociatedType.swift")
-				fname := filepath.Join(s.conf.Output, name, safeName)
-				if err := writeSwiftHeader(&headerInfo{
-					FileName:      fname,
-					IpswVersion:   s.conf.IpswVersion,
-					BuildVersions: buildVersions,
-					SourceVersion: sourceVersion,
-					Name:          strings.TrimSuffix(safeName, ".swift"),
-					Object:        sout,
-				}); err != nil {
+				err := write(at.ConformingTypeName, "-AssociatedType.swift", s.describe(at))
+				if err != nil {
 					return err
 				}
-				headers = append(headers, filepath.Base(fname))
 			}
 		} else if !errors.Is(err, macho.ErrSwiftSectionError) {
 			return fmt.Errorf("failed to parse swift associated types: %w", err)

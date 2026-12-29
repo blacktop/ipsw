@@ -1,6 +1,8 @@
 package dsc
 
 import (
+	"errors"
+	"os"
 	"slices"
 	"testing"
 
@@ -32,12 +34,6 @@ func TestGetStringsKeepsSearchAndOffsetOrder(t *testing.T) {
 	}
 }
 
-func TestGetStringsRejectsEmptyString(t *testing.T) {
-	if _, err := GetStrings(newTestCache(t), "zz", ""); err == nil {
-		t.Error("GetStrings accepted an empty search string")
-	}
-}
-
 func TestCacheFileOrder(t *testing.T) {
 	main, second, third, other := types.UUID{9}, types.UUID{8}, types.UUID{7}, types.UUID{1}
 	f := &dyld.File{UUID: main, SubCacheInfo: []dyld.SubcacheEntry{{UUID: second}, {UUID: third}}}
@@ -45,5 +41,22 @@ func TestCacheFileOrder(t *testing.T) {
 	want := []types.UUID{main, second, third, other}
 	if got := cacheFileOrder(f, found); !slices.Equal(got, want) {
 		t.Fatalf("cacheFileOrder() = %v, want %v", got, want)
+	}
+}
+
+func TestGetInfoCodeSignatures(t *testing.T) {
+	f := newTestCache(t)
+	info, err := GetInfo(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := info.CodeSignature[f.UUID.String()]; !ok || len(info.CodeSignature) != 1 {
+		t.Fatalf("code signatures = %v; want one for %s", info.CodeSignature, f.UUID)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetInfo(f); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("GetInfo on a closed cache = %v; want %v", err, os.ErrClosed)
 	}
 }

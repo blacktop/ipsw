@@ -56,7 +56,7 @@ func Diff(f1 *dyld.File, f2 *dyld.File, conf *mcmd.DiffConfig) (*mcmd.MachoDiff,
 		}
 	}
 
-	outs, err := diffPairs(pairs, func(pair imagePair) (string, error) {
+	outs, err := runWorkers(pairs, maxDiffWorkers, func(pair imagePair) (string, error) {
 		return diffPair(pair, conf)
 	})
 	if err != nil {
@@ -81,24 +81,14 @@ func imagesByName(f *dyld.File) map[string]*dyld.CacheImage {
 	return images
 }
 
-// diffPairs runs diff on every pair concurrently and returns the outputs in pair order.
-func diffPairs(pairs []imagePair, diff func(imagePair) (string, error)) ([]string, error) {
-	return runWorkers(pairs, maxDiffWorkers, diff)
-}
-
-// outcome is what a call of work ended with.
-type outcome[R any] struct {
-	value    R
-	err      error
-	panicked any // what work panicked with, and where
-}
-
 // runWorkers calls work on every item, at most limit at once, and returns the values in item
 // order. After a call fails or panics it starts no more, waits for those that run, and reports
 // the first failing item: it returns the error, or panics on this goroutine, where deferred calls
 // of the caller can unmount.
 func runWorkers[T, R any](items []T, limit int, work func(T) (R, error)) ([]R, error) {
-	outcomes := make([]outcome[R], len(items))
+	values := make([]R, len(items))
+	errs := make([]error, len(items))
+	panics := make([]string, len(items)) // what work panicked with, and where
 	var stopped atomic.Bool
 	slots := make(chan struct{}, min(runtime.GOMAXPROCS(0), limit))
 	var wg sync.WaitGroup
@@ -111,8 +101,14 @@ func runWorkers[T, R any](items []T, limit int, work func(T) (R, error)) ([]R, e
 		}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			outcomes[idx] = attempt(item, work)
-			if outcomes[idx].err != nil || outcomes[idx].panicked != nil {
+			defer func() {
+				if value := recover(); value != nil {
+					panics[idx] = fmt.Sprintf("%v\n\n%s", value, debug.Stack())
+					stopped.Store(true)
+				}
+			}()
+			values[idx], errs[idx] = work(item)
+			if errs[idx] != nil {
 				stopped.Store(true)
 			}
 		})
@@ -120,28 +116,15 @@ func runWorkers[T, R any](items []T, limit int, work func(T) (R, error)) ([]R, e
 	wg.Wait()
 	// Started calls always finish, so every item before a failing one is done and the first
 	// failure by index does not depend on scheduling.
-	values := make([]R, len(items))
-	for idx, out := range outcomes {
-		if out.panicked != nil {
-			panic(out.panicked)
+	for idx, err := range errs {
+		if panics[idx] != "" {
+			panic(panics[idx])
 		}
-		if out.err != nil {
-			return nil, out.err
+		if err != nil {
+			return nil, err
 		}
-		values[idx] = out.value
 	}
 	return values, nil
-}
-
-// attempt calls work and keeps a panic with the stack it came from.
-func attempt[T, R any](item T, work func(T) (R, error)) (out outcome[R]) {
-	defer func() {
-		if value := recover(); value != nil {
-			out.panicked = fmt.Sprintf("%v\n\n%s", value, debug.Stack())
-		}
-	}()
-	out.value, out.err = work(item)
-	return out
 }
 
 // diffPair returns the rendered differences between the images of pair and frees both, which
