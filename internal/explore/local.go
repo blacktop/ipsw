@@ -354,14 +354,9 @@ func udifVolume(source io.ReaderAt, size, cacheBytes int64) (io.ReaderAt, int64,
 	if err != nil {
 		return nil, 0, err
 	}
-	// The image asks for this many buffers, which for 1 MiB chunks can come to
-	// gigabytes for each handle.
+	// Zero keeps the default budget of each handle.
 	if cacheBytes > 0 {
-		largest := uint64(1)
-		for _, chunk := range part.Chunks {
-			largest = max(largest, chunk.DiskLength)
-		}
-		part.BuffersNeeded = uint32(max(1, uint64(cacheBytes)/largest))
+		part.CacheBytes = cacheBytes
 	}
 	return part, int64(part.SectorCount) * 512, nil
 }

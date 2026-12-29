@@ -665,13 +665,13 @@ func TestLocalImageRegisteredReader(t *testing.T) {
 
 func TestUDIFVolumeCacheBound(t *testing.T) {
 	image := testutil.UDIFImage(t, make([]byte, 1<<20))
-	for cache, want := range map[int64]uint32{8 << 20: 8, 1: 1, 0: 1} {
+	for cache, want := range map[int64]int64{8 << 20: 8 << 20, 1: 1, 0: 0} {
 		volume, size, err := udifVolume(bytes.NewReader(image), int64(len(image)), cache)
 		if err != nil || size != 1<<20 {
 			t.Fatalf("volume of %d bytes, %v", size, err)
 		}
-		if got := volume.(*dmg.Partition).BuffersNeeded; got != want {
-			t.Errorf("%d cache bytes keep %d chunks, want %d", cache, got, want)
+		if got := volume.(*dmg.Partition).CacheBytes; got != want {
+			t.Errorf("%d cache bytes set a budget of %d, want %d", cache, got, want)
 		}
 	}
 }

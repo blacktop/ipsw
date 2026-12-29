@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -118,5 +120,38 @@ func TestHFSPlusImageReportsProbeFailure(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "no HFS+ partition found") ||
 		!strings.Contains(err.Error(), `partition "synthetic partition"`) {
 		t.Fatalf("decode failure was hidden: %v", err)
+	}
+}
+
+func TestSequentialCacheBytes(t *testing.T) {
+	type chunk struct {
+		zero   bool
+		length uint64
+	}
+	for name, tc := range map[string]struct {
+		chunks []chunk
+		want   int64
+	}{
+		"no chunks":      {nil, 1 << 20},
+		"only zero runs": {[]chunk{{true, 1 << 40}}, 1 << 20},
+		"largest chunk":  {[]chunk{{false, 512}, {false, 2 << 20}, {false, 1024}}, 2 << 20},
+		"ignores zeros":  {[]chunk{{true, 1 << 30}, {false, 1 << 20}}, 1 << 20},
+		"clamped":        {[]chunk{{false, dmg.DefaultCacheBytes + 512}}, dmg.DefaultCacheBytes},
+		"does not wrap":  {[]chunk{{false, math.MaxUint64}}, dmg.DefaultCacheBytes},
+	} {
+		t.Run(name, func(t *testing.T) {
+			part := &dmg.Partition{}
+			part.Chunks = slices.Grow(part.Chunks, len(tc.chunks))[:len(tc.chunks)]
+			for i, c := range tc.chunks {
+				part.Chunks[i].Type = dmg.COMPRESS_ZLIB
+				if c.zero {
+					part.Chunks[i].Type = dmg.ZERO_FILL
+				}
+				part.Chunks[i].DiskLength = c.length
+			}
+			if got := sequentialCacheBytes(part); got != tc.want {
+				t.Errorf("budget = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }

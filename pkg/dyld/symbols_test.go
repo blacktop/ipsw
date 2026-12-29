@@ -302,3 +302,34 @@ func TestCStringReaders(t *testing.T) {
 		})
 	}
 }
+
+func TestFileGetSymbolSearchesEveryImage(t *testing.T) {
+	parsed := func(name string, symbols ...*Symbol) *CacheImage {
+		image := &CacheImage{Name: name, PublicSymbols: symbols}
+		image.Analysis.State.SetPrivates(true)
+		image.Analysis.State.SetExports(true)
+		return image
+	}
+	shared := &Symbol{Name: "_foo", Address: 0x1000}
+	f := &File{Images: cacheImages{
+		parsed("/usr/lib/libA.dylib"),
+		parsed("/usr/lib/libImporter.dylib", &Symbol{Name: "_bar"}, &Symbol{Name: "_foo"}),
+		parsed("/usr/lib/libB.dylib", shared),
+	}}
+
+	sym, err := f.GetSymbol("_foo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sym == nil || sym.Address != 0x1000 || sym.Image != "/usr/lib/libB.dylib" {
+		t.Fatalf("GetSymbol(_foo) = %+v, want the export of libB", sym)
+	}
+	if shared.Image != "" {
+		t.Errorf("GetSymbol changed the image's own symbol: %+v", shared)
+	}
+	for _, name := range []string{"_missing", "_bar"} { // _bar is only imported
+		if sym, err := f.GetSymbol(name); err == nil {
+			t.Errorf("GetSymbol(%s) = %+v, want an error", name, sym)
+		}
+	}
+}

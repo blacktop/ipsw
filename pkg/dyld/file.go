@@ -1512,12 +1512,13 @@ func (w *slideWalk) walkV1(info CacheSlideInfo, cached *cachedSlideInfo) error {
 	entries, tocs := cached.entries, cached.starts
 	// FIXME: what should I do for version 1 rebases ?
 	for i, toc := range tocs {
-		output(w.dump, "%#08x: [% 5d,% 5d] ", int(w.mapping.Address)+i*4096, i, tocs[i])
-		for j := 0; i < int(info.EntriesSize); i++ {
-			if int(toc) >= len(entries) {
-				return fmt.Errorf("slide info toc uses entry %d of %d", toc, len(entries))
-			}
-			output(w.dump, "%02x", entries[toc].bits[j])
+		output(w.dump, "%#08x: [% 5d,% 5d] ", int(w.mapping.Address)+i*4096, i, toc)
+		if int(toc) >= len(entries) {
+			return fmt.Errorf("slide info toc uses entry %d of %d", toc, len(entries))
+		}
+		bitmap := entries[toc].bits[:]
+		for _, b := range bitmap[:min(int(info.EntriesSize), len(bitmap))] {
+			output(w.dump, "%02x", b)
 		}
 		output(w.dump, "\n")
 	}

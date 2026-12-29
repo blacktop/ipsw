@@ -381,8 +381,11 @@ func (f *File) GetSymbol(name string) (*Symbol, error) {
 				Kind:    LOCAL,
 			}, nil
 		}
-		if sym, err := image.GetPublicSymbol(name); err != nil {
-			return sym, nil
+		// An image that only imports name lists it at address 0.
+		if sym, err := image.GetPublicSymbol(name); err == nil && sym.Address > 0 {
+			found := *sym // other lookups return the same sym
+			found.Image = image.Name
+			return &found, nil
 		}
 	}
 

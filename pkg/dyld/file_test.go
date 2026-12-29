@@ -1409,3 +1409,43 @@ func TestSlideTocOutOfRange(t *testing.T) {
 		t.Error("walkV1 accepted a toc past the entry table")
 	}
 }
+
+// Each toc row prints the whole bitmap of its own entry, however many rows there are.
+func TestSlideV1DumpsEachEntryBitmap(t *testing.T) {
+	entries := make([]CacheSlideInfoEntry, 2)
+	entries[0].bits[0], entries[0].bits[1] = 0x12, 0x34
+	entries[1].bits[0], entries[1].bits[1] = 0xab, 0xcd
+	w := &slideWalk{
+		slideOptions: slideOptions{dump: true},
+		mapping:      &CacheMappingWithSlideInfo{},
+	}
+	cached := &cachedSlideInfo{entries: entries, starts: []uint16{1, 0, 1}}
+
+	r, pipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = pipe
+	defer func() { os.Stdout = stdout; _ = r.Close() }()
+	// The dump is far smaller than a pipe's buffer, so it is read after the walk.
+	walkErr := w.walkV1(CacheSlideInfo{EntriesSize: 2}, cached)
+	os.Stdout = stdout
+	if err := errors.Join(walkErr, pipe.Close()); err != nil {
+		t.Fatal(err)
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var rows []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if _, bitmap, ok := strings.Cut(line, "] "); ok {
+			rows = append(rows, bitmap)
+		}
+	}
+	if got := strings.Join(rows, " "); got != "abcd 1234 abcd" {
+		t.Fatalf("bitmaps = %q, want %q\n%s", got, "abcd 1234 abcd", out)
+	}
+}

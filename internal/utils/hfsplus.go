@@ -52,68 +52,108 @@ func hfsPlusImage(image string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	stat, err := f.Stat()
+	d, err := udifBlockMaps(f)
 	if err != nil {
 		return "", err
+	}
+	part, err := hfsPlusPartition(d, image)
+	if err != nil {
+		return "", err
+	}
+	return unpackPartition(part, image)
+}
+
+// udifBlockMaps reads the block maps of the UDIF image f.
+func udifBlockMaps(f *os.File) (*dmg.DMG, error) {
+	stat, err := f.Stat()
+	if err != nil {
+		return nil, err
 	}
 	var footer dmg.UDIFResourceFile
 	footerSize := int64(binary.Size(footer))
 	if stat.Size() < footerSize {
-		return "", fmt.Errorf("HFS+ DMG is too short for its footer")
+		return nil, fmt.Errorf("HFS+ DMG is too short for its footer")
 	}
-	if err := binary.Read(io.NewSectionReader(f, stat.Size()-footerSize, footerSize), binary.BigEndian, &footer); err != nil {
-		return "", fmt.Errorf("failed to read HFS+ DMG footer: %w", err)
+	trailer := io.NewSectionReader(f, stat.Size()-footerSize, footerSize)
+	if err := binary.Read(trailer, binary.BigEndian, &footer); err != nil {
+		return nil, fmt.Errorf("failed to read HFS+ DMG footer: %w", err)
 	}
 	// go-apfs currently exits the process for resource-fork-only images.
 	// They cannot supply a block map supported by this conversion path.
 	if footer.PlistOffset == 0 || footer.PlistLength == 0 {
-		return "", fmt.Errorf("HFS+ DMG has no supported plist block map")
+		return nil, fmt.Errorf("HFS+ DMG has no supported plist block map")
 	}
 	// Only the block maps are needed. Loading the GPT also creates a cache
 	// whose capacity comes from the image's metadata.
 	d, err := dmg.NewDMG(io.NewSectionReader(f, 0, stat.Size()))
 	if err != nil {
-		return "", fmt.Errorf("failed to open HFS+ DMG: %w", err)
+		return nil, fmt.Errorf("failed to open HFS+ DMG: %w", err)
 	}
+	return d, nil
+}
+
+// hfsPlusPartition returns the first partition of d with an HFS+ or HFSX
+// signature. image names the DMG in errors.
+func hfsPlusPartition(d *dmg.DMG, image string) (*dmg.Partition, error) {
 	var probeErrs []error
 	for idx := range d.Partitions {
 		part := &d.Partitions[idx]
-		// Sequential reads only need the current decoded chunk.
-		part.BuffersNeeded = 1
+		part.CacheBytes = sequentialCacheBytes(part)
 		var signature [2]byte
 		if _, err := part.ReadAt(signature[:], 1024); err != nil {
 			probeErrs = append(probeErrs, fmt.Errorf("partition %q: %w", part.Name, err))
 			continue
 		}
-		if signature != [2]byte{'H', '+'} && signature != [2]byte{'H', 'X'} {
-			continue
+		if signature == [2]byte{'H', '+'} || signature == [2]byte{'H', 'X'} {
+			return part, nil
 		}
-		// go-apfs validates the partition sector count against the image size
-		// and MaxInt64 before exposing it here.
-		size := int64(part.SectorCount) * 512
-		raw, err := createRawImage(image)
-		if err != nil {
-			return "", err
-		}
-		n, copyErr := io.Copy(raw, io.NewSectionReader(part, 0, size))
-		if copyErr == nil && n != size {
-			copyErr = io.ErrUnexpectedEOF
-		}
-		if err := errors.Join(copyErr, raw.Close()); err != nil {
-			_ = os.Remove(raw.Name())
-			hint := "free space beside the image"
-			if filepath.Dir(raw.Name()) != filepath.Dir(image) {
-				hint = "set TMPDIR to a larger filesystem"
-			}
-			return "", fmt.Errorf("failed to unpack %s HFS+ partition %q into %s (%s): %w",
-				humanize.IBytes(uint64(size)), part.Name, filepath.Dir(raw.Name()), hint, err)
-		}
-		return raw.Name(), nil
 	}
 	if len(probeErrs) > 0 {
-		return "", fmt.Errorf("no HFS+ partition found in DMG %q: %w", image, errors.Join(probeErrs...))
+		return nil, fmt.Errorf("no HFS+ partition found in DMG %q: %w",
+			image, errors.Join(probeErrs...))
 	}
-	return "", fmt.Errorf("no HFS+ partition found in DMG %q", image)
+	return nil, fmt.Errorf("no HFS+ partition found in DMG %q", image)
+}
+
+// unpackPartition copies part of the DMG image into a new raw image file.
+func unpackPartition(part *dmg.Partition, image string) (string, error) {
+	// go-apfs validates the partition sector count against the image size
+	// and MaxInt64 before exposing it here.
+	size := int64(part.SectorCount) * 512
+	raw, err := createRawImage(image)
+	if err != nil {
+		return "", err
+	}
+	n, copyErr := io.Copy(raw, io.NewSectionReader(part, 0, size))
+	if copyErr == nil && n != size {
+		copyErr = io.ErrUnexpectedEOF
+	}
+	if err := errors.Join(copyErr, raw.Close()); err != nil {
+		_ = os.Remove(raw.Name())
+		hint := "free space beside the image"
+		if filepath.Dir(raw.Name()) != filepath.Dir(image) {
+			hint = "set TMPDIR to a larger filesystem"
+		}
+		return "", fmt.Errorf("failed to unpack %s HFS+ partition %q into %s (%s): %w",
+			humanize.IBytes(uint64(size)), part.Name, filepath.Dir(raw.Name()), hint, err)
+	}
+	return raw.Name(), nil
+}
+
+// sequentialCacheBytes returns a cache budget that holds the largest decoded
+// chunk of part, which is all that a sequential read needs.
+func sequentialCacheBytes(part *dmg.Partition) int64 {
+	var largest uint64
+	for _, chunk := range part.Chunks {
+		// Zero runs are never cached, and free space can be one huge run.
+		if chunk.Type != dmg.ZERO_FILL && chunk.Type != dmg.IGNORED {
+			largest = max(largest, chunk.DiskLength) // bytes, despite the name
+		}
+	}
+	if largest == 0 {
+		return 1 << 20
+	}
+	return int64(min(largest, dmg.DefaultCacheBytes))
 }
 
 // createRawImage stages the decoded filesystem beside the DMG, which already
