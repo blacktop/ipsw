@@ -836,8 +836,9 @@ var machoInfoCmd = &cobra.Command{
 					if doDemangle {
 						if strings.HasPrefix(sym.Name, "_associated conformance ") {
 							if _, rest, ok := strings.Cut(sym.Name, "_associated conformance "); ok {
-								sym.Name, _ = swift.Demangle("_$s" + rest)
-								sym.Name = "_associated conformance " + sym.Name
+								if out, err := swift.Demangle("_$s" + rest); err == nil && out != "" {
+									sym.Name = "_associated conformance " + out
+								}
 							}
 						} else if strings.HasPrefix(sym.Name, "_symbolic ") {
 							if _, rest, ok := strings.Cut(sym.Name, "_symbolic "); ok {
@@ -845,11 +846,14 @@ var machoInfoCmd = &cobra.Command{
 								if !swift.IsMangled(rest) {
 									rest = "_$s" + rest
 								}
-								sym.Name, _ = swift.Demangle(rest)
-								sym.Name = "_symbolic " + sym.Name
+								if out, err := swift.Demangle(rest); err == nil && out != "" {
+									sym.Name = "_symbolic " + out
+								}
 							}
 						} else if swift.IsMangled(sym.Name) {
-							sym.Name, _ = swift.Demangle(sym.Name)
+							if out, err := swift.Demangle(sym.Name); err == nil && out != "" {
+								sym.Name = out
+							}
 						} else if strings.HasPrefix(sym.Name, "__Z") || strings.HasPrefix(sym.Name, "_Z") {
 							sym.Name = demangle.Do(sym.Name, false, false)
 						}
@@ -898,7 +902,9 @@ var machoInfoCmd = &cobra.Command{
 				for _, export := range exports {
 					if doDemangle {
 						if swift.IsMangled(export.Name) {
-							export.Name, _ = swift.Demangle(export.Name)
+							if out, err := swift.Demangle(export.Name); err == nil && out != "" {
+								export.Name = out
+							}
 						} else if strings.HasPrefix(export.Name, "__Z") || strings.HasPrefix(export.Name, "_Z") {
 							export.Name = demangle.Do(export.Name, false, false)
 						}

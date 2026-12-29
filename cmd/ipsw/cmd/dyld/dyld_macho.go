@@ -330,8 +330,9 @@ var MachoCmd = &cobra.Command{
 							if doDemangle {
 								if strings.HasPrefix(sym.Name, "_associated conformance ") {
 									if _, rest, ok := strings.Cut(sym.Name, "_associated conformance "); ok {
-										sym.Name, _ = swift.Demangle("_$s" + rest)
-										sym.Name = "_associated conformance " + sym.Name
+										if out, err := swift.Demangle("_$s" + rest); err == nil && out != "" {
+											sym.Name = "_associated conformance " + out
+										}
 									}
 								} else if strings.HasPrefix(sym.Name, "_symbolic ") {
 									if _, rest, ok := strings.Cut(sym.Name, "_symbolic "); ok {
@@ -339,11 +340,14 @@ var MachoCmd = &cobra.Command{
 										if !swift.IsMangled(rest) {
 											rest = "_$s" + rest
 										}
-										sym.Name, _ = swift.Demangle(rest)
-										sym.Name = "_symbolic " + sym.Name
+										if out, err := swift.Demangle(rest); err == nil && out != "" {
+											sym.Name = "_symbolic " + out
+										}
 									}
 								} else if swift.IsMangled(sym.Name) {
-									sym.Name, _ = swift.Demangle(sym.Name)
+									if out, err := swift.Demangle(sym.Name); err == nil && out != "" {
+										sym.Name = out
+									}
 								} else {
 									sym.Name = demangle.Do(sym.Name, false, false)
 								}
@@ -362,7 +366,9 @@ var MachoCmd = &cobra.Command{
 						fmt.Println("----------")
 						for _, bind := range binds {
 							if doDemangle {
-								bind.Name, _ = swift.Demangle(bind.Name)
+								if out, err := swift.Demangle(bind.Name); err == nil && out != "" {
+									bind.Name = out
+								}
 							}
 							fmt.Printf("%#09x:\t(%s.%s|from %s)\t%s\n", bind.Start+bind.SegOffset, bind.Segment, bind.Section, bind.Dylib, bind.Name)
 						}
@@ -391,7 +397,9 @@ var MachoCmd = &cobra.Command{
 							}
 							if doDemangle {
 								if swift.IsMangled(export.Name) {
-									export.Name, _ = swift.Demangle(export.Name)
+									if out, err := swift.Demangle(export.Name); err == nil && out != "" {
+										export.Name = out
+									}
 								} else {
 									export.Name = demangle.Do(export.Name, false, false)
 								}

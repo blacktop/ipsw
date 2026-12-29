@@ -391,7 +391,9 @@ func (d DyldDisass) IsFunctionStart(addr uint64) (bool, string) {
 		return true, symName
 	}
 	if swift.IsMangled(symName) {
-		symName, _ = swift.Demangle(symName)
+		if out, err := swift.Demangle(symName); err == nil && out != "" {
+			return true, out
+		}
 		return true, symName
 	}
 	return true, demangle.Do(symName, false, false)

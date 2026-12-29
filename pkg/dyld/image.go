@@ -1290,7 +1290,9 @@ func (i *CacheImage) ResolveLocalSymbolNames(m *macho.File, demangleNames bool) 
 		}
 		if demangleNames {
 			if swift.IsMangled(sym.Name) {
-				m.Symtab.Syms[idx].Name, _ = swift.Demangle(sym.Name)
+				if out, err := swift.Demangle(sym.Name); err == nil && out != "" {
+					m.Symtab.Syms[idx].Name = out
+				}
 			} else if strings.HasPrefix(sym.Name, "__Z") || strings.HasPrefix(sym.Name, "_Z") {
 				m.Symtab.Syms[idx].Name = demangle.Do(sym.Name, false, false)
 			}

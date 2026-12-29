@@ -889,7 +889,9 @@ func demangleSym(do bool, in string) string {
 			return demangle.Do(in, false, false)
 		}
 		if swift.IsMangled(in) {
-			in, _ = swift.Demangle(in)
+			if out, err := swift.Demangle(in); err == nil && out != "" {
+				return out
+			}
 		}
 	}
 	return in

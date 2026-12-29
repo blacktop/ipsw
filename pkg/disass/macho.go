@@ -656,7 +656,9 @@ func (d *MachoDisass) parseSwift() error {
 			for _, typ := range types {
 				if typ.Name != "" {
 					if d.cfg.Demangle {
-						typ.Name, _ = swift.Demangle(typ.Name)
+						if out, err := swift.Demangle(typ.Name); err == nil && out != "" {
+							typ.Name = out
+						}
 					}
 					d.a2s[typ.Address] = fmt.Sprintf("type descriptor for %s", typ.Name)
 				}
@@ -666,7 +668,9 @@ func (d *MachoDisass) parseSwift() error {
 			for _, field := range fields {
 				if field.Type != "" {
 					if d.cfg.Demangle {
-						field.Type, _ = swift.Demangle(field.Type)
+						if out, err := swift.Demangle(field.Type); err == nil && out != "" {
+							field.Type = out
+						}
 					}
 					d.a2s[field.Address] = fmt.Sprintf("field descriptor for %s", field.Type)
 				}
@@ -680,7 +684,9 @@ func (d *MachoDisass) parseSwift() error {
 						dtd.TypeRef.Name = fmt.Sprintf("%s.%s", dtd.TypeRef.Parent, dtd.TypeRef.Name)
 					}
 					if d.cfg.Demangle {
-						dtd.Protocol, _ = swift.DemangleSimple(dtd.Protocol)
+						if out, err := swift.DemangleSimple(dtd.Protocol); err == nil && out != "" {
+							dtd.Protocol = out
+						}
 					}
 					// log.Debugf("nominal type descriptor for %s : %s", dtd.TypeRef.Name, dtd.Protocol)
 					d.a2s[dtd.TypeRef.Address] = fmt.Sprintf("nominal type descriptor for %s : %s", dtd.TypeRef.Name, dtd.Protocol)
@@ -845,7 +851,9 @@ func (d *MachoDisass) loadDwarf(machoPath string) error {
 					name := sym.Name
 					if d.cfg.Demangle {
 						if swift.IsMangled(name) {
-							name, _ = swift.Demangle(name)
+							if out, err := swift.Demangle(name); err == nil && out != "" {
+								name = out
+							}
 						} else {
 							name = demangle.Do(name, false, false)
 						}
