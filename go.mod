@@ -25,7 +25,7 @@ require (
 	github.com/blacktop/go-apfs v1.0.39
 	github.com/blacktop/go-download v0.2.9
 	github.com/blacktop/go-dwarf v1.1.0
-	github.com/blacktop/go-macho v1.1.303
+	github.com/blacktop/go-macho v1.1.304-0.20261228235045-05ac881081e9
 	github.com/blacktop/go-plist v1.0.2
 	github.com/blacktop/go-termimg v0.1.26
 	github.com/blacktop/lzfse-cgo v1.3.1
