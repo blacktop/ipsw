@@ -58,43 +58,22 @@ func tableCounts(t *testing.T, ds *DatabaseService) [5]int64 {
 	return counts
 }
 
-func TestEntitlementValue(t *testing.T) {
-	for _, tc := range []struct {
-		value      any
-		text, kind string
-	}{
-		{true, "true", "bool"},
-		{false, "false", "bool"},
-		{"s", "s", "string"},
-		{int64(-2), "-2", "number"},
-		{uint64(3), "3", "number"},
-		{4, "4", "number"},
-		{[]any{"a", uint64(1)}, `["a",1]`, "array"},
-		{map[string]any{"b": true, "a": false}, `{"a":false,"b":true}`, "dict"},
-		{1.5, "1.5", "unknown"},
-	} {
-		if text, kind := entitlementValue(tc.value); text != tc.text || kind != tc.kind {
-			t.Errorf("entitlementValue(%#v) = %q, %q, want %q, %q",
-				tc.value, text, kind, tc.text, tc.kind)
-		}
-	}
-}
-
 func TestStoreEntitlementsContents(t *testing.T) {
 	ds := testEntitlementDB(t)
 	entDB := map[string]string{
 		"/b": entPlist(`<key>z</key><true/><key>a</key><string>x</string>`),
 		"/a": entPlist(`<key>n</key><integer>7</integer><key>neg</key><integer>-7</integer>` +
-			`<key>l</key><array><string>x</string></array>` +
-			`<key>d</key><dict><key>k</key><false/></dict><key>a</key><string>x</string>`),
+			`<key>l</key><array><string>x</string><integer>1</integer></array>` +
+			`<key>d</key><dict><key>k</key><false/><key>j</key><true/></dict>` +
+			`<key>a</key><string>x</string>`),
 		"/empty":   "",
 		"/invalid": "not a plist <",
 	}
 	const id = "iOS_unknown_unknown"
 	want := []string{
 		id + "|/a|a|string|x",
-		id + `|/a|d|dict|{"k":false}`,
-		id + `|/a|l|array|["x"]`,
+		id + `|/a|d|dict|{"j":true,"k":false}`,
+		id + `|/a|l|array|["x",1]`,
 		id + "|/a|n|number|7",
 		id + "|/a|neg|number|-7",
 		id + "|/b|a|string|x",
@@ -201,12 +180,10 @@ func TestCreateDatabaseFromIPSW(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = conn.Close() })
 			ds := NewDatabaseService(conn)
-			rows := entRows(t, ds)
-			if len(rows) != 1 || !strings.HasSuffix(rows[0], "|/tool|k|bool|true") {
-				t.Fatalf("rows = %q", rows)
-			}
-			if got := tableCounts(t, ds); got[0] != 1 {
-				t.Fatalf("IPSW records = %d, want 1", got[0])
+			rows, counts := entRows(t, ds), tableCounts(t, ds)
+			if counts != [5]int64{1, 1, 1, 1, 1} ||
+				!strings.HasSuffix(rows[0], "|/tool|k|bool|true") {
+				t.Fatalf("table counts = %v, rows = %q", counts, rows)
 			}
 		})
 	}

@@ -29,16 +29,6 @@ func scanIPSW(entDB map[string]string, conf *Config) error {
 	return scanVolumes(entDB, conf, i)
 }
 
-// ipswDatabase is [GetDatabase] for every device of an IPSW that is already
-// parsed.
-func ipswDatabase(ipswPath string, i *info.Info) (map[string]string, error) {
-	entDB := make(map[string]string)
-	if err := scanVolumes(entDB, &Config{IPSW: ipswPath, AllDevices: true}, i); err != nil {
-		return nil, err
-	}
-	return entDB, nil
-}
-
 // scanVolumes is scanIPSW with the parsed info of conf.IPSW.
 func scanVolumes(entDB map[string]string, conf *Config, i *info.Info) (err error) {
 	utils.Indent(log.Info, 2)("Generating entitlement database file...")

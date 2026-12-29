@@ -25,12 +25,7 @@ func TestEntsOptionsHashStable(t *testing.T) {
 }
 
 func TestEntsInputHashStableAndDigestSensitive(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	a := newEntsJobWithInfo(oldInfo, newInfo).InputHash()
 	b := newEntsJobWithInfo(oldInfo, newInfo).InputHash()
@@ -50,12 +45,7 @@ func TestEntsInputHashStableAndDigestSensitive(t *testing.T) {
 // TestEntsInputHashMatchesMachos asserts the shared volume-DMG-digest helper
 // produces an identical fingerprint for both jobs reading the same volumes.
 func TestEntsInputHashMatchesMachos(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	ents := newEntsJobWithInfo(oldInfo, newInfo).InputHash()
 	machos := newMachosJobWithConf(baseMachoConf(), oldInfo, newInfo).InputHash()
@@ -65,12 +55,7 @@ func TestEntsInputHashMatchesMachos(t *testing.T) {
 }
 
 func TestEntsCacheRoundTrip(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	src := newEntsJobWithInfo(oldInfo, newInfo)
 	src.d.Ents = map[string]string{

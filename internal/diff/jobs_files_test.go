@@ -1,10 +1,8 @@
 package diff
 
 import (
-	"encoding/json"
-	"errors"
 	"path/filepath"
-	"strings"
+	"reflect"
 	"testing"
 
 	"github.com/blacktop/ipsw/internal/diff/storage"
@@ -57,12 +55,7 @@ func TestFilesInputHashStableAndDMGSensitive(t *testing.T) {
 		"old.ipsw": {{name: "BuildManifest.plist", crc: 0x1, size: 10}},
 		"new.ipsw": {{name: "BuildManifest.plist", crc: 0x2, size: 11}},
 	})
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	a := newFilesJobWithInfo(oldInfo, newInfo, "old.ipsw", "new.ipsw").InputHash()
 	b := newFilesJobWithInfo(oldInfo, newInfo, "old.ipsw", "new.ipsw").InputHash()
@@ -157,12 +150,7 @@ func TestFilesCacheRoundTrip(t *testing.T) {
 		"old.ipsw": {{name: "x", crc: 1, size: 1}},
 		"new.ipsw": {{name: "x", crc: 2, size: 1}},
 	})
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	src := newFilesJobWithInfo(oldInfo, newInfo, "old.ipsw", "new.ipsw")
 	src.d.Files = &FileDiff{
@@ -234,12 +222,7 @@ func TestFilesEmptyResultHydratesNonNil(t *testing.T) {
 		"old.ipsw": {{name: "x", crc: 1, size: 1}},
 		"new.ipsw": {{name: "x", crc: 1, size: 1}},
 	})
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	src := newFilesJobWithInfo(oldInfo, newInfo, "old.ipsw", "new.ipsw")
 	src.d.Files = &FileDiff{New: map[string][]string{}, Removed: map[string][]string{}} // all-empty
@@ -271,16 +254,12 @@ func TestFilesEmptyResultHydratesNonNil(t *testing.T) {
 	}
 }
 
-func cacheTestInfos() (oldInfo, newInfo *info.Info) {
-	return testIPSWInfo(map[string]testManifestEntry{
-			"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-		}), testIPSWInfo(map[string]testManifestEntry{
-			"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-		})
-}
-
 // rerunFromCache finalizes the job in a run that finds the row in the cache.
-func rerunFromCache(t *testing.T, job CacheableTask, key string, row any) {
+func rerunFromCache(t *testing.T, job interface {
+	CacheableTask
+	VolumeTask
+}, key string, row any,
+) {
 	t.Helper()
 	oldInfo, newInfo := cacheTestInfos()
 	store := storage.NewMemoryStore()
@@ -288,71 +267,57 @@ func rerunFromCache(t *testing.T, job CacheableTask, key string, row any) {
 	if !ok {
 		t.Fatal("no cache scope")
 	}
-	if err := errors.Join(store.Put(scope, key, row), store.MarkComplete(scope)); err != nil {
+	if err := store.PutBatch(scope, []storage.Entry{{Key: key, Value: row}}, true); err != nil {
 		t.Fatal(err)
 	}
 	lc := newCacheLifecycle(oldInfo, newInfo, []Task{job}, store)
-	if active := lc.excludeHydrated([]Task{job}); len(active) != 0 {
+	if !lc.isHydrated(job) {
 		t.Fatal("the completed row was not used")
 	}
-	if err := finalizeTask(job); err != nil {
-		t.Fatal(err)
-	}
+	finalizeAll(t, []VolumeTask{job})
 }
 
-// TestFilesHydrateMatchesFreshRun has rows of a build that listed the file
-// macOS adds to a mount, which was there on one side.
-func TestFilesHydrateMatchesFreshRun(t *testing.T) {
-	stubZipListings(t, map[string][]zipMember{"old.ipsw": nil, "new.ipsw": nil})
-	const kept = "usr/.fseventsd/fseventsd-uuid"
-	for name, files := range map[string][]string{
-		"host file only": {hostVolumeFile}, "with others": {hostVolumeFile, kept},
-	} {
-		t.Run(name+" on the old side", func(t *testing.T) { wantFreshFiles(t, files, nil) })
-		t.Run(name+" on the new side", func(t *testing.T) { wantFreshFiles(t, nil, files) })
-	}
-}
-
-// wantFreshFiles compares a fresh run with one from the row of an earlier build.
-// The sides have the given files and one that is the same on both.
-func wantFreshFiles(t *testing.T, oldFiles, newFiles []string) {
-	t.Helper()
+// TestFilesOmitHostVolumeFile has the file macOS adds to a mount on one side. A
+// row of an earlier build can have it, too.
+func TestFilesOmitHostVolumeFile(t *testing.T) {
+	stubZipListings(t, nil)
 	oldInfo, newInfo := cacheTestInfos()
-	roots := volumeRoots{old: t.TempDir(), new: t.TempDir()}
-	row := &FileDiff{
-		New:     map[string][]string{"filesystem": writeListed(t, roots.new, newFiles)},
-		Removed: map[string][]string{"filesystem": writeListed(t, roots.old, oldFiles)},
+	bucket := func(paths []string) map[string][]string {
+		return map[string][]string{"filesystem": paths}
 	}
-	fresh := newFilesJobWithInfo(oldInfo, newInfo, "old.ipsw", "new.ipsw")
-	if errs := runVolumeTasks("fs", roots, []Task{fresh}); errs != nil {
-		t.Fatal(errs)
+	for _, kept := range [][]string{nil, {"/usr/" + hostVolumeFile}} {
+		with, without := t.TempDir(), t.TempDir()
+		listed := append([]string{"/" + hostVolumeFile}, kept...)
+		for _, file := range listed {
+			writeDiffTestFile(t, filepath.Join(with, file), "uuid")
+		}
+		writeDiffTestFile(t, filepath.Join(with, "same"), "")
+		writeDiffTestFile(t, filepath.Join(without, "same"), "")
+		for _, tc := range []struct {
+			roots     volumeRoots
+			row, want *FileDiff
+		}{
+			{volumeRoots{old: with, new: without},
+				&FileDiff{New: bucket(nil), Removed: bucket(listed)},
+				&FileDiff{New: bucket(nil), Removed: bucket(kept)}},
+			{volumeRoots{old: without, new: with},
+				&FileDiff{New: bucket(listed), Removed: bucket(nil)},
+				&FileDiff{New: bucket(kept), Removed: bucket(nil)}},
+		} {
+			fresh := newFilesJobWithInfo(oldInfo, newInfo, "old.ipsw", "new.ipsw")
+			if errs := runVolumeTasks("fs", tc.roots, []Task{fresh}); errs != nil {
+				t.Fatal(errs)
+			}
+			finalizeAll(t, []MountTask{fresh})
+			cached := newFilesJobWithInfo(oldInfo, newInfo, "old.ipsw", "new.ipsw")
+			rerunFromCache(t, cached, filesCacheRowKey, tc.row)
+			for run, got := range map[string]*FileDiff{
+				"fresh": fresh.d.Files, "cached": cached.d.Files,
+			} {
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("%s run = %+v, want %+v", run, got, tc.want)
+				}
+			}
+		}
 	}
-	finalizeAll(t, []MountTask{fresh})
-	cached := newFilesJobWithInfo(oldInfo, newInfo, "old.ipsw", "new.ipsw")
-	rerunFromCache(t, cached, filesCacheRowKey, row)
-	got, want := filesJSON(t, cached.d.Files), filesJSON(t, fresh.d.Files)
-	if got != want || strings.Contains(got, `"/`+hostVolumeFile+`"`) {
-		t.Errorf("cached = %s\nfresh  = %s", got, want)
-	}
-}
-
-// writeListed writes the files and returns their paths in the volume. It also
-// writes the file that both sides have, which is not returned.
-func writeListed(t *testing.T, root string, files []string) (paths []string) {
-	t.Helper()
-	writeDiffTestFile(t, filepath.Join(root, "same"), "")
-	for _, file := range files {
-		writeDiffTestFile(t, filepath.Join(root, file), "uuid")
-		paths = append(paths, "/"+file)
-	}
-	return paths
-}
-
-func filesJSON(t *testing.T, diff *FileDiff) string {
-	t.Helper()
-	data, err := json.Marshal(newFilesRenderer(diff).JSON())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(data)
 }

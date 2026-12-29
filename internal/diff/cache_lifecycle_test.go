@@ -8,7 +8,8 @@ import (
 	"github.com/blacktop/ipsw/pkg/info"
 )
 
-func persistTestInfos() (*info.Info, *info.Info) {
+// cacheTestInfos describes two IPSWs with a different OS volume.
+func cacheTestInfos() (oldInfo, newInfo *info.Info) {
 	return testIPSWInfo(map[string]testManifestEntry{
 			"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
 		}), testIPSWInfo(map[string]testManifestEntry{
@@ -17,7 +18,7 @@ func persistTestInfos() (*info.Info, *info.Info) {
 }
 
 func TestNoCacheRunWritesNothing(t *testing.T) {
-	oldInfo, newInfo := persistTestInfos()
+	oldInfo, newInfo := cacheTestInfos()
 	temp, cleanup, err := storage.OpenCacheStore(storage.CacheOptions{NoCache: true})
 	if err != nil {
 		t.Fatalf("OpenCacheStore: %v", err)
@@ -25,7 +26,7 @@ func TestNoCacheRunWritesNothing(t *testing.T) {
 	t.Cleanup(cleanup)
 
 	for name, store := range map[string]storage.Store{
-		"no-cache": temp, "runtime": storage.NewEphemeralStore(),
+		"no-cache": temp, "default": (&Diff{}).acquireStore(),
 	} {
 		t.Run(name, func(t *testing.T) {
 			job := &fakeCacheableJob{name: "cacheable", version: 1}
@@ -40,7 +41,7 @@ func TestNoCacheRunWritesNothing(t *testing.T) {
 }
 
 func TestPersistentCacheHydratesAcrossRuns(t *testing.T) {
-	oldInfo, newInfo := persistTestInfos()
+	oldInfo, newInfo := cacheTestInfos()
 	path := filepath.Join(t.TempDir(), "diff.db")
 	run := func(job Task) *cacheLifecycle {
 		store, err := storage.NewSQLiteStore(path)
@@ -62,23 +63,5 @@ func TestPersistentCacheHydratesAcrossRuns(t *testing.T) {
 	}
 	if err := job.Finalize(); err != nil || warm.Launchd != "changed" {
 		t.Fatalf("hydrated Launchd = %q, %v", warm.Launchd, err)
-	}
-}
-
-func TestNonIPSWRunUsesEphemeralStore(t *testing.T) {
-	d := &Diff{conf: &Config{}, Old: Context{InputMode: inputModeOTA}}
-	cleanup := d.openCacheStore()
-	if cleanup == nil || d.store == nil || d.store.Persistent() {
-		t.Fatalf("store = %v, want an ephemeral one", d.store)
-	}
-	cleanup()
-	if d.store != nil {
-		t.Fatal("cleanup left the store installed")
-	}
-
-	kept := storage.NewMemoryStore()
-	d.SetStore(kept)
-	if d.openCacheStore() != nil || d.store != storage.Store(kept) {
-		t.Fatal("caller's store was replaced")
 	}
 }

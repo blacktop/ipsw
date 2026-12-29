@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 
@@ -27,10 +28,6 @@ import (
 type machosJob struct {
 	d    *Diff
 	conf *mcmd.DiffConfig
-
-	// volumes captures volume labels in insertion order so Finalize iterates
-	// deterministically.
-	volumes []string
 
 	// diffByVolume accumulates the rendered diff for each volume.
 	diffByVolume map[string]*mcmd.MachoDiff
@@ -69,7 +66,6 @@ func (j *machosJob) Needs(typ string) bool {
 // before the handler runs for the volume.
 func (j *machosJob) BeginVolume(typ string) error {
 	label := volumeLabel(typ)
-	trackVolumeOnce(&j.volumes, label)
 	if j.diffByVolume[label] == nil {
 		j.diffByVolume[label] = &mcmd.MachoDiff{Updated: make(map[string]string)}
 	}
@@ -116,9 +112,7 @@ func (j *machosJob) EndVolume(typ string) error {
 // AbortVolume discards state for typ after a shared-scan handler failure: an
 // incomplete result must not be published.
 func (j *machosJob) AbortVolume(typ string) {
-	label := volumeLabel(typ)
-	delete(j.diffByVolume, label)
-	removeVolume(&j.volumes, label)
+	delete(j.diffByVolume, volumeLabel(typ))
 }
 
 // Finalize assembles the per-volume MachoDiff map on the Diff. On the cache-hit
@@ -131,13 +125,10 @@ func (j *machosJob) Finalize() error {
 		return nil
 	}
 
-	out := make(map[string]*mcmd.MachoDiff, len(j.volumes))
-	for _, label := range j.volumes {
-		if diff := j.diffByVolume[label]; machoDiffHasContent(diff) {
-			out[label] = diff
-		}
-	}
-	j.d.Machos = out
+	maps.DeleteFunc(j.diffByVolume, func(_ string, diff *mcmd.MachoDiff) bool {
+		return !machoDiffHasContent(diff)
+	})
+	j.d.Machos = j.diffByVolume
 	j.diffByVolume = nil
 	return nil
 }

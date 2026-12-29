@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -421,7 +420,8 @@ func skipUnreadable(path string, err error) error {
 // withMachoSlices keeps every slice open until handler returns. It skips files
 // that are not Mach-Os, including recognized but malformed ones.
 func withMachoSlices(machoPath string, handler func([]*macho.File) error) error {
-	f, err := openMacho(machoPath)
+	f, err := os.Open(machoPath)
+	f, err = keepMacho(machoPath, f, err)
 	if err != nil || f == nil {
 		return err
 	}
@@ -442,16 +442,9 @@ func readableSlices(f *os.File) []*macho.File {
 	return slices
 }
 
-// openMacho returns nil for a file that cannot be read or does not have the
-// magic of a Mach-O. It fails only when the scan has to stop (skipUnreadable).
-func openMacho(path string) (*os.File, error) {
-	f, err := os.Open(path)
-	return keepMacho(path, f, err)
-}
-
-// openMachoInRoot is openMacho for a path that a walk of the root gave earlier.
-// No link that replaced a part of it since can lead out of the root. The file
-// itself may not be a link at all, as a walk leaves these out.
+// openMachoInRoot opens a path that a walk of the root gave earlier and applies
+// keepMacho. No link that replaced a part of it since can lead out of the root.
+// The file itself may not be a link at all, as a walk leaves these out.
 func openMachoInRoot(root *os.Root, path string) (*os.File, error) {
 	name, err := filepath.Rel(absOrSelf(root.Name()), absOrSelf(path))
 	if err != nil {
@@ -486,7 +479,9 @@ func checkNotLink(root *os.Root, name string, f *os.File) error {
 	return nil
 }
 
-// keepMacho returns the result of opening path if it is a Mach-O (see openMacho).
+// keepMacho takes the result of opening path. It returns nil for a file that
+// cannot be read or does not have the magic of a Mach-O, and fails only when the
+// scan has to stop (skipUnreadable).
 func keepMacho(path string, f *os.File, err error) (*os.File, error) {
 	if err != nil {
 		return nil, skipUnreadable(path, err)
@@ -891,18 +886,15 @@ type Im4pPair struct {
 
 // PairIm4ps matches the im4p members of two IPSWs by name, in name order.
 func PairIm4ps(oldFiles, newFiles []*zip.File) []Im4pPair {
-	pairs := make(map[string]Im4pPair)
-	for _, member := range listIm4ps(oldFiles) {
-		pairs[member.name] = Im4pPair{Name: member.name, Old: member.file}
+	oldNames, before := listIm4ps(oldFiles)
+	newNames, after := listIm4ps(newFiles)
+	names := slices.Concat(oldNames, newNames)
+	slices.Sort(names)
+	var pairs []Im4pPair
+	for _, name := range slices.Compact(names) {
+		pairs = append(pairs, Im4pPair{Name: name, Old: before[name], New: after[name]})
 	}
-	for _, member := range listIm4ps(newFiles) {
-		pair := pairs[member.name]
-		pair.Name, pair.New = member.name, member.file
-		pairs[member.name] = pair
-	}
-	return slices.SortedFunc(maps.Values(pairs), func(a, b Im4pPair) int {
-		return strings.Compare(a.Name, b.Name)
-	})
+	return pairs
 }
 
 // Unchanged reports whether both IPSWs have the member with the same bytes.
@@ -919,8 +911,6 @@ func (p Im4pPair) Unchanged() (bool, error) {
 	return same, nil
 }
 
-var errDifferent = errors.New("different content")
-
 // equalMembers compares two members of the same declared size.
 func equalMembers(a, b *zip.File) (bool, error) {
 	ra, err := a.Open()
@@ -933,58 +923,25 @@ func equalMembers(a, b *zip.File) (bool, error) {
 		return false, err
 	}
 	defer rb.Close()
-	_, err = io.Copy(&matchWriter{want: rb}, ra)
-	if errors.Is(err, errDifferent) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	// Reads up to the end, which is where the checksum is verified.
-	rest, err := io.Copy(io.Discard, rb)
-	return rest == 0 && err == nil, err
+	return sameContent(ra, rb)
 }
 
-// matchWriter fails with errDifferent unless it is given the bytes of want.
-type matchWriter struct {
-	want io.Reader
-	buf  []byte
-}
-
-func (w *matchWriter) Write(p []byte) (int, error) {
-	w.buf = slices.Grow(w.buf[:0], len(p))[:len(p)]
-	if _, err := io.ReadFull(w.want, w.buf); err != nil {
-		return 0, err
-	}
-	if !bytes.Equal(p, w.buf) {
-		return 0, errDifferent
-	}
-	return len(p), nil
-}
-
-type im4pMember struct {
-	name string
-	file *zip.File
-}
-
-// listIm4ps returns the im4p members in archive order. Of members with the same
-// name the last one counts, as if they were extracted over each other.
-func listIm4ps(files []*zip.File) []im4pMember {
-	var members []im4pMember
-	index := make(map[string]int)
+// listIm4ps returns the names of the im4p members in archive order. Of members
+// with the same name the last one counts, as if they were extracted over each
+// other.
+func listIm4ps(files []*zip.File) (names []string, members map[string]*zip.File) {
+	members = make(map[string]*zip.File)
 	for _, f := range files {
 		if filepath.Ext(f.Name) != ".im4p" || f.FileInfo().IsDir() {
 			continue
 		}
 		name := filepath.ToSlash(filepath.Clean(f.Name))
-		if at, ok := index[name]; ok {
-			members[at].file = f
-			continue
+		if members[name] == nil {
+			names = append(names, name)
 		}
-		index[name] = len(members)
-		members = append(members, im4pMember{name, f})
+		members[name] = f
 	}
-	return members
+	return names, members
 }
 
 // ForEachIm4pInIPSW walks the IPSW and calls the handler for each im4p
@@ -1000,8 +957,9 @@ func ForEachIm4pInIPSW(
 		return fmt.Errorf("failed to open IPSW: %w", err)
 	}
 	defer r.Close()
-	for _, member := range listIm4ps(r.File) {
-		err := ForEachMachoInIm4p(member.name, member.file, handler, skippedUnsupportedExclave)
+	names, members := listIm4ps(r.File)
+	for _, name := range names {
+		err := ForEachMachoInIm4p(name, members[name], handler, skippedUnsupportedExclave)
 		if err != nil {
 			return err
 		}

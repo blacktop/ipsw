@@ -35,12 +35,7 @@ func TestLocsOptionsHashDistinctFromFeatures(t *testing.T) {
 }
 
 func TestLocsInputHashStableAndDigestSensitive(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	a := newLocsJobWithInfo(oldInfo, newInfo).InputHash()
 	b := newLocsJobWithInfo(oldInfo, newInfo).InputHash()
@@ -60,12 +55,7 @@ func TestLocsInputHashStableAndDigestSensitive(t *testing.T) {
 // TestLocsInputHashMatchesSharedHelper asserts locsJob fingerprints the same
 // four OS volumes as the shared helper and the sibling OS-volume jobs.
 func TestLocsInputHashMatchesSharedHelper(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	got := newLocsJobWithInfo(oldInfo, newInfo).InputHash()
 	want := volumeDMGInputHash(oldInfo, newInfo)
@@ -78,12 +68,7 @@ func TestLocsInputHashMatchesSharedHelper(t *testing.T) {
 }
 
 func TestLocsCacheRoundTrip(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	src := newLocsJobWithInfo(oldInfo, newInfo)
 	src.d.Localizations = map[string]*PlistDiff{
@@ -136,12 +121,7 @@ func TestLocsCacheRoundTrip(t *testing.T) {
 // yields a non-nil empty map so Finalize publishes the empty result via the
 // hydrate branch.
 func TestLocsEmptyResultHydratesNonNil(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	src := newLocsJobWithInfo(oldInfo, newInfo)
 	src.d.Localizations = map[string]*PlistDiff{} // all-empty fresh run

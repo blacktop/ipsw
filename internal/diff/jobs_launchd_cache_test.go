@@ -35,12 +35,7 @@ func TestLaunchdOptionsHashDistinctFromFeatures(t *testing.T) {
 }
 
 func TestLaunchdInputHashStableAndDigestSensitive(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	a := newLaunchdJobWithInfo(oldInfo, newInfo).InputHash()
 	b := newLaunchdJobWithInfo(oldInfo, newInfo).InputHash()
@@ -89,12 +84,7 @@ func TestLaunchdInputHashIgnoresOtherVolumes(t *testing.T) {
 }
 
 func TestLaunchdCacheRoundTrip(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	src := newLaunchdJobWithInfo(oldInfo, newInfo)
 	src.d.Launchd = "```diff\n+com.apple.launchd.example\n```"
@@ -128,12 +118,7 @@ func TestLaunchdCacheRoundTrip(t *testing.T) {
 // hydrate yields a non-nil pointer to "" so Finalize publishes the empty result
 // via the hydrate branch.
 func TestLaunchdEmptyResultHydratesNonNil(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	src := newLaunchdJobWithInfo(oldInfo, newInfo) // d.Launchd == "" (no diff)
 

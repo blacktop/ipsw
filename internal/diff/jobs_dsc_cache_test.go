@@ -118,12 +118,7 @@ func TestDSCInputHashUsesSysWhenPresent(t *testing.T) {
 // side carries a distinct SystemOS cryptex, the InputHash hashes the filesystem
 // (fs) DMG digest, and moving that digest moves the hash.
 func TestDSCInputHashFallsBackToFS(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	if got := dscVolumeFor(oldInfo); got != "fs" {
 		t.Fatalf("dscVolumeFor = %q, want fs when no SystemOS cryptex exists", got)

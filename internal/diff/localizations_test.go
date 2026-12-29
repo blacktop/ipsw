@@ -3,11 +3,14 @@ package diff
 import (
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/apex/log"
+	"github.com/apex/log/handlers/memory"
 	"github.com/blacktop/go-plist"
 )
 
@@ -424,5 +427,70 @@ func TestLocalizationDeviceCacheKey(t *testing.T) {
 	watch := newLocalizationsJob(New(&Config{Device: "Watch7,1"}))
 	if phone.OptionsHash() == watch.OptionsHash() {
 		t.Fatal("different device variants share the same cache key")
+	}
+}
+
+func writeResources(t *testing.T, files map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	for name, content := range files {
+		writeDiffTestFile(t, filepath.Join(root, name), content)
+	}
+	return root
+}
+
+func TestCollectLocalizationPairSkipsEqualFiles(t *testing.T) {
+	logger := log.Log.(*log.Logger)
+	handler, level, logs := logger.Handler, logger.Level, memory.New()
+	t.Cleanup(func() { logger.Handler, logger.Level = handler, level })
+	logger.Handler, logger.Level = logs, log.DebugLevel
+	tree := volumeTree{root: writeResources(t, map[string]string{"Same.strings": "not a plist {"})}
+	prev, next, err := collectLocalizationPair("v", tree, tree, "")
+	if err != nil || len(prev)+len(next)+len(logs.Entries) != 0 {
+		t.Fatalf("equal files were decoded: %v %v %v %v", prev, next, logs.Entries, err)
+	}
+}
+
+func TestCollectLocalizationPairDropsEqualTexts(t *testing.T) {
+	before := writeResources(t, map[string]string{
+		"Reformatted.strings": `{a = "1"; b = "2";}`, "Changed.strings": `{a = "1";}`,
+		"Gone.strings": "",
+	})
+	after := writeResources(t, map[string]string{
+		"Reformatted.strings": `{b = "2"; a = "1";}`, "Changed.strings": `{a = "2";}`,
+		"Added.strings": `{}`,
+	})
+	prev, next, err := collectLocalizationPair("v",
+		volumeTree{root: before}, volumeTree{root: after}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A resource on one side only stays, although it has no strings.
+	wantPrev := map[string]string{"v/Changed.strings": `a = "1"`, "v/Gone.strings": "$ = {}"}
+	wantNext := map[string]string{"v/Changed.strings": `a = "2"`, "v/Added.strings": "$ = {}"}
+	if !maps.Equal(prev, wantPrev) || !maps.Equal(next, wantNext) {
+		t.Fatalf("got %q and %q", prev, next)
+	}
+}
+
+func TestLocalizationsRenderPerVolume(t *testing.T) {
+	d := New(&Config{})
+	job := newLocalizationsJob(d)
+	before := writeResources(t, map[string]string{"A.strings": `{a = "old";}`})
+	for volume, text := range map[string]string{"fs": "first", "sys": "second", "app": "old"} {
+		after := writeResources(t, map[string]string{"A.strings": `{a = "` + text + `";}`})
+		if err := job.ProcessVolume(volume, before, after); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finalizeAll(t, []MountTask{job})
+	if len(d.Localizations) != 2 {
+		t.Fatalf("volumes = %v, want the 2 that changed", d.Localizations)
+	}
+	for label, text := range map[string]string{"FileSystem": "first", "SystemOS": "second"} {
+		patch := d.Localizations[label].Updated[label+"/A.strings"]
+		if !strings.Contains(patch, `+a = "`+text+`"`) {
+			t.Errorf("%s patch = %q", label, patch)
+		}
 	}
 }

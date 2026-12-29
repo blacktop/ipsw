@@ -145,12 +145,7 @@ func TestFirmwaresCacheRoundTrip(t *testing.T) {
 		"old.ipsw": {{name: "fw.im4p", crc: 1, size: 1}},
 		"new.ipsw": {{name: "fw.im4p", crc: 2, size: 1}},
 	})
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	src := newFirmwaresTaskWith(&Config{}, oldInfo, newInfo, "old.ipsw", "new.ipsw")
 	src.d.Firmwares = &mcmd.MachoDiff{

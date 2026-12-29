@@ -25,12 +25,7 @@ func TestFeaturesOptionsHashStable(t *testing.T) {
 }
 
 func TestFeaturesInputHashStableAndDigestSensitive(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	a := newFeaturesJobWithInfo(oldInfo, newInfo).InputHash()
 	b := newFeaturesJobWithInfo(oldInfo, newInfo).InputHash()
@@ -50,12 +45,7 @@ func TestFeaturesInputHashStableAndDigestSensitive(t *testing.T) {
 // TestFeaturesInputHashMatchesSharedHelper asserts featuresJob fingerprints the
 // same four OS volumes as the shared helper and the sibling OS-volume jobs.
 func TestFeaturesInputHashMatchesSharedHelper(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	got := newFeaturesJobWithInfo(oldInfo, newInfo).InputHash()
 	want := volumeDMGInputHash(oldInfo, newInfo)
@@ -68,12 +58,7 @@ func TestFeaturesInputHashMatchesSharedHelper(t *testing.T) {
 }
 
 func TestFeaturesCacheRoundTrip(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	src := newFeaturesJobWithInfo(oldInfo, newInfo)
 	src.d.Features = map[string]*PlistDiff{
@@ -127,12 +112,7 @@ func TestFeaturesCacheRoundTrip(t *testing.T) {
 // hydrate branch and publishes the empty result rather than re-folding empty
 // scan buckets.
 func TestFeaturesEmptyResultHydratesNonNil(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	src := newFeaturesJobWithInfo(oldInfo, newInfo)
 	src.d.Features = map[string]*PlistDiff{} // all-empty fresh run

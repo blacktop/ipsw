@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 
@@ -88,7 +89,7 @@ func ForEachMachoInMountMulti(root string, handlers []NamedMachoScanHandler) err
 			if disabled[i] || handlers[i].Handle == nil {
 				continue
 			}
-			m := selectMachoSlice(path, slices, handlers[i].Select)
+			m := handlers[i].Select.Pick(path, slices)
 			if err := handlers[i].Handle(path, m); err != nil {
 				recordErr(i, err)
 			}
@@ -144,7 +145,7 @@ func WithMachoPair(
 		return err
 	}
 	defer newFile.Close()
-	if oldFile != nil && newFile != nil && sameContent(oldFile, newFile) {
+	if oldFile != nil && newFile != nil && sameFile(oldFile, newFile) {
 		return nil
 	}
 	oldSlices, newSlices := readableSlices(oldFile), readableSlices(newFile)
@@ -166,45 +167,43 @@ type compareChunks [2][256 << 10]byte
 
 var compareBuffers = sync.Pool{New: func() any { return new(compareChunks) }}
 
-// sameContent reports whether two files hold the same bytes. It looks at the
-// sizes first. Files that cannot be read to the end count as different, which
-// leaves it to the parser to judge them.
-func sameContent(a, b *os.File) bool {
-	size, err := commonSize(a, b)
-	if err != nil {
-		log.WithError(err).Debugf("cannot compare the sizes of %s and %s", a.Name(), b.Name())
-	}
-	if size < 0 {
-		return false
-	}
-	chunks := compareBuffers.Get().(*compareChunks)
-	defer compareBuffers.Put(chunks)
-	for offset := int64(0); offset < size; {
-		n := min(size-offset, int64(len(chunks[0])))
-		left, right := chunks[0][:n], chunks[1][:n]
-		_, errA := a.ReadAt(left, offset)
-		_, errB := b.ReadAt(right, offset)
-		if err := errors.Join(errA, errB); err != nil {
-			log.WithError(err).Debugf("cannot compare %s with %s", a.Name(), b.Name())
-			return false
-		}
-		if !bytes.Equal(left, right) {
-			return false
-		}
-		offset += n
-	}
-	return true
-}
-
-// commonSize returns -1 if the sizes differ or one is unknown.
-func commonSize(a, b *os.File) (int64, error) {
+// sameFile reports whether two files hold the same bytes. It looks at the sizes
+// first. Files that cannot be read to the end count as different, which leaves it
+// to the parser to judge them.
+func sameFile(a, b *os.File) bool {
 	infoA, errA := a.Stat()
 	infoB, errB := b.Stat()
-	if err := errors.Join(errA, errB); err != nil {
-		return -1, err
+	err := errors.Join(errA, errB)
+	same := err == nil && infoA.Size() == infoB.Size()
+	if same {
+		same, err = sameContent(a, b)
 	}
-	if infoA.Size() != infoB.Size() {
-		return -1, nil
+	if err != nil {
+		log.WithError(err).Debugf("cannot compare %s with %s", a.Name(), b.Name())
 	}
-	return infoA.Size(), nil
+	return same
+}
+
+// sameContent stops at the first difference. It reads equal content up to the
+// end, which is where a zip member verifies its checksum.
+func sameContent(a, b io.Reader) (bool, error) {
+	chunks := compareBuffers.Get().(*compareChunks)
+	defer compareBuffers.Put(chunks)
+	for {
+		n, readErr := a.Read(chunks[0][:])
+		left, right := chunks[0][:n], chunks[1][:n]
+		if _, err := io.ReadFull(b, right); err != nil {
+			return false, err
+		}
+		if !bytes.Equal(left, right) {
+			return false, nil
+		}
+		if readErr == io.EOF {
+			rest, err := io.Copy(io.Discard, b)
+			return rest == 0 && err == nil, err
+		}
+		if readErr != nil {
+			return false, readErr
+		}
+	}
 }

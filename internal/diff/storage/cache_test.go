@@ -148,8 +148,8 @@ func TestOpenCacheStoreNoCache(t *testing.T) {
 	if store == nil {
 		t.Fatal("nil store")
 	}
-	if cleanup == nil {
-		t.Fatal("nil cleanup")
+	if cleanup == nil || store.Persistent() {
+		t.Fatal("nil cleanup, or a temporary store that reports itself persistent")
 	}
 
 	scope := baseScope()
@@ -180,6 +180,9 @@ func TestOpenCacheStorePersistent(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("OpenCacheStore: %v", err)
+	}
+	if !store.Persistent() {
+		t.Fatal("a kept store reports itself temporary")
 	}
 	if err := store.Put(baseScope(), "row", payload{Path: "x"}); err != nil {
 		t.Fatalf("Put: %v", err)

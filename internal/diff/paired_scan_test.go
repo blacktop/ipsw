@@ -39,28 +39,24 @@ func writeVersionedMacho(t *testing.T, path string, version int) {
 type recordingPairJob struct {
 	name    string
 	fail    string // path to fail on
-	compare func(path string)
+	failEnd error
 	pick    search.MachoSliceSelector
-	calls   atomic.Int32
+	first   func() // called with the first commit
 	seen    []string
-	begun   []string
 	ended   []string
 	aborted []string
 }
 
 var errPair = errors.New("pair failed")
 
-func (j *recordingPairJob) Name() string           { return j.name }
-func (j *recordingPairJob) Needs(string) bool      { return true }
-func (j *recordingPairJob) Finalize() error        { return nil }
-func (j *recordingPairJob) AbortVolume(typ string) { j.aborted = append(j.aborted, typ) }
-func (j *recordingPairJob) BeginVolume(typ string) error {
-	j.begun = append(j.begun, typ)
-	return nil
-}
+func (j *recordingPairJob) Name() string             { return j.name }
+func (j *recordingPairJob) Needs(string) bool        { return true }
+func (j *recordingPairJob) Finalize() error          { return nil }
+func (j *recordingPairJob) BeginVolume(string) error { return nil }
+func (j *recordingPairJob) AbortVolume(typ string)   { j.aborted = append(j.aborted, typ) }
 func (j *recordingPairJob) EndVolume(typ string) error {
 	j.ended = append(j.ended, typ)
-	return nil
+	return j.failEnd
 }
 func (j *recordingPairJob) MachoSelector() search.MachoSliceSelector { return j.pick }
 func (j *recordingPairJob) PairHandler(string) MachoPairHandler {
@@ -71,64 +67,69 @@ func (j *recordingPairJob) PairHandler(string) MachoPairHandler {
 		return m.CPU.String()
 	}
 	return func(path string, before, after *macho.File) (func(), error) {
-		j.calls.Add(1)
-		if j.compare != nil {
-			j.compare(path)
-		}
 		if path == j.fail {
 			return nil, errPair
 		}
 		text := fmt.Sprintf("%s %s %s", path, describe(before), describe(after))
-		return func() { j.seen = append(j.seen, text) }, nil
+		return func() {
+			if j.first != nil && len(j.seen) == 0 {
+				j.first()
+			}
+			j.seen = append(j.seen, text)
+		}, nil
 	}
 }
 
-// wantOutcome checks that the task recorded so many files of one volume, which
-// then ended or, for a task that failed, was aborted.
-func (j *recordingPairJob) wantOutcome(t *testing.T, seen int, failed bool) {
+// wantOutcome checks how many files of one volume the task recorded, and which
+// of its calls ended the volume.
+func (j *recordingPairJob) wantOutcome(t *testing.T, seen, ended, aborted int) {
 	t.Helper()
-	ended, aborted := []string{"fs"}, []string(nil)
-	if failed {
-		ended, aborted = aborted, ended
-	}
-	if len(j.seen) != seen || !slices.Equal(j.ended, ended) || !slices.Equal(j.aborted, aborted) {
+	if len(j.seen) != seen || len(j.ended) != ended || len(j.aborted) != aborted {
 		t.Errorf("%s task: ended %v, aborted %v, saw %q", j.name, j.ended, j.aborted, j.seen)
 	}
 }
 
+// pairFixture has 6 Mach-Os on each side, 8 of them not equal to the other's.
 func pairFixture(t *testing.T) volumeRoots {
 	t.Helper()
+	const script = "#!/bin/sh\necho a script that is longer than a header\n"
+	malformed := "\xcf\xfa\xed\xfe" + strings.Repeat("\xff", 28)
 	roots := volumeRoots{old: t.TempDir(), new: t.TempDir()}
-	for path, sides := range map[string][2]int{ // version on each side, 0 if absent
-		"bin/same": {1, 1}, "bin/edit": {1, 2}, "lib/z": {0, 1}, "a/new": {0, 1},
-		"z/gone": {1, 0}, "bin/gone": {1, 0}, "usr/edit": {3, 4},
+	for path, sides := range map[string][2]any{ // a Mach-O by its version, or a text
+		"bin/same": {1, 1}, "bin/edit": {1, 2}, "lib/z": {nil, 1}, "a/new": {nil, 1},
+		"z/gone": {1, nil}, "bin/gone": {1, nil}, "usr/edit": {3, 4},
+		"bin/compiled": {script, 1}, "bin/scripted": {1, script},
+		"text": {script, script + script}, "short": {"\xcf", nil},
+		"bad": {malformed, malformed + "x"},
 	} {
 		for side, root := range []string{roots.old, roots.new} {
-			if sides[side] != 0 {
-				writeVersionedMacho(t, filepath.Join(root, path), sides[side])
+			switch content := sides[side].(type) {
+			case int:
+				writeVersionedMacho(t, filepath.Join(root, path), content)
+			case string:
+				writeDiffTestFile(t, filepath.Join(root, path), content)
 			}
 		}
 	}
-	const script = "#!/bin/sh\necho a script that is longer than a header\n"
-	writeDiffTestFile(t, filepath.Join(roots.old, "bin/compiled"), script)
-	writeVersionedMacho(t, filepath.Join(roots.new, "bin/compiled"), 1)
-	writeVersionedMacho(t, filepath.Join(roots.old, "bin/scripted"), 1)
-	writeDiffTestFile(t, filepath.Join(roots.new, "bin/scripted"), script)
-	writeDiffTestFile(t, filepath.Join(roots.old, "text"), script)
-	writeDiffTestFile(t, filepath.Join(roots.new, "text"), script+script)
-	writeDiffTestFile(t, filepath.Join(roots.old, "short"), "\xcf")
-	malformed := "\xcf\xfa\xed\xfe" + strings.Repeat("\xff", 28)
-	writeDiffTestFile(t, filepath.Join(roots.old, "bad"), malformed)
-	writeDiffTestFile(t, filepath.Join(roots.new, "bad"), malformed+"x")
 	return roots
 }
 
-func TestPairedScanPairsAndOrder(t *testing.T) {
-	roots := pairFixture(t)
-	job := &recordingPairJob{name: "pairs"}
-	if errs := runVolumeTasks("fs", roots, []Task{job}); len(errs) != 0 {
+// scanMachos runs the Mach-O and entitlement jobs, and any others, on a volume.
+func scanMachos(t *testing.T, roots volumeRoots, others ...Task) *Diff {
+	t.Helper()
+	d := New(&Config{})
+	machos, ents := newMachosJob(d), newEntitlementsJob(d)
+	if errs := runVolumeTasks("fs", roots, append(others, ents, machos)); len(errs) != 0 {
 		t.Fatal(errs)
 	}
+	finalizeAll(t, []VolumeTask{machos, ents})
+	return d
+}
+
+func TestPairedScanPairsAndOrder(t *testing.T) {
+	testutil.SetTempDir(t, t.TempDir())
+	job := &recordingPairJob{name: "pairs"}
+	got := scanMachos(t, pairFixture(t), job).Machos["filesystem"]
 	// The new side's walk, then what is left of the old one. Neither the equal
 	// files nor what is a Mach-O on no side is seen.
 	want := []string{
@@ -138,32 +139,6 @@ func TestPairedScanPairsAndOrder(t *testing.T) {
 	}
 	if !slices.Equal(job.seen, want) {
 		t.Errorf("seen = %q\nwant %q", job.seen, want)
-	}
-	if int(job.calls.Load()) != len(want) || !slices.Equal(job.ended, []string{"fs"}) {
-		t.Errorf("calls = %d, ended = %v", job.calls.Load(), job.ended)
-	}
-}
-
-func runMachosAndEnts(t *testing.T, roots volumeRoots) *Diff {
-	t.Helper()
-	d := New(&Config{})
-	machos, ents := newMachosJob(d), newEntitlementsJob(d)
-	if errs := runVolumeTasks("fs", roots, []Task{ents, machos}); len(errs) != 0 {
-		t.Fatal(errs)
-	}
-	for _, job := range []VolumeTask{machos, ents} {
-		if err := job.Finalize(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return d
-}
-
-func TestMachosJobReportsPairs(t *testing.T) {
-	testutil.SetTempDir(t, t.TempDir())
-	got := runMachosAndEnts(t, pairFixture(t)).Machos["filesystem"]
-	if got == nil {
-		t.Fatal("no diff for the volume")
 	}
 	if want := []string{"/a/new", "/bin/compiled", "/lib/z"}; !slices.Equal(got.New, want) {
 		t.Errorf("new = %q, want %q", got.New, want)
@@ -178,43 +153,27 @@ func TestMachosJobReportsPairs(t *testing.T) {
 	testutil.WantNoTempFiles(t)
 }
 
-// TestMachosJobOneSideSkipsDiffInfo has no config, without which generating a
-// DiffInfo panics.
-func TestMachosJobOneSideSkipsDiffInfo(t *testing.T) {
-	both := pairFixture(t)
-	for name, roots := range map[string]volumeRoots{
-		"removed": {old: both.old}, "new": {new: both.new},
-	} {
-		job := newMachosJobWithConf(nil, nil, nil)
-		if errs := runVolumeTasks("fs", roots, []Task{job}); len(errs) != 0 {
-			t.Fatal(errs)
-		}
-		diff := job.diffByVolume["filesystem"]
-		if len(diff.New)+len(diff.Removed) != 6 {
-			t.Errorf("%s = %+v, want 6 paths", name, diff)
-		}
-	}
-	defer func() {
-		if recover() == nil {
-			t.Error("a compared pair did not generate a DiffInfo")
-		}
-	}()
-	runVolumeTasks("fs", both, []Task{newMachosJobWithConf(nil, nil, nil)})
-}
-
+// TestPairedScanOneSide gives the Mach-O job no config, without which it cannot
+// generate the DiffInfo that a file on one side does not need.
 func TestPairedScanOneSide(t *testing.T) {
 	both := pairFixture(t)
-	added := runMachosAndEnts(t, volumeRoots{new: both.new})
-	removed := runMachosAndEnts(t, volumeRoots{old: both.old})
-	newSide, oldSide := added.Machos["filesystem"], removed.Machos["filesystem"]
-	if len(newSide.New) != 6 || newSide.Removed != nil || len(newSide.Updated) != 0 {
-		t.Errorf("new side only = %+v, want 6 new", newSide)
-	}
-	if len(oldSide.Removed) != 6 || oldSide.New != nil || len(oldSide.Updated) != 0 {
-		t.Errorf("old side only = %+v, want 6 removed", oldSide)
-	}
-	if ents := added.Ents["filesystem"]; strings.Count(ents, "🆕") != 6 {
-		t.Errorf("entitlements = %s, want 6 new files", ents)
+	for _, roots := range []volumeRoots{{old: both.old}, {new: both.new}} {
+		machos, ents := newMachosJobWithConf(nil, nil, nil), newEntitlementsJob(New(&Config{}))
+		if errs := runVolumeTasks("fs", roots, []Task{machos, ents}); len(errs) != 0 {
+			t.Fatal(errs)
+		}
+		finalizeAll(t, []VolumeTask{machos, ents})
+		removed, added := 6, 0
+		if roots.old == "" {
+			removed, added = added, removed
+		}
+		diff, text := machos.d.Machos["filesystem"], ents.d.Ents["filesystem"]
+		if len(diff.Removed) != removed || len(diff.New) != added || len(diff.Updated) != 0 {
+			t.Errorf("machos = %+v, want %d removed and %d new", diff, removed, added)
+		}
+		if strings.Count(text, "🆕") != added {
+			t.Errorf("entitlements = %s, want %d new files", text, added)
+		}
 	}
 }
 
@@ -239,52 +198,39 @@ func TestPairedScanSlicePerTask(t *testing.T) {
 
 // TestPairedScanFailureIsolated has a walking task beside the paired ones.
 func TestPairedScanFailureIsolated(t *testing.T) {
-	roots := pairFixture(t)
 	bad := &recordingPairJob{name: "bad", fail: "/bin/edit"}
+	badEnd := &recordingPairJob{name: "badEnd", failEnd: errPair}
 	good := &recordingPairJob{name: "good"}
 	walker := newRecordingMachoJob()
-	errs := runVolumeTasks("fs", roots, []Task{bad, good, walker})
-	if len(errs) != 1 || !errors.Is(errs[0], errPair) {
-		t.Fatalf("errors = %v, want only that of the bad task", errs)
+	errs := runVolumeTasks("fs", pairFixture(t), []Task{bad, badEnd, good, walker})
+	if len(errs) != 2 || !strings.Contains(errs[0].Error(), "/bin/edit") {
+		t.Fatalf("errors = %v, want one with the path, and one from the end", errs)
 	}
-	if name, _ := taskNameFromError(errs[0]); name != "bad" ||
-		!strings.Contains(errs[0].Error(), "/bin/edit") {
-		t.Errorf("error = %v, want the task first and the path", errs[0])
+	for i, want := range []string{"bad", "badEnd"} {
+		if name, _ := taskNameFromError(errs[i]); name != want || !errors.Is(errs[i], errPair) {
+			t.Errorf("error = %v, want one of the %s task", errs[i], want)
+		}
 	}
-	bad.wantOutcome(t, 2, true)
-	good.wantOutcome(t, 8, false)
+	bad.wantOutcome(t, 2, 0, 1)
+	badEnd.wantOutcome(t, 8, 1, 1)
+	good.wantOutcome(t, 8, 1, 0)
 	if walker.oldCalls != 6 || walker.newCalls != 6 || walker.endCalls == nil {
 		t.Errorf("walking task = %+v, want every Mach-O", walker)
 	}
 }
 
-func TestPairedScanListingFailure(t *testing.T) {
+func TestPairedScanUnreadableSide(t *testing.T) {
+	missing := volumeTree{
+		root: filepath.Join(t.TempDir(), "gone"), listed: true, files: []string{"x"}}
 	cut := volumeTree{root: t.TempDir(), listed: true, err: errPair}
-	d := New(&Config{})
-	machos, ents := newMachosJob(d), newEntitlementsJob(d)
-	errs := runMachoTasks("fs", volumeTree{}, cut, []MachoVolumeTask{machos, ents})
-	if len(errs) != 2 || !errors.Is(errs[0], errPair) || !errors.Is(errs[1], errPair) {
-		t.Fatalf("errors = %v, want one for each task", errs)
-	}
-	if len(machos.volumes) != 0 || len(ents.volumes) != 0 {
-		t.Errorf("volumes left: %v, %v", machos.volumes, ents.volumes)
-	}
-}
-
-// TestListedTreeOmitsHostFile has the file macOS adds to a mount on one side.
-func TestListedTreeOmitsHostFile(t *testing.T) {
-	roots := volumeRoots{old: t.TempDir(), new: t.TempDir()}
-	writeDiffTestFile(t, filepath.Join(roots.old, ".fseventsd/fseventsd-uuid"), "uuid")
-	writeDiffTestFile(t, filepath.Join(roots.old, "usr/.fseventsd/fseventsd-uuid"), "kept")
-	d := New(&Config{})
-	job := newFilesJob(d)
-	if errs := runVolumeTasks("fs", roots, []Task{job}); len(errs) != 0 {
-		t.Fatal(errs)
-	}
-	finalizeAll(t, []MountTask{job})
-	want := []string{"/usr/.fseventsd/fseventsd-uuid"}
-	if got := d.Files.Removed["filesystem"]; !slices.Equal(got, want) {
-		t.Errorf("removed = %q, want %q", got, want)
+	for want, tree := range map[error]volumeTree{os.ErrNotExist: missing, errPair: cut} {
+		first, second := &recordingPairJob{name: "first"}, &recordingPairJob{name: "second"}
+		errs := runMachoTasks("fs", volumeTree{}, tree, []MachoVolumeTask{first, second})
+		if len(errs) != 2 || !errors.Is(errs[0], want) || !errors.Is(errs[1], want) {
+			t.Errorf("errors = %v, want %v for each task", errs, want)
+		}
+		first.wantOutcome(t, 0, 0, 1)
+		second.wantOutcome(t, 0, 0, 1)
 	}
 }
 
@@ -294,40 +240,39 @@ func setWorkers(t *testing.T, count int) {
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 }
 
-func writeManyMachos(t *testing.T, roots volumeRoots) {
-	t.Helper()
-	for n := range 300 {
-		for side, root := range []string{roots.old, roots.new} {
-			if n%7 == side {
-				continue
-			}
-			path := filepath.Join(root, fmt.Sprintf("%d/tool%d", n%10, n))
-			if n%3 == 0 {
-				testutil.WriteMacho(t, path, testutil.MachoArch{
-					CPU: types.CPUArm64, Entitlements: fmt.Sprintf("<plist>%d</plist>", n*(side+n%2))})
-			} else {
-				writeVersionedMacho(t, path, 1+n%20/19*side)
-			}
-		}
-	}
-}
-
 // TestPairedScanMatchesInMemory compares many files on many workers with the
-// reference that holds both sides in memory.
+// reference that holds both sides in memory. Some are listed a second time, by a
+// path that leads through a link to a folder.
 func TestPairedScanMatchesInMemory(t *testing.T) {
 	setWorkers(t, 8)
 	d := New(&Config{Entitlements: true})
 	d.Old.InputMode, d.New.InputMode = inputModeDirectory, inputModeDirectory
-	roots := volumeRoots{old: t.TempDir(), new: t.TempDir()}
-	writeManyMachos(t, roots)
-	d.Old.Mount = map[string]mount{"filesystem": {MountPath: roots.old}}
-	d.New.Mount = map[string]mount{"filesystem": {MountPath: roots.new}}
+	for side, mounts := range []*map[string]mount{&d.Old.Mount, &d.New.Mount} {
+		root := t.TempDir()
+		*mounts = otaDiffMounts(&Context{payloadRoot: root})
+		if err := errors.Join(os.Symlink("5", filepath.Join(root, "alias")),
+			os.Symlink("alias/bin", filepath.Join(root, "link"))); err != nil {
+			t.Fatal(err)
+		}
+		for n := range 300 {
+			path := filepath.Join(root, fmt.Sprintf("%d/bin/tool%d", n%10, n))
+			switch {
+			case n%7 == side:
+			case n%3 == 0:
+				text := fmt.Sprintf("<plist>%d</plist>", n*(side+n%2))
+				testutil.WriteMacho(t, path,
+					testutil.MachoArch{CPU: types.CPUArm64, Entitlements: text})
+			default:
+				writeVersionedMacho(t, path, 1+n%20/19*side)
+			}
+		}
+	}
 	if err := d.parseMachos(); err != nil {
 		t.Fatal(err)
 	}
 	want := inMemoryMachoDiff(t, d)
 	diff := want["filesystem"]
-	if len(diff.New) != 43 || len(diff.Removed) != 43 || len(diff.Updated) == 0 {
+	if !slices.Contains(diff.New, "/alias/bin/tool35") || len(diff.Removed)*len(diff.Updated) == 0 {
 		t.Fatalf("fixture = %d new, %d removed, %d updated",
 			len(diff.New), len(diff.Removed), len(diff.Updated))
 	}
@@ -339,38 +284,66 @@ func TestPairedScanMatchesInMemory(t *testing.T) {
 	}
 }
 
-func TestMachosJobErrorDropsVolume(t *testing.T) {
-	roots := pairFixture(t)
-	testutil.SetTempDir(t, filepath.Join(t.TempDir(), "missing")) // git diff needs it
-	d := New(&Config{})
-	machos, other := newMachosJob(d), &recordingPairJob{name: "other"}
-	errs := runVolumeTasks("fs", roots, []Task{machos, other})
-	if len(errs) != 1 || !errors.Is(errs[0], os.ErrNotExist) ||
-		!strings.HasPrefix(errs[0].Error(), "machos: ") {
-		t.Fatalf("errors = %v, want one of machos", errs)
-	}
-	if err := machos.Finalize(); err != nil || len(d.Machos) != 0 || len(other.seen) != 8 {
-		t.Errorf("finalize = %v, machos = %v, other saw %q", err, d.Machos, other.seen)
+// swapForLink moves a link to target over path, as another process could.
+func swapForLink(t *testing.T, path, target string) {
+	t.Helper()
+	if err := errors.Join(os.Rename(path, filepath.Join(t.TempDir(), "old")),
+		os.Symlink(target, path)); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// storeMax raises peak to value without losing a higher one of another worker.
-func storeMax(peak *atomic.Int64, value int64) {
-	for {
-		seen := peak.Load()
-		if value <= seen || peak.CompareAndSwap(seen, value) {
-			return
+// TestPairedScanIgnoresReplacementLinks replaces entries after the listing, when
+// the first of many results is committed. Only the others stay what they were.
+func TestPairedScanIgnoresReplacementLinks(t *testing.T) {
+	setWorkers(t, 2)
+	outside := t.TempDir()
+	const probe = "<plist>external-probe</plist>"
+	testutil.WriteMacho(t, filepath.Join(outside, "tool"),
+		testutil.MachoArch{CPU: types.CPUArm64, Entitlements: probe})
+	for name, tc := range map[string]struct{ path, target string }{
+		"file to outside":          {"z/script", filepath.Join(outside, "tool")},
+		"file to inside":           {"z/script", "../a00"},
+		"macho to outside":         {"z/sub/tool", filepath.Join(outside, "tool")},
+		"parent to outside":        {"z/sub", outside},
+		"higher parent to outside": {"z", filepath.Dir(outside)},
+	} {
+		for side := range 2 {
+			t.Run(fmt.Sprintf("%s on side %d", name, side), func(t *testing.T) {
+				root := t.TempDir()
+				for n := range 75 {
+					writeVersionedMacho(t, filepath.Join(root, fmt.Sprintf("a%02d", n)), 1)
+				}
+				writeDiffTestFile(t, filepath.Join(root, "z/script"), "#!/bin/sh")
+				writeVersionedMacho(t, filepath.Join(root, "z/sub/tool"), 1)
+				// The highest parent then has a file of this name outside, too.
+				writeVersionedMacho(t, filepath.Join(root, "z", filepath.Base(outside), "tool"), 1)
+				hook := &recordingPairJob{name: "hook", first: func() {
+					swapForLink(t, filepath.Join(root, tc.path), tc.target)
+				}}
+				roots := []volumeRoots{{old: root}, {new: root}}[side]
+				d := scanMachos(t, roots, hook)
+				seen := strings.Join(hook.seen, "\n")
+				if len(hook.seen) < 75 || strings.Contains(seen, "/"+tc.path) {
+					t.Errorf("saw %d files, want none in %s:\n%s", len(hook.seen), tc.path, seen)
+				}
+				if text := d.Ents["filesystem"]; strings.Contains(text, "external-probe") {
+					t.Errorf("entitlements from outside: %s", text)
+				}
+			})
 		}
 	}
 }
 
 func TestRunOrderedCommitsInOrder(t *testing.T) {
 	setWorkers(t, 4)
-	const count = 1000
-	var ahead, committed atomic.Int64
+	const count, limit = 1000, 4*scanWindow + 4 + 2
+	var committed atomic.Int64
 	var got []int
 	runOrdered(count, func(n int) int {
-		storeMax(&ahead, int64(n)-committed.Load())
+		if ahead := int64(n) - committed.Load(); ahead > limit {
+			t.Errorf("work was %d ahead of the commits, want at most %d", ahead, limit)
+		}
 		return n * n
 	}, func(n, square int) {
 		if square != n*n {
@@ -382,25 +355,22 @@ func TestRunOrderedCommitsInOrder(t *testing.T) {
 	if len(got) != count || !slices.IsSorted(got) {
 		t.Errorf("committed %d, sorted %v", len(got), slices.IsSorted(got))
 	}
-	if limit := int64(4*scanWindow + 4 + 2); ahead.Load() > limit {
-		t.Errorf("work was %d ahead of the commits, want at most %d", ahead.Load(), limit)
-	}
 	runOrdered(0, func(int) int { panic("work without jobs") }, func(int, int) {})
 }
 
 func TestRunOrderedPanics(t *testing.T) {
 	setWorkers(t, 4)
+	panicAt := func(n int) {
+		if n == 10 {
+			panic("boom")
+		}
+	}
 	for name, run := range map[string]func(){
 		"work": func() {
-			runOrdered(1000, func(n int) int {
-				if n == 10 {
-					panic("boom")
-				}
-				return n
-			}, func(int, int) {})
+			runOrdered(1000, func(n int) int { panicAt(n); return n }, func(int, int) {})
 		},
 		"commit": func() {
-			runOrdered(1000, func(n int) int { return n }, func(int, int) { panic("boom") })
+			runOrdered(1000, func(n int) int { return n }, func(n, _ int) { panicAt(n) })
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

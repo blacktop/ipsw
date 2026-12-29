@@ -97,12 +97,7 @@ func TestMachosOptionsHashChangesWithSymMap(t *testing.T) {
 }
 
 func TestMachosInputHashStableAndDigestSensitive(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	a := newMachosJobWithConf(baseMachoConf(), oldInfo, newInfo).InputHash()
 	b := newMachosJobWithConf(baseMachoConf(), oldInfo, newInfo).InputHash()
@@ -140,12 +135,7 @@ func TestMachosInputHashDistinguishesPresence(t *testing.T) {
 }
 
 func TestMachosCacheRoundTrip(t *testing.T) {
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	src := newMachosJobWithConf(baseMachoConf(), oldInfo, newInfo)
 	src.d.Machos = map[string]*mcmd.MachoDiff{

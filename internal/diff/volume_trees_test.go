@@ -205,7 +205,7 @@ func reportJSON(t *testing.T, d *Diff) string {
 	return string(data)
 }
 
-func finalizeAll(t *testing.T, jobs []MountTask) {
+func finalizeAll[T VolumeTask](t *testing.T, jobs []T) {
 	t.Helper()
 	for _, job := range jobs {
 		if err := job.Finalize(); err != nil {

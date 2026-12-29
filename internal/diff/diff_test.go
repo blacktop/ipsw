@@ -332,12 +332,7 @@ func TestVolumeJobOrchestratorDropsTaskWhenSetupFails(t *testing.T) {
 	newFS := testVolumeDir(t, tmpDir, "new-fs", "new-fs-file")
 	oldSession := &fakeVolumeFileSession{roots: map[string]string{"fs": oldFS}}
 	newSession := &fakeVolumeFileSession{roots: map[string]string{"fs": newFS}}
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	failing := newSetupFailingJob()
 	ok := newRecordingFilesJob()
@@ -825,9 +820,6 @@ func TestMachosJobAbortVolumeDropsPartialState(t *testing.T) {
 
 	job.AbortVolume("fs")
 
-	if len(job.volumes) != 0 {
-		t.Fatalf("volumes = %v, want empty after abort", job.volumes)
-	}
 	if _, ok := job.diffByVolume[label]; ok {
 		t.Fatalf("diffByVolume still has %q after abort", label)
 	}
@@ -935,12 +927,7 @@ func TestCacheLifecycleMissThenHit(t *testing.T) {
 	tmpDir := t.TempDir()
 	oldFS := testVolumeDir(t, tmpDir, "old-fs", "old-fs-file")
 	newFS := testVolumeDir(t, tmpDir, "new-fs", "new-fs-file")
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	store := storage.NewMemoryStore()
 	job := &fakeCacheableJob{name: "cacheable", version: 1, optsHash: "opts", inputHash: "input"}

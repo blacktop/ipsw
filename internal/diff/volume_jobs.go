@@ -25,14 +25,8 @@ import (
 //
 // When d.store is non-nil (the CLI path that wires up --cache-dir /
 // --no-cache) the orchestrator reuses that store so every task in the run
-// shares one backend. When nil, a MemoryStore is allocated for the duration
-// of the call and closed after finalize; that preserves the test/OTA paths
-// that never need cross-run persistence.
+// shares one backend.
 func (d *Diff) runIPSWVolumePhases(jobs []Task) error {
-	store, cleanup := d.acquireStore()
-	if cleanup != nil {
-		defer cleanup()
-	}
 	err := runVolumeJobsAcrossSessions(
 		d.Old.Info,
 		d.New.Info,
@@ -40,7 +34,7 @@ func (d *Diff) runIPSWVolumePhases(jobs []Task) error {
 		d.newSession,
 		func(typ string) bool { return d.ipswVolumeUnchanged(typ) },
 		jobs,
-		store,
+		d.acquireStore(),
 	)
 	if failed, ok := errors.AsType[*failedTasksError](err); ok {
 		d.markFailed(failed.tasks...)
@@ -55,21 +49,13 @@ func (e *failedTasksError) Error() string {
 	return "failed tasks: " + strings.Join(e.tasks, ", ")
 }
 
-// acquireStore returns the cache backend the orchestrator should use, plus
-// an optional cleanup hook. When the CLI installed a shared store via
-// SetStore the cleanup is a no-op so the same store survives across the
-// volume-major and top-level passes; otherwise an ephemeral MemoryStore is
-// allocated and closed on return.
-func (d *Diff) acquireStore() (storage.Store, func()) {
+// acquireStore returns the store that was installed via SetStore, or else an
+// ephemeral one, which nothing is written to.
+func (d *Diff) acquireStore() storage.Store {
 	if d.store != nil {
-		return d.store, nil
+		return d.store
 	}
-	store := storage.NewMemoryStore()
-	return store, func() {
-		if err := store.Close(); err != nil {
-			log.WithError(err).Warn("failed to close diff store")
-		}
-	}
+	return storage.NewEphemeralStore()
 }
 
 // runVolumeJobsAcrossSessions executes the volume-major loop. It is the
@@ -169,7 +155,11 @@ func skipVolumePair(typ string, before, after volumeSide, unchanged func(typ str
 // output on every cache hit.
 func finalizeTasks(jobs []Task, lc *cacheLifecycle, failed map[string]bool) {
 	for _, job := range jobs {
-		if err := finalizeTask(job); err != nil {
+		task, ok := job.(VolumeTask)
+		if !ok {
+			continue
+		}
+		if err := task.Finalize(); err != nil {
 			lc.markErrored(map[string]bool{job.Name(): true})
 			failed[job.Name()] = true
 			log.WithError(err).Errorf("failed to finalize %s job", job.Name())
@@ -196,29 +186,16 @@ func setupTasks(jobs []Task, store storage.Store, failed map[string]bool) []Task
 	return out
 }
 
-// finalizeTask calls Finalize if t is a [VolumeTask].
-func finalizeTask(t Task) error {
-	if vt, ok := t.(VolumeTask); ok {
-		return vt.Finalize()
-	}
-	return nil
-}
-
+// filterJobsByVolume returns the jobs that want the given volume type. One that
+// is not a [VolumeTask] never sees a volume.
 func filterJobsByVolume(jobs []Task, typ string) []Task {
 	out := make([]Task, 0, len(jobs))
 	for _, j := range jobs {
-		if taskNeedsVolume(j, typ) {
+		if task, ok := j.(VolumeTask); ok && task.Needs(typ) {
 			out = append(out, j)
 		}
 	}
 	return out
-}
-
-// taskNeedsVolume reports whether a Task wants the given volume type. One that
-// is not a [VolumeTask] never sees a volume.
-func taskNeedsVolume(t Task, typ string) bool {
-	vt, ok := t.(VolumeTask)
-	return ok && vt.Needs(typ)
 }
 
 // volumeSide is one input of a volume pair.
@@ -367,7 +344,7 @@ func runVolumeTasks(typ string, roots volumeRoots, jobs []Task) []error {
 
 	var machoTasks []MachoVolumeTask
 	var mountTasks []MountTask
-	listed := false
+	listed := false // whether a task takes its files from a listed volumeTree
 	for _, j := range jobs {
 		switch task := j.(type) {
 		case MachoVolumeTask:
@@ -377,7 +354,10 @@ func runVolumeTasks(typ string, roots volumeRoots, jobs []Task) []error {
 		default:
 			log.Warnf("%s job is neither MachoVolumeTask nor MountTask; skipping", j.Name())
 		}
-		listed = listed || readsListing(j)
+		switch j.(type) {
+		case MachoPairTask, VolumeTreeTask:
+			listed = true
+		}
 	}
 	before, after := volumeTree{root: roots.old}, volumeTree{root: roots.new}
 	if listed {
@@ -385,15 +365,6 @@ func runVolumeTasks(typ string, roots volumeRoots, jobs []Task) []error {
 	}
 	errs := runMachoTasks(typ, before, after, machoTasks)
 	return append(errs, runMountTasks(typ, roots, before, after, mountTasks)...)
-}
-
-// readsListing reports whether t takes its files from a listed [volumeTree].
-func readsListing(t Task) bool {
-	switch t.(type) {
-	case MachoPairTask, VolumeTreeTask:
-		return true
-	}
-	return false
 }
 
 // machoVolumeWalk is the shared Mach-O scan of one volume pair. A task that
@@ -615,9 +586,8 @@ func taskNameFromError(err error) (string, bool) {
 	return "", false
 }
 
-// runTopLevelTasks invokes Parse on each supplied top-level task. A MemoryStore
-// is allocated for the duration of the call and closed afterward, providing the
-// same [TaskSetup] surface mount-based jobs receive. Parse errors are logged and
+// runTopLevelTasks invokes Parse on each supplied top-level task, with the same
+// [TaskSetup] surface mount-based jobs receive. Parse errors are logged and
 // collected while the loop continues so a single failure does not poison sibling
 // tasks. The collected errors are returned after successful siblings persist.
 //
@@ -637,10 +607,7 @@ func (d *Diff) runTopLevelTasks(ctx context.Context, tasks []TopLevelTask) error
 	if len(tasks) == 0 {
 		return nil
 	}
-	store, cleanup := d.acquireStore()
-	if cleanup != nil {
-		defer cleanup()
-	}
+	store := d.acquireStore()
 
 	for _, t := range tasks {
 		if s, ok := t.(TaskSetup); ok {

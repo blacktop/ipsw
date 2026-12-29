@@ -86,14 +86,12 @@ func ingestSources(ds *DatabaseService, ipsws, inputs []string) error {
 	return nil
 }
 
-// ingestIPSW scans the IPSW and stores what it finds. A nil ds stores nothing.
+// ingestIPSW scans the IPSW and stores what it finds.
 func ingestIPSW(ds *DatabaseService, ipswPath string, ipswInfo *info.Info) error {
-	entDB, err := ipswDatabase(ipswPath, ipswInfo)
-	if err != nil {
+	entDB := make(map[string]string)
+	conf := &Config{IPSW: ipswPath, AllDevices: true}
+	if err := scanVolumes(entDB, conf, ipswInfo); err != nil {
 		return fmt.Errorf("failed to extract entitlements from %s: %v", ipswPath, err)
-	}
-	if ds == nil {
-		return nil
 	}
 	if err := ds.StoreEntitlementsWithInfo(ipswPath, ipswInfo, entDB); err != nil {
 		return fmt.Errorf("failed to store entitlements for %s: %v", ipswPath, err)
@@ -344,7 +342,8 @@ func CreateSQLiteDatabaseWithReplacement(dbPath string, ipsws, inputs []string, 
 	dbService := NewDatabaseService(dbConn)
 	strategy := NewSQLiteReplacementStrategy(dbService)
 
-	return processIPSWsWithReplacement(strategy, ipsws, inputs, replaceStrategy, dryRun)
+	config := &ReplacementConfig{Strategy: replaceStrategy, DryRun: dryRun}
+	return processIPSWsWithReplacement(dbService, strategy, ipsws, inputs, config)
 }
 
 // CreatePostgreSQLDatabaseWithReplacement creates or updates PostgreSQL database with replacement support
@@ -362,20 +361,19 @@ func CreatePostgreSQLDatabaseWithReplacement(host, port, user, password, databas
 	dbService := NewDatabaseService(dbConn)
 	strategy := NewPostgreSQLReplacementStrategy(dbService)
 
-	return processIPSWsWithReplacement(strategy, ipsws, inputs, replaceStrategy, dryRun)
+	config := &ReplacementConfig{Strategy: replaceStrategy, DryRun: dryRun}
+	return processIPSWsWithReplacement(dbService, strategy, ipsws, inputs, config)
 }
 
 // processIPSWsWithReplacement processes IPSWs with replacement logic
-func processIPSWsWithReplacement(strategy ReplacementStrategy, ipsws, inputs []string, replaceStrategy string, dryRun bool) error {
-	config := &ReplacementConfig{
-		Strategy: replaceStrategy,
-		DryRun:   dryRun,
-	}
-
+func processIPSWsWithReplacement(
+	ds *DatabaseService, strategy ReplacementStrategy, ipsws, inputs []string,
+	config *ReplacementConfig,
+) error {
 	// Process IPSWs
 	for _, ipswPath := range ipsws {
 		log.WithField("ipsw", filepath.Base(ipswPath)).Info("Processing IPSW")
-		if err := replaceIPSW(strategy, ipswPath, config); err != nil {
+		if err := replaceIPSW(ds, strategy, ipswPath, config); err != nil {
 			return err
 		}
 	}
@@ -388,7 +386,7 @@ func processIPSWsWithReplacement(strategy ReplacementStrategy, ipsws, inputs []s
 		return fmt.Errorf("input folder processing with replacement not yet implemented")
 	}
 
-	if !dryRun {
+	if !config.DryRun {
 		fmt.Printf("✓ Database creation/update completed successfully\n")
 	}
 
@@ -396,7 +394,9 @@ func processIPSWsWithReplacement(strategy ReplacementStrategy, ipsws, inputs []s
 }
 
 // replaceIPSW removes what the IPSW supersedes and then stores its entitlements.
-func replaceIPSW(strategy ReplacementStrategy, ipswPath string, config *ReplacementConfig) error {
+func replaceIPSW(
+	ds *DatabaseService, strategy ReplacementStrategy, ipswPath string, config *ReplacementConfig,
+) error {
 	// Parse IPSW info for version comparison
 	ipswInfo, err := info.Parse(ipswPath)
 	if err != nil {
@@ -422,7 +422,7 @@ func replaceIPSW(strategy ReplacementStrategy, ipswPath string, config *Replacem
 	if config.DryRun {
 		return nil
 	}
-	return ingestIPSW(strategyService(strategy), ipswPath, ipswInfo)
+	return ingestIPSW(ds, ipswPath, ipswInfo)
 }
 
 func executeReplacement(
@@ -443,16 +443,4 @@ func executeReplacement(
 		}
 	}
 	return nil
-}
-
-// strategyService is the database a strategy writes to, or nil if unknown.
-func strategyService(strategy ReplacementStrategy) *DatabaseService {
-	switch s := strategy.(type) {
-	case *SQLiteReplacementStrategy:
-		return s.service
-	case *PostgreSQLReplacementStrategy:
-		return s.service
-	default:
-		return nil
-	}
 }

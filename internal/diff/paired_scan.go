@@ -80,14 +80,19 @@ func (w *machoVolumeWalk) comparers() []*pairComparer {
 // side without files has no root.
 type volumeOpener struct{ before, after *os.Root }
 
+// openVolumes fails if a listing is incomplete.
 func openVolumes(before, after volumeTree) (o volumeOpener, err error) {
+	if err := cmp.Or(before.err, after.err); err != nil {
+		return o, fmt.Errorf("walk: %w", err)
+	}
 	if o.before, err = before.openRoot(); err != nil {
-		return o, err
+		return o, fmt.Errorf("open root: %w", err)
 	}
 	if o.after, err = after.openRoot(); err != nil {
 		o.close()
+		return o, fmt.Errorf("open root: %w", err)
 	}
-	return o, err
+	return o, nil
 }
 
 func (o volumeOpener) close() {
@@ -105,13 +110,11 @@ func (w *machoVolumeWalk) scanPairs(before, after volumeTree) {
 	if len(comparers) == 0 {
 		return
 	}
-	if err := cmp.Or(before.err, after.err); err != nil {
-		w.failAll(comparers, fmt.Errorf("walk: %w", err))
-		return
-	}
 	volumes, err := openVolumes(before, after)
 	if err != nil {
-		w.failAll(comparers, fmt.Errorf("open root: %w", err))
+		for _, c := range comparers {
+			w.fail(c, err)
+		}
 		return
 	}
 	defer volumes.close()
@@ -142,12 +145,6 @@ func (w *machoVolumeWalk) fail(c *pairComparer, err error) {
 	w.errs = append(w.errs, fmt.Errorf("%s: %s volume: %w", c.name, volumeLabel(w.typ), err))
 }
 
-func (w *machoVolumeWalk) failAll(comparers []*pairComparer, err error) {
-	for _, c := range comparers {
-		w.fail(c, err)
-	}
-}
-
 // compare returns one result for each comparer, or none if there is nothing
 // to compare.
 func (o volumeOpener) compare(pair pairedFile, comparers []*pairComparer) []pairResult {
@@ -173,12 +170,6 @@ func (o volumeOpener) compare(pair pairedFile, comparers []*pairComparer) []pair
 	return results
 }
 
-// orderedJob is one call of work on its way from a worker to commit.
-type orderedJob[T any] struct {
-	index int
-	done  chan orderedResult[T]
-}
-
 type orderedResult[T any] struct {
 	value    T
 	panicked any // what work panicked with, and where
@@ -189,14 +180,14 @@ type orderedResult[T any] struct {
 // its turn. A panic in work continues here, where deferred calls can unmount.
 func runOrdered[T any](count int, work func(int) T, commit func(int, T)) {
 	workers := min(runtime.GOMAXPROCS(0), count)
-	jobs := make(chan orderedJob[T])
-	ordered := make(chan orderedJob[T], workers*scanWindow)
+	jobs := make(chan func())
+	ordered := make(chan chan orderedResult[T], workers*scanWindow)
 	var stopped atomic.Bool
 	var group sync.WaitGroup
 	for range workers {
 		group.Go(func() {
 			for job := range jobs {
-				job.done <- recoverWork(job.index, work)
+				job()
 			}
 		})
 	}
@@ -204,9 +195,9 @@ func runOrdered[T any](count int, work func(int) T, commit func(int, T)) {
 		defer close(ordered)
 		defer close(jobs)
 		for n := 0; n < count && !stopped.Load(); n++ {
-			job := orderedJob[T]{n, make(chan orderedResult[T], 1)}
-			ordered <- job
-			jobs <- job
+			done := make(chan orderedResult[T], 1)
+			ordered <- done
+			jobs <- func() { done <- recoverWork(n, work) }
 		}
 	})
 	defer func() { // also after a panic: no worker may outlive the mounts
@@ -215,12 +206,14 @@ func runOrdered[T any](count int, work func(int) T, commit func(int, T)) {
 		}
 		group.Wait()
 	}()
-	for job := range ordered {
-		result := <-job.done
+	next := 0
+	for done := range ordered {
+		result := <-done
 		if result.panicked != nil {
 			panic(result.panicked)
 		}
-		commit(job.index, result.value)
+		commit(next, result.value)
+		next++
 	}
 }
 

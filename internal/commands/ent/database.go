@@ -157,7 +157,10 @@ func collectEntitlements(entDB map[string]string) entFacts {
 			continue
 		}
 		facts.paths = append(facts.paths, model.Path{Path: path})
-		ents := decodeEntitlements(entDB[path])
+		ents := make(map[string]any)
+		if err := plist.NewDecoder(strings.NewReader(entDB[path])).Decode(&ents); err != nil {
+			continue
+		}
 		for _, key := range slices.Sorted(maps.Keys(ents)) {
 			text, kind := entitlementValue(ents[key])
 			hash := createValueHash(kind, text)
@@ -174,15 +177,6 @@ func collectEntitlements(entDB map[string]string) entFacts {
 		}
 	}
 	return facts
-}
-
-// decodeEntitlements returns nil for an invalid plist.
-func decodeEntitlements(entPlist string) map[string]any {
-	ents := make(map[string]any)
-	if err := plist.NewDecoder(strings.NewReader(entPlist)).Decode(&ents); err != nil {
-		return nil
-	}
-	return ents
 }
 
 // entitlementValue returns the stored text and type of a decoded value.
@@ -214,20 +208,33 @@ func jsonText(value any) string {
 
 // storeEntitlementFacts inserts the rows that are new and links them to ipswID.
 func storeEntitlementFacts(tx *gorm.DB, ipswID string, facts entFacts) error {
-	if err := insertNewRows(tx, facts.keys); err != nil {
-		return fmt.Errorf("failed to bulk insert unique keys: %w", err)
-	}
-	if err := insertNewRows(tx, facts.values); err != nil {
-		return fmt.Errorf("failed to bulk insert unique values: %w", err)
-	}
-	if err := insertNewRows(tx, facts.paths); err != nil {
-		return fmt.Errorf("failed to bulk insert unique paths: %w", err)
-	}
-	ids, err := lookupEntitlementIDs(tx, facts)
+	keys, err := storeUnique(tx, "keys", "key", facts.keys,
+		func(k model.EntitlementKey) (string, uint) { return k.Key, k.ID })
 	if err != nil {
 		return err
 	}
-	if err := insertNewRows(tx, ids.entitlements(ipswID, facts.links)); err != nil {
+	values, err := storeUnique(tx, "values", "value_hash", facts.values,
+		func(v model.EntitlementValue) (string, uint) { return v.ValueHash, v.ID })
+	if err != nil {
+		return err
+	}
+	paths, err := storeUnique(tx, "paths", "path", facts.paths,
+		func(p model.Path) (string, uint) { return p.Path, p.ID })
+	if err != nil {
+		return err
+	}
+	rows := make([]model.Entitlement, 0, len(facts.links))
+	for _, link := range facts.links {
+		pathID, hasPath := paths[link.path]
+		keyID, hasKey := keys[link.key]
+		valueID, hasValue := values[link.valueHash]
+		if hasPath && hasKey && hasValue {
+			rows = append(rows, model.Entitlement{
+				IpswID: ipswID, PathID: pathID, KeyID: keyID, ValueID: valueID,
+			})
+		}
+	}
+	if err := insertNewRows(tx, rows); err != nil {
 		return fmt.Errorf("failed to bulk insert entitlement entries: %w", err)
 	}
 	return nil
@@ -241,43 +248,23 @@ func insertNewRows[T any](tx *gorm.DB, rows []T) error {
 	return tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, 1000).Error
 }
 
-// entIDs are the row IDs of the paths, keys and value hashes of an ingest.
-type entIDs struct {
-	paths, keys, values map[string]uint
-}
-
-func lookupEntitlementIDs(tx *gorm.DB, facts entFacts) (ids entIDs, err error) {
-	ids.keys, err = lookupIDs(tx, "key", facts.keys,
-		func(k model.EntitlementKey) (string, uint) { return k.Key, k.ID })
-	if err != nil {
-		return ids, fmt.Errorf("failed to query unique keys: %w", err)
-	}
-	ids.values, err = lookupIDs(tx, "value_hash", facts.values,
-		func(v model.EntitlementValue) (string, uint) { return v.ValueHash, v.ID })
-	if err != nil {
-		return ids, fmt.Errorf("failed to query unique values: %w", err)
-	}
-	ids.paths, err = lookupIDs(tx, "path", facts.paths,
-		func(p model.Path) (string, uint) { return p.Path, p.ID })
-	if err != nil {
-		return ids, fmt.Errorf("failed to query unique paths: %w", err)
-	}
-	return ids, nil
-}
-
-// lookupIDs returns the ID of each of the wanted rows, by the value of column.
-func lookupIDs[T any](
-	tx *gorm.DB, column string, wanted []T, entry func(T) (string, uint),
+// storeUnique inserts the rows that are new and returns the ID of every row by
+// the value of column, which entry returns along with the ID.
+func storeUnique[T any](
+	tx *gorm.DB, noun, column string, rows []T, entry func(T) (string, uint),
 ) (map[string]uint, error) {
-	ids := make(map[string]uint, len(wanted))
-	for chunk := range slices.Chunk(wanted, lookupChunkSize) {
+	if err := insertNewRows(tx, rows); err != nil {
+		return nil, fmt.Errorf("failed to bulk insert unique %s: %w", noun, err)
+	}
+	ids := make(map[string]uint, len(rows))
+	for chunk := range slices.Chunk(rows, lookupChunkSize) {
 		names := make([]string, len(chunk))
 		for i, row := range chunk {
 			names[i], _ = entry(row)
 		}
 		var found []T
 		if err := tx.Where(column+" IN ?", names).Find(&found).Error; err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to query unique %s: %w", noun, err)
 		}
 		for _, row := range found {
 			name, id := entry(row)
@@ -285,22 +272,6 @@ func lookupIDs[T any](
 		}
 	}
 	return ids, nil
-}
-
-// entitlements returns the rows for the links whose parts all have an ID.
-func (ids entIDs) entitlements(ipswID string, links []entLink) []model.Entitlement {
-	rows := make([]model.Entitlement, 0, len(links))
-	for _, link := range links {
-		pathID, hasPath := ids.paths[link.path]
-		keyID, hasKey := ids.keys[link.key]
-		valueID, hasValue := ids.values[link.valueHash]
-		if hasPath && hasKey && hasValue {
-			rows = append(rows, model.Entitlement{
-				IpswID: ipswID, PathID: pathID, KeyID: keyID, ValueID: valueID,
-			})
-		}
-	}
-	return rows
 }
 
 // generateIPSWIDWithPlatform creates a unique ID for an IPSW based on platform, version and build

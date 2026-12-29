@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -237,5 +238,43 @@ func TestSQLiteStoreCloseIdempotent(t *testing.T) {
 	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close (second): %v", err)
+	}
+}
+
+func TestPutBatch(t *testing.T) {
+	rows := []Entry{{Key: "a", Value: payload{Path: "a"}}, {Key: "b", Value: payload{Path: "b"}}}
+	unmarked := newTestSQLiteStore(t)
+	if _, err := unmarked.db.Exec(`CREATE TRIGGER fail_mark BEFORE INSERT ON diff_complete
+		BEGIN SELECT RAISE(ABORT, 'synthetic'); END`); err != nil {
+		t.Fatal(err)
+	}
+	badValue := []Entry{rows[0], {Key: "bad", Value: func() {}}}
+	for name, tc := range map[string]struct {
+		store   Store
+		entries []Entry
+		stored  int
+	}{
+		"sqlite":                   {newTestSQLiteStore(t), rows, 2},
+		"memory":                   {NewMemoryStore(), rows, 2},
+		"sqlite, bad value":        {newTestSQLiteStore(t), badValue, 0},
+		"memory, bad value":        {NewMemoryStore(), badValue, 0},
+		"sqlite, completion fails": {unmarked, rows, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := tc.store.PutBatch(baseScope(), tc.entries, true)
+			if (err == nil) != (tc.stored > 0) {
+				t.Fatalf("PutBatch = %v", err)
+			}
+			got := 0
+			count := func(string, func(any) error) error { got++; return nil }
+			iterErr := tc.store.Iter(baseScope(), count)
+			done, doneErr := tc.store.Complete(baseScope())
+			if err := errors.Join(iterErr, doneErr); err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.stored || done != (tc.stored > 0) {
+				t.Fatalf("stored %d rows, complete = %v; want %d", got, done, tc.stored)
+			}
+		})
 	}
 }

@@ -151,12 +151,7 @@ func TestCacheIdempotencyEndToEnd(t *testing.T) {
 	writeMinimalMachO(t, oldFS+"/usr/bin/old-mach")
 	writeMinimalMachO(t, newFS+"/usr/bin/new-mach")
 
-	oldInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "old-fs.dmg", digest: []byte{0x01}},
-	})
-	newInfo := testIPSWInfo(map[string]testManifestEntry{
-		"OS": {path: "new-fs.dmg", digest: []byte{0x02}},
-	})
+	oldInfo, newInfo := cacheTestInfos()
 
 	newSessions := func() (*fakeVolumeFileSession, *fakeVolumeFileSession) {
 		return &fakeVolumeFileSession{roots: map[string]string{"fs": oldFS}},

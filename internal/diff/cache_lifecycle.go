@@ -175,7 +175,12 @@ func (lc *cacheLifecycle) persistAndComplete(store storage.Store) {
 		if lc.hydrated[name] || lc.errored[name] {
 			continue
 		}
-		if err := persistTask(lc.tasks[name], scope, store); err != nil {
+		batch := &rowBatch{Store: store}
+		err := lc.tasks[name].persistTo(scope, batch)
+		if err == nil {
+			err = store.PutBatch(scope, batch.entries, true)
+		}
+		if err != nil {
 			log.WithError(err).Warnf("cache: persist failed for %s; not marking complete", name)
 		}
 	}
@@ -187,16 +192,8 @@ type rowBatch struct {
 	entries []storage.Entry
 }
 
-// Put queues the row; persistTask writes it under the task's scope.
+// Put queues the row. A task puts all of its rows under its own scope.
 func (b *rowBatch) Put(_ storage.Scope, key string, v any) error {
 	b.entries = append(b.entries, storage.Entry{Key: key, Value: v})
 	return nil
-}
-
-func persistTask(task CacheableTask, scope storage.Scope, store storage.Store) error {
-	batch := &rowBatch{Store: store}
-	if err := task.persistTo(scope, batch); err != nil {
-		return err
-	}
-	return store.PutBatch(scope, batch.entries, true)
 }

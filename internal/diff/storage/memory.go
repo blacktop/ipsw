@@ -62,7 +62,7 @@ func (s *MemoryStore) PutBatch(scope Scope, entries []Entry, markComplete bool) 
 		if err := gob.NewEncoder(&buf).Encode(e.Value); err != nil {
 			return fmt.Errorf("memory store: encode %s/%s: %w", scope.Task, e.Key, err)
 		}
-		encoded[e.Key] = bytes.Clone(buf.Bytes())
+		encoded[e.Key] = buf.Bytes()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

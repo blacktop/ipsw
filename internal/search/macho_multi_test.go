@@ -2,6 +2,7 @@ package search
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -103,7 +104,7 @@ func TestWithMachoPairFollowsFolderLinksOnly(t *testing.T) {
 	}
 }
 
-func TestSameContent(t *testing.T) {
+func TestSameFile(t *testing.T) {
 	const chunk = len(compareChunks{}[0])
 	base := bytes.Repeat([]byte("0123456789abcdef"), (2*chunk+64)/16)
 	edited := func(offset int) []byte {
@@ -124,22 +125,20 @@ func TestSameContent(t *testing.T) {
 		"last byte":    {base, edited(len(base) - 1), false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			var files [2]*os.File
-			for side, data := range [][]byte{tc.a, tc.b} {
-				path := filepath.Join(t.TempDir(), "file")
-				mustWrite(t, path, string(data))
-				f, err := os.Open(path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer f.Close()
-				files[side] = f
+			dir := t.TempDir()
+			mustWrite(t, filepath.Join(dir, "a"), string(tc.a))
+			mustWrite(t, filepath.Join(dir, "b"), string(tc.b))
+			a, errA := os.Open(filepath.Join(dir, "a"))
+			b, errB := os.Open(filepath.Join(dir, "b"))
+			if err := errors.Join(errA, errB); err != nil {
+				t.Fatal(err)
 			}
-			if got := sameContent(files[0], files[1]); got != tc.want {
+			defer b.Close()
+			if got := sameFile(a, b); got != tc.want {
 				t.Errorf("same = %v, want %v", got, tc.want)
 			}
-			files[0].Close()
-			if sameContent(files[0], files[1]) {
+			a.Close()
+			if sameFile(a, b) {
 				t.Error("an unreadable file counts as equal")
 			}
 		})

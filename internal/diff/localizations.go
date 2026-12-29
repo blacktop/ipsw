@@ -53,10 +53,8 @@ func (d *Diff) parseLocalizations() error {
 		return fmt.Errorf("diff: parseLocalizations: IPSW mode uses locsJob via the volume-major orchestrator")
 	}
 
-	prevByVolume := make(map[string]map[string]string)
-	nextByVolume := make(map[string]map[string]string)
-	names := unionMountNames(oldMounts, newMounts)
-	for _, name := range names {
+	out := make(map[string]*PlistDiff)
+	for _, name := range unionMountNames(oldMounts, newMounts) {
 		prev, next, err := collectLocalizationPair(name,
 			volumeTree{root: oldMounts[name].MountPath},
 			volumeTree{root: newMounts[name].MountPath},
@@ -64,32 +62,16 @@ func (d *Diff) parseLocalizations() error {
 		if err != nil {
 			return err
 		}
-		prevByVolume[name], nextByVolume[name] = prev, next
-	}
-
-	out, err := assembleLocalizationDiffByVolume(names, prevByVolume, nextByVolume)
-	if err != nil {
-		return err
+		diff, err := diffLocalizationVolume(prev, next)
+		if err != nil {
+			return err
+		}
+		if diff != nil {
+			out[name] = diff
+		}
 	}
 	d.Localizations = out
 	return nil
-}
-
-// assembleLocalizationDiffByVolume produces the per-volume PlistDiff map
-// for localizations. Empty per-volume diffs are omitted. Shared by
-// parseLocalizations (OTA/Directory) and locsJob (IPSW).
-func assembleLocalizationDiffByVolume(volumes []string, prev, next map[string]map[string]string) (map[string]*PlistDiff, error) {
-	out := make(map[string]*PlistDiff)
-	for _, vol := range volumes {
-		diff, err := diffLocalizationVolume(prev[vol], next[vol])
-		if err != nil {
-			return nil, err
-		}
-		if diff != nil {
-			out[vol] = diff
-		}
-	}
-	return out, nil
 }
 
 // diffLocalizationVolume returns nil if the volume has no differences.
@@ -137,57 +119,30 @@ func collectLocalizationPair(label string, before, after volumeTree, device stri
 	if err != nil {
 		return nil, nil, err
 	}
-	texts := localizationTexts{
-		prev: make(map[string]string), next: make(map[string]string), device: device,
-	}
-	for key, path := range oldPaths {
-		if newPath, paired := newPaths[key]; paired {
-			texts.addPair(key, path, newPath)
-		} else {
-			readLocalizedVariants(path).selectInto(texts.prev, key, nil, device)
+	prev, next := make(map[string]string), make(map[string]string)
+	for key, oldPath := range oldPaths {
+		newPath := newPaths[key]
+		oldData, newData := readLocalizedData(oldPath), readLocalizedData(newPath)
+		if oldData != nil && newData != nil && bytes.Equal(oldData, newData) {
+			continue
+		}
+		old := decodeLocalizedVariants(oldPath, oldData)
+		newer := decodeLocalizedVariants(newPath, newData)
+		old.selectInto(prev, key, newer, device)
+		newer.selectInto(next, key, old, device)
+		oldText, inOld := prev[key]
+		newText, inNew := next[key]
+		if inOld && inNew && oldText == newText {
+			delete(prev, key)
+			delete(next, key)
 		}
 	}
 	for key, path := range newPaths {
 		if _, paired := oldPaths[key]; !paired {
-			readLocalizedVariants(path).selectInto(texts.next, key, nil, device)
+			readLocalizedVariants(path).selectInto(next, key, nil, device)
 		}
 	}
-	return texts.prev, texts.next, nil
-}
-
-// localizationTexts holds the selected text of each resource on both sides.
-type localizationTexts struct {
-	prev, next map[string]string
-	device     string
-}
-
-// addPair decodes a resource that both sides have, unless the files are equal.
-func (t localizationTexts) addPair(key, oldPath, newPath string) {
-	oldData, oldRead := readLocalizedData(oldPath)
-	newData, newRead := readLocalizedData(newPath)
-	if oldRead && newRead && bytes.Equal(oldData, newData) {
-		return
-	}
-	var old, newer localizedVariants
-	if oldRead {
-		old = decodeLocalizedVariants(oldPath, oldData)
-	}
-	if newRead {
-		newer = decodeLocalizedVariants(newPath, newData)
-	}
-	old.selectInto(t.prev, key, newer, t.device)
-	newer.selectInto(t.next, key, old, t.device)
-	t.dropEqual(key)
-}
-
-// dropEqual removes a resource whose selected text is the same on both sides.
-func (t localizationTexts) dropEqual(key string) {
-	oldText, inOld := t.prev[key]
-	newText, inNew := t.next[key]
-	if inOld && inNew && oldText == newText {
-		delete(t.prev, key)
-		delete(t.next, key)
-	}
+	return prev, next, nil
 }
 
 // localizedResourcePaths maps the report key of each US English resource in
@@ -220,24 +175,27 @@ func isLocalizedResourcePath(path string) bool {
 type localizedVariants map[string]any
 
 func readLocalizedVariants(path string) localizedVariants {
-	data, read := readLocalizedData(path)
-	if !read {
-		return nil
-	}
-	return decodeLocalizedVariants(path, data)
+	return decodeLocalizedVariants(path, readLocalizedData(path))
 }
 
-func readLocalizedData(path string) ([]byte, bool) {
+// readLocalizedData returns nil for no path and for a file it cannot read.
+func readLocalizedData(path string) []byte {
+	if path == "" {
+		return nil
+	}
 	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		log.Debugf("skipping localization resource %s: %v", path, err)
-		return nil, false
+		return nil
 	}
-	return data, true
+	return data
 }
 
 // decodeLocalizedVariants returns nil for data that is not a property list.
 func decodeLocalizedVariants(path string, data []byte) localizedVariants {
+	if data == nil {
+		return nil
+	}
 	var decoded map[string]any
 	if _, err := plist.Unmarshal(data, &decoded); err != nil {
 		log.Debugf("skipping localization resource %s: %v", path, err)

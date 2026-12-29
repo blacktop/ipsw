@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"unicode"
 
 	"github.com/apex/log"
@@ -161,8 +160,6 @@ type Context struct {
 	// payloadRoot is the extracted OTA payload filesystem root.
 	payloadRoot  string
 	payloadReady bool
-
-	mu *sync.Mutex
 }
 
 // Diff is the diff
@@ -839,13 +836,9 @@ func (d *Diff) unmountSystemOsDMGs() error {
 }
 
 func (d *Diff) extractKernelcaches() error {
-	if d.Old.InputMode == inputModeOTA {
-		return d.extractOTAKernelcaches()
+	if d.Old.InputMode != inputModeOTA {
+		return d.extractIPSWKernelcaches()
 	}
-	return d.extractIPSWKernelcaches()
-}
-
-func (d *Diff) extractOTAKernelcaches() error {
 	oldMember, newMember, err := selectOTAKernelcachePair(&d.Old, &d.New)
 	if err != nil {
 		return fmt.Errorf("failed to select OTA kernelcache pair: %w", err)
@@ -864,30 +857,30 @@ func (d *Diff) extractOTAKernelcaches() error {
 // only when both sides succeed. Both explicit and implicit selection use
 // manifest order, so map iteration cannot pick a different kernel.
 func (d *Diff) extractIPSWKernelcaches() error {
-	var wg sync.WaitGroup
 	var newPath string
-	var newErr error
+	var oldErr, newErr error
+	extractOld := func() {
+		d.Old.Kernel.Path, oldErr = extractSelectedKernelcache(
+			d.Old.Info, d.Old.IPSWPath, d.Old.Folder)
+		if oldErr != nil {
+			oldErr = fmt.Errorf("Old IPSW: %w", oldErr)
+		}
+	}
 	extractNew := func() {
 		newPath, newErr = extractSelectedKernelcache(d.New.Info, d.New.IPSWPath, d.New.Folder)
 		if newErr != nil {
 			newErr = fmt.Errorf("New IPSW: %w", newErr)
 		}
 	}
-	shared := d.Old.Folder == d.New.Folder
-	if !shared {
-		wg.Go(extractNew)
-	}
-	oldPath, oldErr := extractSelectedKernelcache(d.Old.Info, d.Old.IPSWPath, d.Old.Folder)
-	wg.Wait()
-	d.Old.Kernel.Path = oldPath
-	if oldErr != nil {
-		return errors.Join(fmt.Errorf("Old IPSW: %w", oldErr), newErr)
-	}
-	if shared {
+	if d.Old.Folder != d.New.Folder {
+		runPair(extractOld, extractNew)
+	} else if extractOld(); oldErr == nil {
 		extractNew()
 	}
-	d.New.Kernel.Path = newPath
-	return newErr
+	if oldErr == nil {
+		d.New.Kernel.Path = newPath
+	}
+	return errors.Join(oldErr, newErr)
 }
 
 // ensureKernelcachePaths populates d.Old.Kernel.Path / d.New.Kernel.Path when
@@ -1561,16 +1554,6 @@ func trackVolumeOnce(volumes *[]string, label string) {
 	*volumes = append(*volumes, label)
 }
 
-func removeVolume(volumes *[]string, label string) {
-	out := (*volumes)[:0]
-	for _, v := range *volumes {
-		if v != label {
-			out = append(out, v)
-		}
-	}
-	*volumes = out
-}
-
 // buildPlistDiffByVolume builds the per-volume PlistDiff map. Empty
 // per-volume diffs are omitted. Used for feature flags.
 func buildPlistDiffByVolume(volumes []string, prev, next map[string]map[string]string) (map[string]*PlistDiff, error) {
@@ -1658,14 +1641,14 @@ func (d *Diff) parseFiles() error {
 
 // openCacheStore initializes the persistent cache store for IPSW-mode runs
 // and installs it on d via SetStore. Non-IPSW input modes, and failures to open
-// the persistent store (which are logged), use an ephemeral store that nothing
-// is written to.
+// the persistent store (which are logged), are returned a nil cleanup and leave
+// the choice to acquireStore.
 func (d *Diff) openCacheStore() func() {
 	if d.conf == nil {
 		return nil
 	}
 	if d.Old.InputMode != inputModeIPSW || d.New.InputMode != inputModeIPSW {
-		return d.useEphemeralStore()
+		return nil
 	}
 	opts := storage.CacheOptions{
 		OldInfo:  d.Old.Info,
@@ -1678,7 +1661,7 @@ func (d *Diff) openCacheStore() func() {
 	store, cleanup, err := storage.OpenCacheStore(opts)
 	if err != nil {
 		log.WithError(err).Warn("failed to open diff cache; continuing without one")
-		return d.useEphemeralStore()
+		return nil
 	}
 	if d.conf.Cache.NoCache {
 		log.Debug("using temporary diff cache (--no-cache)")
@@ -1692,16 +1675,6 @@ func (d *Diff) openCacheStore() func() {
 		cleanup()
 		d.SetStore(nil)
 	}
-}
-
-// useEphemeralStore installs a store for this run only, unless the caller
-// already installed one.
-func (d *Diff) useEphemeralStore() func() {
-	if d.store != nil {
-		return nil
-	}
-	d.SetStore(storage.NewEphemeralStore())
-	return func() { d.SetStore(nil) }
 }
 
 // persistentCachePath returns the path OpenCacheStore would resolve for the
