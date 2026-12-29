@@ -3,6 +3,7 @@ package dyld
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -193,22 +194,58 @@ func (s *SwiftHashTable) Read(r *io.SectionReader) error {
 	if err := binary.Read(r, binary.LittleEndian, &s.swiftHashTable); err != nil {
 		return fmt.Errorf("failed to read %T: %v", s.swiftHashTable, err)
 	}
+	if err := s.checkTableExtents(r); err != nil {
+		return err
+	}
 
-	s.Tab = make([]byte, s.Mask+1)
-	if err := binary.Read(r, binary.LittleEndian, &s.Tab); err != nil {
+	s.Tab = make([]byte, int64(s.Mask)+1)
+	if _, err := io.ReadFull(r, s.Tab); err != nil {
 		return fmt.Errorf("failed to read %T: %v", s.Tab, err)
 	}
 
 	s.CheckBytes = make([]byte, s.Capacity)
-	if err := binary.Read(r, binary.LittleEndian, &s.CheckBytes); err != nil {
+	if _, err := io.ReadFull(r, s.CheckBytes); err != nil {
 		return fmt.Errorf("failed to read %T: %v", s.CheckBytes, err)
 	}
 
 	s.Offsets = make([]int32, s.Capacity)
-	if err := binary.Read(r, binary.LittleEndian, &s.Offsets); err != nil {
+	if err := binary.Read(r, binary.LittleEndian, s.Offsets); err != nil {
 		return fmt.Errorf("failed to read %T: %v", s.Offsets, err)
 	}
 
+	return nil
+}
+
+// checkTableExtents fails on the first table that r cannot hold in full, so
+// that a bad count fails before anything is allocated.
+func (s *SwiftHashTable) checkTableExtents(r *io.SectionReader) error {
+	start, err := r.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return fmt.Errorf("failed to locate swift hash tables: %v", err)
+	}
+	tables := []struct {
+		kind any
+		size int64
+	}{
+		{s.Tab, int64(s.Mask) + 1},
+		{s.CheckBytes, int64(s.Capacity)},
+		{s.Offsets, 4 * int64(s.Capacity)},
+	}
+	var b [1]byte
+	for _, table := range tables {
+		if table.size == 0 {
+			continue
+		}
+		if n, err := r.ReadAt(b[:], start+table.size-1); n != len(b) {
+			if n, firstErr := r.ReadAt(b[:], start); n != len(b) {
+				err = firstErr
+			} else if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return fmt.Errorf("failed to read %T: %v", table.kind, err)
+		}
+		start += table.size
+	}
 	return nil
 }
 
@@ -329,6 +366,7 @@ func (f *File) dumpSwiftOffsets(h *SwiftHashTable) {
 	shash, _, err := f.getSelectorStringHash()
 	if err != nil {
 		log.Errorf("failed read selector string SwiftHashTable: %v", err)
+		shash = &StringHash{} // the offsets still dump, without dylib names
 	}
 
 	f.getObjcDylibMap(shash)

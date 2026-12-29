@@ -3,7 +3,10 @@ package dyld
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"strings"
 	"testing"
 
@@ -260,5 +263,108 @@ func TestOffsetsToMapReadsEachNameAtItsOffset(t *testing.T) {
 		if sym, _ := f.AddressToSymbol.Get(addr); sym != name {
 			t.Errorf("AddressToSymbol at %#x = %q, want %q", addr, sym, name)
 		}
+	}
+}
+
+func TestObjcDylibMap(t *testing.T) {
+	const offset = 0x40
+	// entries 0 and 1 resolve to the same address; entry 2 to its own
+	hdr := &objc_headeropt_ro_t{offset: offset, Headers: []header_info_ro{
+		{MhdrOffset: 0x1000},
+		{MhdrOffset: 0x1000 - int64(headerInfoROSize)},
+		{MhdrOffset: 0x2000},
+	}}
+	addr := func(mhdr uint64) uint64 { return objcImageBase + offset + 8 + mhdr }
+	image := func(name string, load uint64) *CacheImage {
+		return &CacheImage{Name: name, LoadAddress: load}
+	}
+	f := &File{Images: cacheImages{
+		image("first", addr(0x1000)),
+		image("second", addr(0x2000+2*uint64(headerInfoROSize))),
+		image("unknown", 0x1234),
+	}}
+
+	shash := &StringHash{hdrRO: hdr}
+	f.getObjcDylibMap(shash)
+	want := map[uint16]string{0: "first", 2: "second"}
+	if !maps.Equal(shash.dylibMap, want) {
+		t.Fatalf("dylib map = %v, want %v", shash.dylibMap, want)
+	}
+
+	f.Images = nil
+	again := &StringHash{hdrRO: hdr}
+	f.getObjcDylibMap(again)
+	if !maps.Equal(again.dylibMap, want) {
+		t.Errorf("cached dylib map = %v, want %v", again.dylibMap, want)
+	}
+}
+
+func TestStringHashReadSlices(t *testing.T) {
+	encode := func(capacity uint32, tail ...any) []byte {
+		var buf bytes.Buffer
+		for _, v := range append([]any{stringHash{Capacity: capacity, Mask: 1}}, tail...) {
+			if err := binary.Write(&buf, binary.LittleEndian, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return buf.Bytes()
+	}
+	tab, check, offsets := []byte{1, 2}, []byte{3, 4}, []int32{-5, 6}
+	full := encode(2, tab, check, offsets)
+
+	for _, tt := range []struct {
+		name string
+		kind strHashType
+		data []byte
+		err  error
+	}{
+		{name: "valid", kind: selopt, data: full},
+		{name: "empty slices", kind: selopt, data: encode(0, tab)},
+		{name: "no tab", kind: selopt, data: encode(2), err: io.EOF},
+		{name: "short tab", kind: selopt, data: encode(2, tab[:1]), err: io.ErrUnexpectedEOF},
+		{name: "short offsets", kind: selopt, data: full[:len(full)-1], err: io.ErrUnexpectedEOF},
+		{name: "no object offsets", kind: clsopt, data: full, err: io.EOF},
+		{name: "partial object offsets are absent", kind: clsopt, data: append(full, 0)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &StringHash{Type: tt.kind, opt: &ObjcOptT{Version: 15}}
+			if err := s.Read(bytes.NewReader(tt.data)); !errors.Is(err, tt.err) {
+				t.Fatalf("Read() = %v, want %v", err, tt.err)
+			}
+			if tt.err != nil || s.Capacity() == 0 {
+				return
+			}
+			got := fmt.Sprint(s.Tab, s.CheckBytes, s.Offsets)
+			if want := fmt.Sprint(tab, check, offsets); got != want {
+				t.Errorf("tables = %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+func TestHeaderInfoIndexOutOfRange(t *testing.T) {
+	h := &objc_headeropt_ro_t{Headers: []header_info_ro{{}}}
+	getters := map[string]func(int) (uint64, error){
+		"GetMachoHdrOffset": h.GetMachoHdrOffset,
+		"GetObjcInfoOffset": h.GetObjcInfoOffset,
+		"GetDyldInfoOffset": h.GetDyldInfoOffset,
+	}
+	for name, get := range getters {
+		for _, index := range []int{-1, len(h.Headers)} {
+			if _, err := get(index); err == nil {
+				t.Errorf("%s(%d) = no error, want out of range", name, index)
+			}
+		}
+	}
+}
+
+func TestReadHeaderInfoROOversizedCount(t *testing.T) {
+	data := binary.LittleEndian.AppendUint32(nil, 1<<20) // count
+	data = binary.LittleEndian.AppendUint32(data, 16)    // entry size
+	sr := io.NewSectionReader(bytes.NewReader(data), 0, int64(len(data)))
+	f := &File{ByteOrder: binary.LittleEndian}
+	var hdr objc_headeropt_ro_t
+	if err := f.readHeaderInfoRO(sr, &hdr); err == nil || hdr.Headers != nil {
+		t.Fatalf("readHeaderInfoRO() = %v, allocated %d entries", err, len(hdr.Headers))
 	}
 }

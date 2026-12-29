@@ -388,14 +388,7 @@ func (f *File) getHeaderInfoRO() (*objc_headeropt_ro_t, error) {
 			return nil, err
 		}
 		sr := io.NewSectionReader(f.r[u], int64(off), 1<<63-1)
-		if err := binary.Read(sr, f.ByteOrder, &hdr.Count); err != nil {
-			return nil, err
-		}
-		if err := binary.Read(sr, f.ByteOrder, &hdr.Entsize); err != nil {
-			return nil, err
-		}
-		hdr.Headers = make([]header_info_ro, hdr.Count)
-		if err := binary.Read(sr, f.ByteOrder, &hdr.Headers); err != nil {
+		if err := f.readHeaderInfoRO(sr, &hdr); err != nil {
 			return nil, err
 		}
 	case *ObjcOptT:
@@ -406,19 +399,28 @@ func (f *File) getHeaderInfoRO() (*objc_headeropt_ro_t, error) {
 		hdr.offset = off
 		sr := io.NewSectionReader(f.r[u], 0, 1<<63-1)
 		sr.Seek(int64(off), io.SeekStart)
-		if err := binary.Read(sr, f.ByteOrder, &hdr.Count); err != nil {
-			return nil, err
-		}
-		if err := binary.Read(sr, f.ByteOrder, &hdr.Entsize); err != nil {
-			return nil, err
-		}
-		hdr.Headers = make([]header_info_ro, hdr.Count)
-		if err := binary.Read(sr, f.ByteOrder, &hdr.Headers); err != nil {
+		if err := f.readHeaderInfoRO(sr, &hdr); err != nil {
 			return nil, err
 		}
 	}
 
 	return &hdr, nil
+}
+
+// readHeaderInfoRO reads the count, entry size and entries at sr's position.
+func (f *File) readHeaderInfoRO(sr *io.SectionReader, hdr *objc_headeropt_ro_t) error {
+	if err := binary.Read(sr, f.ByteOrder, &hdr.Count); err != nil {
+		return err
+	}
+	if err := binary.Read(sr, f.ByteOrder, &hdr.Entsize); err != nil {
+		return err
+	}
+	size := uint64(binary.Size(header_info_ro{}))
+	if err := checkArrayExtent(sr, size, uint64(hdr.Count), "objc header info"); err != nil {
+		return fmt.Errorf("%d entries: %w", hdr.Count, err)
+	}
+	hdr.Headers = make([]header_info_ro, hdr.Count)
+	return binary.Read(sr, f.ByteOrder, &hdr.Headers)
 }
 
 func (f *File) getSelectorStringHash() (*StringHash, *types.UUID, error) {
@@ -529,15 +531,41 @@ func (f *File) getProtocolStringHash() (*StringHash, *types.UUID, error) {
 	return &shash, &u, nil
 }
 
-func (f *File) getObjcDylibMap(shash *StringHash) {
-	if shash.dylibMap == nil {
-		shash.dylibMap = make(map[uint16]string)
-		for _, image := range f.Images {
-			if idx, err := shash.hdrRO.FindElement(image.LoadAddress); err == nil {
-				shash.dylibMap[idx] = image.Name
-			}
+// objcImageBase is added to header info offsets to form image load addresses.
+// FIXME: this is for arm64 and shouldn't be hardcoded
+const objcImageBase = 0x180000000
+
+var headerInfoROSize = binary.Size(header_info_ro{})
+
+// dylibMap maps image load addresses back to their header info index and names.
+func (h *objc_headeropt_ro_t) dylibMap(images cacheImages) map[uint16]string {
+	indexes := make(map[uint64]uint16, len(h.Headers))
+	for idx := range h.Headers {
+		off, err := h.GetMachoHdrOffset(idx)
+		if err != nil {
+			continue // unreachable: idx is in range
+		}
+		if _, ok := indexes[objcImageBase+off]; !ok {
+			indexes[objcImageBase+off] = uint16(idx)
 		}
 	}
+	names := make(map[uint16]string, len(images))
+	for _, image := range images {
+		if idx, ok := indexes[image.LoadAddress]; ok {
+			names[idx] = image.Name
+		}
+	}
+	return names
+}
+
+// getObjcDylibMap attaches the File's dylib map to shash; every string hash
+// shares the same header info, so the map is built once and only read.
+func (f *File) getObjcDylibMap(shash *StringHash) {
+	if shash.hdrRO == nil {
+		return
+	}
+	f.objcDylibMapOnce.Do(func() { f.objcDylibMap = shash.hdrRO.dylibMap(f.Images) })
+	shash.dylibMap = f.objcDylibMap
 }
 
 func (f *File) dumpOffsets(shash *StringHash, uuid types.UUID) {
@@ -623,28 +651,17 @@ func (h *objc_headeropt_ro_t) GetMachoHdrOffset(index int) (uint64, error) {
 	if h == nil {
 		return 0, fmt.Errorf("objc_headeropt_ro_t is nil")
 	}
-	if index > len(h.Headers) {
+	if index < 0 || index >= len(h.Headers) {
 		return 0, fmt.Errorf("index out of range")
 	}
-	return uint64(int64(h.offset) + 8 + int64(index*binary.Size(header_info_ro{})) + h.Headers[index].MhdrOffset), nil
-}
-func (h *objc_headeropt_ro_t) FindElement(addr uint64) (uint16, error) {
-	if h == nil {
-		return 0, fmt.Errorf("objc_headeropt_ro_t is nil")
-	}
-	for idx, hdr := range h.Headers {
-		calcAddr := uint64(int64(h.offset) + 8 + int64(idx*binary.Size(header_info_ro{})) + hdr.MhdrOffset)
-		if (0x180000000 + calcAddr) == addr { // FIXME: this is for arm64 and shouldn't be hardcoded
-			return uint16(idx), nil
-		}
-	}
-	return 0, fmt.Errorf("failed to find element for address %#x", addr)
+	entry := int64(h.offset) + 8 + int64(index*headerInfoROSize)
+	return uint64(entry + h.Headers[index].MhdrOffset), nil
 }
 func (h *objc_headeropt_ro_t) GetObjcInfoOffset(index int) (uint64, error) {
 	if h == nil {
 		return 0, fmt.Errorf("objc_headeropt_ro_t is nil")
 	}
-	if index > len(h.Headers) {
+	if index < 0 || index >= len(h.Headers) {
 		return 0, fmt.Errorf("index out of range")
 	}
 	return uint64(int64(h.offset) + 8 + int64(unsafe.Offsetof(h.Headers[index].InfoOffset)) + int64(index*binary.Size(header_info_ro{})) + h.Headers[index].InfoOffset), nil
@@ -653,7 +670,7 @@ func (h *objc_headeropt_ro_t) GetDyldInfoOffset(index int) (uint64, error) {
 	if h == nil {
 		return 0, fmt.Errorf("objc_headeropt_ro_t is nil")
 	}
-	if index > len(h.Headers) {
+	if index < 0 || index >= len(h.Headers) {
 		return 0, fmt.Errorf("index out of range")
 	}
 	return uint64(int64(h.offset) + 8 + int64(unsafe.Offsetof(h.Headers[index].DyldInfoOffset)) + int64(index*binary.Size(header_info_ro{})) + h.Headers[index].DyldInfoOffset), nil
@@ -1187,7 +1204,7 @@ func (f *File) ImpCachesForImage(imageNames ...string) error {
 		}
 
 		optOffsets := make([]uint64, sec.Size/uint64(binary.Size(uint64(0))))
-		if err := binary.Read(bytes.NewReader(dat), f.ByteOrder, &optOffsets); err != nil {
+		if err := binary.Read(bytes.NewReader(dat), f.ByteOrder, optOffsets); err != nil {
 			return err
 		}
 
@@ -1517,7 +1534,7 @@ func (f *File) GetObjCClassProtocolsAddrs(vmaddr uint64) ([]uint64, error) {
 	}
 
 	protList.Protocols = make([]uint64, protList.Count)
-	if err := binary.Read(sr, f.ByteOrder, &protList.Protocols); err != nil {
+	if err := binary.Read(sr, f.ByteOrder, protList.Protocols); err != nil {
 		return nil, fmt.Errorf("failed to read protocol_list_t prots: %v", err)
 	}
 

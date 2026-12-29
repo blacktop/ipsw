@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"maps"
@@ -164,7 +163,7 @@ func (f *File) GetExportTrieSymbols(i *CacheImage) ([]trie.TrieExport, error) {
 	}
 
 	exportTrie := make([]byte, eTrieSize)
-	if err := binary.Read(sr, f.ByteOrder, &exportTrie); err != nil {
+	if _, err := io.ReadFull(sr, exportTrie); err != nil {
 		return nil, fmt.Errorf("failed to read export trie data: %v", err)
 	}
 
@@ -711,6 +710,20 @@ func (f *File) SaveAddrToSymMap(dest string) (err error) {
 	return of.Close()
 }
 
+// mappedCString copies the NUL-terminated string at off out of an mmap'd cache
+// file. It reports false when r is not mapped or no terminator follows off.
+func mappedCString(r io.ReaderAt, off uint64) (string, bool) {
+	data, ok := mappedBytes(r)
+	if !ok || off >= uint64(len(data)) {
+		return "", false
+	}
+	end := bytes.IndexByte(data[off:], 0)
+	if end < 0 {
+		return "", false
+	}
+	return string(data[off : off+uint64(end)]), true
+}
+
 // GetCString returns a c-string at a given virtual address
 func (f *File) GetCString(strVMAdr uint64) (string, error) {
 
@@ -719,26 +732,15 @@ func (f *File) GetCString(strVMAdr uint64) (string, error) {
 		return "", err
 	}
 
-	sr := io.NewSectionReader(f.r[uuid], 0, 1<<63-1)
-
-	if _, err := sr.Seek(int64(strOffset), io.SeekStart); err != nil {
-		return "", fmt.Errorf("failed to Seek to offset %#x: %v", strOffset, err)
-	}
-
-	s, err := bufio.NewReader(sr).ReadString('\x00')
-	if err != nil {
-		return "", fmt.Errorf("failed to ReadString as offset %#x, %v", strOffset, err)
-	}
-
-	if len(s) > 0 {
-		return strings.Trim(s, "\x00"), nil
-	}
-
-	return "", fmt.Errorf("string not found at offset %#x", strOffset)
+	return f.GetCStringAtOffsetForUUID(uuid, strOffset)
 }
 
 // GetCStringAtOffsetForUUID returns a c-string at a given offset
 func (f *File) GetCStringAtOffsetForUUID(uuid types.UUID, offset uint64) (string, error) {
+	if s, ok := mappedCString(f.r[uuid], offset); ok {
+		return s, nil
+	}
+
 	sr := io.NewSectionReader(f.r[uuid], int64(offset), 1<<63-1)
 
 	s, err := bufio.NewReader(sr).ReadString('\x00')

@@ -864,8 +864,8 @@ func (i *CacheImage) Analyze() error {
 	return nil
 }
 
-// ParseSlideInfo parse the shared_cache slide info corresponding to the MachO
-// SegmentRebases returns the cache rebases that land inside seg's file contents
+// SegmentRebases returns the cache rebases that land inside seg's file contents.
+// Rebase.Symbol is not filled in.
 func (i *CacheImage) SegmentRebases(seg *macho.Segment) ([]Rebase, error) {
 	if seg.Filesz == 0 {
 		return nil, nil
@@ -882,6 +882,16 @@ func (i *CacheImage) SegmentRebases(seg *macho.Segment) ([]Rebase, error) {
 		return nil, fmt.Errorf("segment %s: file size %#x exceeds the %#x bytes left in its mapping",
 			seg.Name, seg.Filesz, mapping.Size-offset)
 	}
+	rebases, err := i.pageRebases(uuid, mapping, offset, seg.Filesz)
+	if err != nil {
+		return nil, err
+	}
+	return i.clipRebases(rebases, seg), nil
+}
+
+// pageRebases returns the rebases of the slide pages that cover size bytes at offset.
+func (i *CacheImage) pageRebases(
+	uuid types.UUID, mapping *CacheMappingWithSlideInfo, offset, size uint64) ([]Rebase, error) {
 	cached, err := i.cache.loadSlideInfo(uuid, mapping, false)
 	if err != nil {
 		return nil, err
@@ -893,30 +903,32 @@ func (i *CacheImage) SegmentRebases(seg *macho.Segment) ([]Rebase, error) {
 	if pageSize == 0 {
 		return nil, fmt.Errorf("mapping %s has zero slide page size", mapping.Name)
 	}
-	start, end := slidePagesForRange(offset, seg.Filesz, pageSize)
-	rebases, err := i.cache.GetRebaseInfoForPages(uuid, mapping, start, end)
-	if err != nil {
-		return nil, err
-	}
-	// slide pages are shared with neighboring segments, so keep only pointers that
-	// lie entirely inside this segment's file contents
+	start, end := slidePagesForRange(offset, size, pageSize)
+	return i.cache.parseSlideInfo(uuid, mapping,
+		slideOptions{startPage: start, endPage: end})
+}
+
+// clipRebases filters rebases in place. Slide pages are shared with neighboring
+// segments, so only pointers lying entirely inside seg's file contents are kept.
+func (i *CacheImage) clipRebases(rebases []Rebase, seg *macho.Segment) []Rebase {
 	pointerSize := uint64(8)
 	if !i.cache.Is64bit() {
 		pointerSize = 4
 	}
 	if seg.Filesz < pointerSize {
-		return nil, nil
+		return nil
 	}
 	lastPointer := seg.Filesz - pointerSize
-	var inSegment []Rebase
-	for _, rebase := range rebases {
-		if rebase.CacheVMAddress >= seg.Addr && rebase.CacheVMAddress-seg.Addr <= lastPointer {
-			inSegment = append(inSegment, rebase)
-		}
+	rebases = slices.DeleteFunc(rebases, func(r Rebase) bool {
+		return r.CacheVMAddress < seg.Addr || r.CacheVMAddress-seg.Addr > lastPointer
+	})
+	if len(rebases) == 0 {
+		return nil
 	}
-	return inSegment, nil
+	return rebases
 }
 
+// ParseSlideInfo parse the shared_cache slide info corresponding to the MachO
 func (i *CacheImage) ParseSlideInfo() error {
 
 	i.sinfo = make(map[uint64]uint64)
@@ -1018,7 +1030,7 @@ func (i *CacheImage) ParseGOT() error {
 					return fmt.Errorf("failed to read GOT section %s: %v", secName, err)
 				}
 				ptrs := make([]uint64, sec.Size/8)
-				if err := binary.Read(bytes.NewReader(dat), binary.LittleEndian, &ptrs); err != nil {
+				if err := binary.Read(bytes.NewReader(dat), binary.LittleEndian, ptrs); err != nil {
 					return fmt.Errorf("failed to read %s.%s got pointers; %v", sec.Seg, sec.Name, err)
 				}
 				for idx, ptr := range ptrs {
@@ -1730,7 +1742,7 @@ func (i *CacheImage) GetExport(symbol string) (*trie.TrieExport, error) {
 	}
 
 	exportTrie := make([]byte, eTrieSize)
-	if err := binary.Read(sr, i.cache.ByteOrder, &exportTrie); err != nil {
+	if _, err := io.ReadFull(sr, exportTrie); err != nil {
 		return nil, fmt.Errorf("failed to read export trie data: %v", err)
 	}
 

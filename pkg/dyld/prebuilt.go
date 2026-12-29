@@ -3,6 +3,7 @@ package dyld
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -227,27 +228,31 @@ func readPrebuiltLoaderSetHeader(sr *io.SectionReader) (prebuiltLoaderSetHeader,
 // position before allocating. Nested payloads may lie beyond the set Length;
 // only the reader used for the actual array read determines their extent.
 func checkPrebuiltArray(sr *io.SectionReader, elementSize, count uint64, field string) error {
+	return checkArrayExtent(sr, elementSize, count, "prebuilt "+field)
+}
+
+// checkArrayExtent reads the last byte of count elements at the reader's
+// current position, so that a bad count fails before anything is allocated.
+func checkArrayExtent(sr *io.SectionReader, elementSize, count uint64, what string) error {
 	if count == 0 {
 		return nil
 	}
 	maxBytes := uint64(^uint(0) >> 1)
 	if elementSize == 0 || count > maxBytes/elementSize {
-		return fmt.Errorf("prebuilt %s byte length overflows: count %d, element size %d", field, count, elementSize)
+		return fmt.Errorf("%s byte length overflows: count %d, element size %d",
+			what, count, elementSize)
 	}
 	length := count * elementSize
 	offset, err := sr.Seek(0, io.SeekCurrent)
 	if err != nil {
-		return fmt.Errorf("prebuilt %s position: %w", field, err)
+		return fmt.Errorf("%s position: %w", what, err)
 	}
 	if offset < 0 || uint64(offset) > uint64(1<<63-1)-(length-1) {
-		return fmt.Errorf("prebuilt %s final offset overflows", field)
+		return fmt.Errorf("%s final offset overflows", what)
 	}
 	var last [1]byte
 	if n, err := sr.ReadAt(last[:], offset+int64(length-1)); n != len(last) {
-		if err == nil {
-			err = io.ErrUnexpectedEOF
-		}
-		return fmt.Errorf("prebuilt %s final byte: %w", field, err)
+		return fmt.Errorf("%s final byte: %w", what, cmp.Or(err, io.ErrUnexpectedEOF))
 	}
 	return nil
 }
@@ -271,7 +276,7 @@ func (f *File) parsePrebuiltLoaderSet(sr *io.SectionReader) (*PrebuiltLoaderSet,
 		return nil, err
 	}
 	loaderOffsets := make([]uint32, pset.LoadersArrayCount)
-	if err := binary.Read(sr, binary.LittleEndian, &loaderOffsets); err != nil {
+	if err := binary.Read(sr, binary.LittleEndian, loaderOffsets); err != nil {
 		return nil, err
 	}
 
@@ -339,14 +344,14 @@ func (f *File) parsePrebuiltLoaderSet(sr *io.SectionReader) (*PrebuiltLoaderSet,
 			return nil, err
 		}
 		o.Tab = make([]byte, uint64(o.objCStringTable.Mask)+1)
-		if err := binary.Read(sr, f.ByteOrder, &o.Tab); err != nil {
+		if _, err := io.ReadFull(sr, o.Tab); err != nil {
 			return nil, fmt.Errorf("failed to read prebuilt objc selector optimization tabs: %v", err)
 		}
 		if err := checkPrebuiltArray(sr, 1, uint64(o.objCStringTable.Capacity), "objc selector Capacity"); err != nil {
 			return nil, err
 		}
 		o.Checkbytes = make([]byte, o.objCStringTable.Capacity)
-		if err := binary.Read(sr, f.ByteOrder, &o.Checkbytes); err != nil {
+		if _, err := io.ReadFull(sr, o.Checkbytes); err != nil {
 			return nil, fmt.Errorf("failed to read prebuilt objc selector optimization checkbytes: %v", err)
 		}
 		sr.Seek(int64(tabAddr)+int64(o.RoundedTabSize+o.RoundedCheckBytesSize), io.SeekStart)
@@ -371,14 +376,14 @@ func (f *File) parsePrebuiltLoaderSet(sr *io.SectionReader) (*PrebuiltLoaderSet,
 			return nil, err
 		}
 		o.Tab = make([]byte, uint64(o.objCStringTable.Mask)+1)
-		if err := binary.Read(sr, f.ByteOrder, &o.Tab); err != nil {
+		if _, err := io.ReadFull(sr, o.Tab); err != nil {
 			return nil, fmt.Errorf("failed to read prebuilt objc class optimization tabs: %v", err)
 		}
 		if err := checkPrebuiltArray(sr, 1, uint64(o.objCStringTable.Capacity), "objc class Capacity"); err != nil {
 			return nil, err
 		}
 		o.Checkbytes = make([]byte, o.objCStringTable.Capacity)
-		if err := binary.Read(sr, f.ByteOrder, &o.Checkbytes); err != nil {
+		if _, err := io.ReadFull(sr, o.Checkbytes); err != nil {
 			return nil, fmt.Errorf("failed to read prebuilt objc class optimization checkbytes: %v", err)
 		}
 		sr.Seek(int64(tabAddr)+int64(o.RoundedTabSize+o.RoundedCheckBytesSize), io.SeekStart)
@@ -421,14 +426,14 @@ func (f *File) parsePrebuiltLoaderSet(sr *io.SectionReader) (*PrebuiltLoaderSet,
 			return nil, err
 		}
 		o.Tab = make([]byte, uint64(o.objCStringTable.Mask)+1)
-		if err := binary.Read(sr, f.ByteOrder, &o.Tab); err != nil {
+		if _, err := io.ReadFull(sr, o.Tab); err != nil {
 			return nil, fmt.Errorf("failed to read prebuilt objc protocol optimization tabs: %v", err)
 		}
 		if err := checkPrebuiltArray(sr, 1, uint64(o.objCStringTable.Capacity), "objc protocol Capacity"); err != nil {
 			return nil, err
 		}
 		o.Checkbytes = make([]byte, o.objCStringTable.Capacity)
-		if err := binary.Read(sr, f.ByteOrder, &o.Checkbytes); err != nil {
+		if _, err := io.ReadFull(sr, o.Checkbytes); err != nil {
 			return nil, fmt.Errorf("failed to read prebuilt objc protocol optimization checkbytes: %v", err)
 		}
 		sr.Seek(int64(tabAddr)+int64(o.RoundedTabSize+o.RoundedCheckBytesSize), io.SeekStart)
@@ -477,7 +482,7 @@ func (f *File) parsePrebuiltLoaderSet(sr *io.SectionReader) (*PrebuiltLoaderSet,
 				return nil, err
 			}
 			hashBuffer := make([]uint64, hashBufferCount)
-			if err := binary.Read(sr, f.ByteOrder, &hashBuffer); err != nil {
+			if err := binary.Read(sr, f.ByteOrder, hashBuffer); err != nil {
 				return nil, fmt.Errorf("failed to read prebuilt swift type conformance hashBuffer: %v", err)
 			}
 			var nodeBufferCount uint64
@@ -506,7 +511,7 @@ func (f *File) parsePrebuiltLoaderSet(sr *io.SectionReader) (*PrebuiltLoaderSet,
 				return nil, err
 			}
 			hashBuffer := make([]uint64, hashBufferCount)
-			if err := binary.Read(sr, f.ByteOrder, &hashBuffer); err != nil {
+			if err := binary.Read(sr, f.ByteOrder, hashBuffer); err != nil {
 				return nil, fmt.Errorf("failed to read prebuilt swift metadata conformance hashBuffer: %v", err)
 			}
 			var nodeBufferCount uint64
@@ -535,7 +540,7 @@ func (f *File) parsePrebuiltLoaderSet(sr *io.SectionReader) (*PrebuiltLoaderSet,
 				return nil, err
 			}
 			hashBuffer := make([]uint64, hashBufferCount)
-			if err := binary.Read(sr, f.ByteOrder, &hashBuffer); err != nil {
+			if err := binary.Read(sr, f.ByteOrder, hashBuffer); err != nil {
 				return nil, fmt.Errorf("failed to read prebuilt swift foreign type  conformance hashBuffer: %v", err)
 			}
 			var nodeBufferCount uint64
@@ -700,7 +705,8 @@ func (f *File) parsePrebuiltLoader(sr *io.SectionReader) (*PrebuiltLoader, error
 			return nil, err
 		}
 		pbl.ObjcCanonicalProtocolFixups = make([]bool, pbl.ObjcFixupInfo.ProtocolListCount)
-		if err := binary.Read(sr, binary.LittleEndian, &pbl.ObjcCanonicalProtocolFixups); err != nil {
+		fixups := pbl.ObjcCanonicalProtocolFixups
+		if err := binary.Read(sr, binary.LittleEndian, fixups); err != nil {
 			return nil, fmt.Errorf("failed to read prebuilt loader objc canonical protocol fixups: %v", err)
 		}
 		sr.Seek(int64(pbl.Header.ObjcBinaryInfoOffset)+int64(pbl.ObjcFixupInfo.SelectorReferencesFixupsOffset), io.SeekStart)

@@ -708,8 +708,10 @@ func TestReadLocalSymbolsConcurrentlyWithLibObjC(t *testing.T) {
 	wg.Wait()
 }
 
-func TestSegmentRebases(t *testing.T) {
-	// one v5 page with two 8-byte pointers at offsets 0x18 and 0x20
+// slideV5Image is a cache with one v5 page holding two 8-byte pointers, at
+// offsets 0x18 and 0x20 of its only mapping.
+func slideV5Image(t *testing.T) (*CacheImage, *CacheMappingWithSlideInfo) {
+	t.Helper()
 	hdr := CacheSlideInfo5{Version: 5, PageSize: 0x1000, PageStartsCount: 2, ValueAdd: 0x180000000}
 	var info bytes.Buffer
 	for _, v := range []any{hdr, []uint16{0x18, DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE}} {
@@ -731,6 +733,11 @@ func TestSegmentRebases(t *testing.T) {
 	f.MappingsWithSlideInfo = map[mtypes.UUID]cacheMappingsWithSlideInfo{f.UUID: {mapping}}
 	f.SlideInfo = hdr
 	img := &CacheImage{Name: "/usr/lib/libSynthetic.dylib", cache: f}
+	return img, mapping
+}
+
+func TestSegmentRebases(t *testing.T) {
+	img, mapping := slideV5Image(t)
 
 	for _, tt := range []struct {
 		name    string
@@ -1083,5 +1090,30 @@ func TestFreeEachFreesImageOnBreak(t *testing.T) {
 	}
 	if held := heldImages(images); held != "bc" {
 		t.Fatalf("images held after a break = %q, want %q", held, "bc")
+	}
+}
+
+func TestSlideRebaseSymbolResolution(t *testing.T) {
+	img, mapping := slideV5Image(t)
+	f := img.cache
+	f.AddressToSymbol.Set(0x180001234, "_authTarget")
+	seg := &macho.Segment{Name: "__DATA", Addr: mapping.Address, Filesz: 0x28}
+
+	unresolved, err := img.SegmentRebases(seg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := f.GetRebaseInfoForPages(f.UUID, mapping, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resolved) != 2 || resolved[0].Symbol != "_authTarget" || resolved[1].Symbol != "" {
+		t.Fatalf("resolved rebases = %+v", resolved)
+	}
+	for i := range resolved {
+		resolved[i].Symbol = ""
+	}
+	if !slices.Equal(unresolved, resolved) {
+		t.Errorf("unresolved rebases = %+v, want %+v", unresolved, resolved)
 	}
 }

@@ -1,6 +1,8 @@
 package dyld
 
 import (
+	"bytes"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -252,5 +254,51 @@ func TestGetPublicSymbolDuringReentrantParse(t *testing.T) {
 
 	if _, err := img.GetPublicSymbol("_missing"); err == nil {
 		t.Fatal("expected missing symbol error")
+	}
+}
+
+func TestCStringReaders(t *testing.T) {
+	long := strings.Repeat("x", 10000)
+	data := []byte("\x00name\x00" + long + "\x00unterminated")
+	path := filepath.Join(t.TempDir(), "cache")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mapped, closer, _, err := openCacheFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closer.Close() })
+
+	readers := map[string]io.ReaderAt{"mapped": mapped, "unmapped": bytes.NewReader(data)}
+	for kind, r := range readers {
+		t.Run(kind, func(t *testing.T) {
+			f := fileReading(data)
+			f.r[f.UUID] = r
+			f.Mappings = map[types.UUID]cacheMappings{f.UUID: {{CacheMappingInfo: CacheMappingInfo{
+				Address: 0x1000, Size: uint64(len(data))}}}}
+			for _, tt := range []struct {
+				off     uint64
+				want    string
+				wantErr bool
+			}{
+				{off: 0, want: ""},
+				{off: 1, want: "name"},
+				{off: 6, want: long},
+				{off: uint64(len(data) - 12), wantErr: true},
+				{off: uint64(len(data)), wantErr: true},
+			} {
+				byAddr, addrErr := f.GetCString(0x1000 + tt.off)
+				byOff, offErr := f.GetCStringAtOffsetForUUID(f.UUID, tt.off)
+				for _, got := range []struct {
+					s   string
+					err error
+				}{{byAddr, addrErr}, {byOff, offErr}} {
+					if got.s != tt.want || (got.err != nil) != tt.wantErr {
+						t.Errorf("offset %d: got %d bytes, err %v", tt.off, len(got.s), got.err)
+					}
+				}
+			}
+		})
 	}
 }

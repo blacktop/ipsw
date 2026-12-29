@@ -128,56 +128,64 @@ func (s *StringHash) Scramble() [256]uint32 {
 }
 
 func (s *StringHash) Read(r io.ReadSeeker) error {
+	if err := s.readHeader(r); err != nil {
+		return err
+	}
+
+	s.Tab = make([]byte, s.Mask()+1)
+	if _, err := io.ReadFull(r, s.Tab); err != nil {
+		return err
+	}
+
+	s.CheckBytes = make([]byte, s.Capacity())
+	if _, err := io.ReadFull(r, s.CheckBytes); err != nil {
+		return err
+	}
+
+	s.Offsets = make([]int32, s.Capacity())
+	if err := binary.Read(r, binary.LittleEndian, s.Offsets); err != nil {
+		return err
+	}
+
+	if s.Type == clsopt {
+		return s.readObjectOffsets(r)
+	}
+	return nil
+}
+
+func (s *StringHash) readHeader(r io.Reader) error {
 	if s.opt.GetVersion() >= 16 {
 		var sh stringHashV16
 		if err := binary.Read(r, binary.LittleEndian, &sh); err != nil {
 			return fmt.Errorf("failed to read %T: %v", sh, err)
 		}
 		s.shash = sh
-	} else {
-		var sh stringHash
-		if err := binary.Read(r, binary.LittleEndian, &sh); err != nil {
-			return fmt.Errorf("failed to read %T: %v", sh, err)
-		}
-		s.shash = sh
+		return nil
 	}
-
-	s.Tab = make([]byte, s.Mask()+1)
-	if err := binary.Read(r, binary.LittleEndian, &s.Tab); err != nil {
-		return err
+	var sh stringHash
+	if err := binary.Read(r, binary.LittleEndian, &sh); err != nil {
+		return fmt.Errorf("failed to read %T: %v", sh, err)
 	}
-
-	s.CheckBytes = make([]byte, s.Capacity())
-	if err := binary.Read(r, binary.LittleEndian, &s.CheckBytes); err != nil {
-		return err
-	}
-
-	s.Offsets = make([]int32, s.Capacity())
-	if err := binary.Read(r, binary.LittleEndian, &s.Offsets); err != nil {
-		return err
-	}
-
-	if s.Type == clsopt {
-		s.ObjectOffsets = make([]ObjectData, s.Capacity())
-		if err := binary.Read(r, binary.LittleEndian, &s.ObjectOffsets); err != nil {
-			if err == io.ErrUnexpectedEOF { // FIXME: gross hack (selectors don't use these fields)
-				s.ObjectOffsets = nil
-				return nil
-			}
-			return err
-		}
-
-		if err := binary.Read(r, binary.LittleEndian, &s.DuplicateCount); err != nil {
-			return err
-		}
-
-		s.DuplicateOffsets = make([]ObjectData, s.DuplicateCount)
-		if err := binary.Read(r, binary.LittleEndian, &s.DuplicateOffsets); err != nil {
-			return err
-		}
-	}
-
+	s.shash = sh
 	return nil
+}
+
+func (s *StringHash) readObjectOffsets(r io.Reader) error {
+	s.ObjectOffsets = make([]ObjectData, s.Capacity())
+	if err := binary.Read(r, binary.LittleEndian, s.ObjectOffsets); err != nil {
+		if err == io.ErrUnexpectedEOF { // FIXME: gross hack (selectors don't use these fields)
+			s.ObjectOffsets = nil
+			return nil
+		}
+		return err
+	}
+
+	if err := binary.Read(r, binary.LittleEndian, &s.DuplicateCount); err != nil {
+		return err
+	}
+
+	s.DuplicateOffsets = make([]ObjectData, s.DuplicateCount)
+	return binary.Read(r, binary.LittleEndian, s.DuplicateOffsets)
 }
 
 func (s StringHash) String() string {

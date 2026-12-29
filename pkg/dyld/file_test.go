@@ -1208,3 +1208,204 @@ func TestParseCacheBackfillsLoadAddressWithoutTextInfo(t *testing.T) {
 		t.Fatalf("images = %+v, want one image with LoadAddress %#x", f.Images, uint64(imageAddr))
 	}
 }
+
+// patchCache lays out tables one after another in a one-file cache mapped at
+// 0x1000 and returns the cache with the address of the next table.
+type patchCache struct {
+	t    *testing.T
+	data []byte
+}
+
+func (c *patchCache) put(v any) uint64 {
+	c.t.Helper()
+	addr := 0x1000 + uint64(len(c.data))
+	data, err := binary.Append(c.data, binary.LittleEndian, v)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.data = data
+	return addr
+}
+
+func (c *patchCache) file(infoAddr uint64, dyld4 bool) *File {
+	f := fileReading(c.data)
+	f.IsDyld4 = dyld4
+	f.Headers = map[mtypes.UUID]CacheHeader{f.UUID: {PatchInfoAddr: infoAddr}}
+	f.Mappings = map[mtypes.UUID]cacheMappings{f.UUID: {{CacheMappingInfo: CacheMappingInfo{
+		Address: 0x1000, Size: uint64(len(c.data))}}}}
+	f.Images = cacheImages{{Name: "a"}, {Name: "b"}}
+	return f
+}
+
+// patchCacheV1 has two images; the first claims count of the two exports.
+func patchCacheV1(t *testing.T, count uint32) *File {
+	t.Helper()
+	c := &patchCache{t: t}
+	info := CachePatchInfoV1{
+		PatchTableArrayAddr: c.put(
+			[]CacheImagePatchesV1{{PatchExportsCount: count}, {}}),
+		PatchTableArrayCount:    2,
+		PatchExportNamesAddr:    c.put([]byte("_one\x00")),
+		PatchExportNamesSize:    5,
+		PatchExportArrayCount:   2,
+		PatchLocationArrayCount: 1,
+	}
+	info.PatchExportArrayAddr = c.put([]CachePatchableExportV1{
+		{CacheOffsetOfImpl: 7, PatchLocationsCount: 1},
+		{ExportNameOffset: 99, PatchLocationsStartIndex: 500},
+	})
+	info.PatchLocationArrayAddr = c.put([]CachePatchableLocationV1{{CacheOffset: 8}})
+	return c.file(c.put(info), false)
+}
+
+func checkPatchExportsV1(t *testing.T, f *File) {
+	t.Helper()
+	got := f.Images[0].PatchableExports
+	if len(got) != 2 || got[0].GetName() != "_one" || got[1].GetName() != "" {
+		t.Fatalf("exports = %+v", got)
+	}
+	locs := got[0].GetPatchLocations().([]CachePatchableLocationV1)
+	if len(locs) != 1 || cap(locs) != 1 {
+		t.Errorf("locations len %d cap %d, want 1", len(locs), cap(locs))
+	}
+	if f.Images[1].PatchableExports != nil {
+		t.Errorf("image without exports = %+v", f.Images[1].PatchableExports)
+	}
+}
+
+func TestParsePatchInfoV1(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		count   uint32
+		wantErr bool
+	}{
+		{name: "valid", count: 2},
+		{name: "count past the table", count: 3, wantErr: true},
+		{name: "count overflows uint32", count: math.MaxUint32, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := patchCacheV1(t, tt.count)
+			err := f.ParsePatchInfo()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ParsePatchInfo() = %v, want error %t", err, tt.wantErr)
+			}
+			if err == nil {
+				checkPatchExportsV1(t, f)
+			}
+		})
+	}
+}
+
+func checkClientExports(t *testing.T, f *File, version uint32) {
+	t.Helper()
+	got := f.Images[0].PatchableExports
+	if len(got) != 2 || got[1].GetName() != "_one" || got[1].GetClientIndex() != 1 {
+		t.Fatalf("exports = %+v", got)
+	}
+	if gots := len(f.Images[0].PatchableGOTs); (gots == 1) != (version > 2) {
+		t.Errorf("v%d has %d GOT exports", version, gots)
+	}
+}
+
+func TestParsePatchInfoClientExports(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		version   uint32
+		locations uint32
+		export    uint32
+		wantErr   bool
+	}{
+		{name: "v2", version: 2, locations: 1},
+		{name: "v3", version: 3, locations: 1},
+		{name: "v4", version: 4, locations: 1},
+		{name: "location count past the table", version: 2, locations: 2, wantErr: true},
+		{name: "export index past the table", version: 4, locations: 1, export: 1, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &patchCache{t: t}
+			info := CachePatchInfoV3{CachePatchInfoV2: CachePatchInfoV2{
+				TableVersion: tt.version, TableArrayCount: 1, ImageExportsArrayCount: 1,
+				ClientsArrayCount: 1, ClientExportsArrayCount: 2, LocationArrayCount: 1,
+				ExportNamesSize: 5,
+			}, GotClientsArrayCount: 1, GotClientExportsArrayCount: 1, GotLocationArrayCount: 1}
+			info.TableArrayAddr = c.put([]CacheImagePatchesV2{{ClientsCount: 1}})
+			info.ImageExportsArrayAddr = c.put([]CacheImageExportV2{{DylibOffsetOfImpl: 7}})
+			info.ClientsArrayAddr = c.put(
+				[]CacheImageClientsV2{{ClientDylibIndex: 1, PatchExportsCount: 2}})
+			export := CachePatchableExportV2{
+				ImageExportIndex: tt.export, PatchLocationsCount: tt.locations}
+			info.ClientExportsArrayAddr = c.put([]CachePatchableExportV2{export, export})
+			info.LocationArrayAddr = c.put(make([]byte, 8))
+			info.ExportNamesAddr = c.put([]byte("_one\x00"))
+			info.GotClientsArrayAddr = c.put([]CacheImageGotClientsV3{{PatchExportsCount: 1}})
+			info.GotClientExportsArrayAddr = c.put(
+				[]CachePatchableExportV3{{PatchLocationsCount: 1}})
+			info.GotLocationArrayAddr = c.put(make([]byte, 24))
+			f := c.file(c.put(info), true)
+
+			err := f.ParsePatchInfo()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("ParsePatchInfo() succeeded")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkClientExports(t, f, tt.version)
+		})
+	}
+}
+
+func TestPatchNames(t *testing.T) {
+	data := []byte("_one\x00_cut")
+	names := newPatchNames(bytes.NewReader(data), 0, uint64(len(data)))
+	for _, tt := range []struct {
+		off     uint32
+		want    string
+		wantErr bool
+	}{
+		{off: 0, want: "_one"},
+		{off: 0, want: "_one"},
+		{off: 4, want: ""},
+		{off: 5, wantErr: true},
+		{off: 100, want: ""},
+	} {
+		got, err := names.nameAt(tt.off)
+		if got != tt.want || (err != nil) != tt.wantErr {
+			t.Errorf("nameAt(%d) = %q, %v", tt.off, got, err)
+		}
+	}
+}
+
+func TestReadPatchTableOversizedCount(t *testing.T) {
+	_, err := readPatchTable[CacheImagePatchesV1](
+		bytes.NewReader(make([]byte, 64)), binary.LittleEndian, 0, math.MaxUint64, "patch table")
+	if err == nil {
+		t.Fatal("readPatchTable accepted a count far past the end of the file")
+	}
+}
+
+func TestSlideExtrasOutOfRange(t *testing.T) {
+	w := &slideWalk{f: &File{ByteOrder: binary.LittleEndian}, mapping: &CacheMappingWithSlideInfo{}}
+	starts := []uint16{DYLD_CACHE_SLIDE_PAGE_ATTR_EXTRA}
+	if err := w.walkV2(CacheSlideInfo2{PageSize: 0x1000}, starts, nil); err == nil {
+		t.Error("walkV2 accepted a page start past the extras table")
+	}
+	starts = []uint16{DYLD_CACHE_SLIDE4_PAGE_USE_EXTRA}
+	if err := w.walkV4(CacheSlideInfo4{PageSize: 0x1000}, starts, nil); err == nil {
+		t.Error("walkV4 accepted a page start past the extras table")
+	}
+}
+
+func TestSlideTocOutOfRange(t *testing.T) {
+	w := &slideWalk{f: &File{ByteOrder: binary.LittleEndian}, mapping: &CacheMappingWithSlideInfo{}}
+	cached := &cachedSlideInfo{
+		entries: make([]CacheSlideInfoEntry, 1),
+		starts:  []uint16{1},
+	}
+	if err := w.walkV1(CacheSlideInfo{EntriesSize: 128}, cached); err == nil {
+		t.Error("walkV1 accepted a toc past the entry table")
+	}
+}
