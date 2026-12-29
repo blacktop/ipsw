@@ -99,6 +99,13 @@ func GetAllEnums(path string) (map[string]*dwf.EnumType, error) {
 	return enums, nil
 }
 
+func fileAt(fs []*dwf.LineFile, idx int64) (string, bool) {
+	if idx < 0 || idx >= int64(len(fs)) || fs[idx] == nil {
+		return "", false
+	}
+	return fs[idx].Name, true
+}
+
 func GetName(path, name string) (nameMap map[string]*dwf.FuncType, err error) {
 	nameMap = make(map[string]*dwf.FuncType)
 
@@ -155,13 +162,13 @@ func GetName(path, name string) (nameMap map[string]*dwf.FuncType, err error) {
 			return nil, fmt.Errorf("failed to get files for entry: %v", err)
 		}
 		if idx, ok := entry.Val(dwf.AttrDeclFile).(int64); ok {
-			if idx < int64(len(fs)) {
-				filename = fs[idx].Name
+			if name, ok := fileAt(fs, idx); ok {
+				filename = name
 			}
 		}
 		if idx, ok := entry.Val(dwf.AttrCallFile).(int64); ok {
-			if idx < int64(len(fs)) {
-				filename = fs[idx].Name
+			if name, ok := fileAt(fs, idx); ok {
+				filename = name
 			}
 		}
 		if line, ok := entry.Val(dwf.AttrDeclLine).(int64); ok {
@@ -244,8 +251,8 @@ func GetType(path, name string, showOffsets bool) (typeMap map[string]string, er
 			return nil, fmt.Errorf("failed to get files for entry: %v", err)
 		}
 		if idx, ok := entry.Val(dwf.AttrDeclFile).(int64); ok {
-			if idx < int64(len(fs)) {
-				filename = fs[idx].Name
+			if name, ok := fileAt(fs, idx); ok {
+				filename = name
 			}
 		}
 		if line, ok := entry.Val(dwf.AttrDeclLine).(int64); ok {
