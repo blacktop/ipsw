@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,6 +20,7 @@ import (
 	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/go-macho/types/objc"
 	"github.com/blacktop/go-plist"
+	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/dyld"
 	"github.com/blacktop/ipsw/pkg/tbd"
 )
@@ -468,193 +470,215 @@ func (o *ObjC) Headers() error {
 		return err
 	}
 
-	writeHeaders := func(m *macho.File) error {
-		var headers []string
-		var pending []*headerInfo
-
-		if !m.HasObjC() {
-			return nil
-		}
-
-		if id := m.DylibID(); id != nil {
-			o.conf.Name = filepath.Base(id.Name)
-		}
-		var buildVersions []string
-		if bvers := m.GetLoadsByName("LC_BUILD_VERSION"); len(bvers) > 0 {
-			for _, bv := range bvers {
-				buildVersions = append(buildVersions, bv.String())
-			}
-		}
-		var sourceVersion string
-		if svers := m.GetLoadsByName("LC_SOURCE_VERSION"); len(svers) > 0 {
-			sourceVersion = svers[0].String()
-		}
-
-		imps, err := o.processForwardDeclarations(m)
-		if err != nil {
+	for _, m := range o.deps {
+		if err := o.writeMachoHeaders(m); err != nil {
 			return err
 		}
+	}
 
-		/* generate ObjC class headers */
-		classes, err := m.GetObjCClasses()
-		if err != nil {
-			if !errors.Is(err, macho.ErrObjcSectionNotFound) {
-				return err
-			}
-		}
-		slices.SortStableFunc(classes, func(a, b objc.Class) int {
-			return cmp.Compare(a.Name, b.Name)
-		})
-		for _, class := range classes {
-			var props []string
-			var setters []string
-			for _, prop := range class.Props {
-				props = append(props, prop.Name)
-				setters = append(setters, "set"+strings.ToUpper(prop.Name[:1])+prop.Name[1:]+":")
-			}
-			slices.Sort(props)
-			slices.Sort(setters)
-			// remove ivars that are properties
-			class.Ivars = slices.DeleteFunc(class.Ivars, func(i objc.Ivar) bool {
-				// return slices.Contains(props, i.Name) || slices.Contains(props, strings.TrimPrefix(i.Name, "_")) TODO: use this instead
-				return slices.Contains(props, strings.TrimPrefix(i.Name, "_"))
-			})
-			// remove methods that are property getter/setter
-			class.InstanceMethods = slices.DeleteFunc(class.InstanceMethods, func(m objc.Method) bool {
-				return slices.Contains(props, m.Name) || slices.Contains(setters, m.Name)
-			})
-			pending = append(pending, &headerInfo{
-				FileName:      filepath.Join(o.conf.Output, o.conf.Name, class.Name+".h"),
-				IpswVersion:   o.conf.IpswVersion,
-				BuildVersions: buildVersions,
-				SourceVersion: sourceVersion,
-				Name:          class.Name,
-				Imports:       imps[class.Name],
-				Object:        o.verboseOrAddrs(&class),
-			})
-		}
+	return o.writeMachoHeaders(o.file)
+}
 
-		/* generate ObjC protocol headers */
-		protos, err := m.GetObjCProtocols()
-		if err != nil {
-			if !errors.Is(err, macho.ErrObjcSectionNotFound) {
-				return err
-			}
-		}
-		slices.SortStableFunc(protos, func(a, b objc.Protocol) int {
-			return cmp.Compare(a.Name, b.Name)
-		})
-		seen := make(map[uint64]bool)
-		for _, proto := range protos {
-			if !slices.Contains(baseFrameworks, o.conf.Name) {
-				if _, found := slices.BinarySearch(o.baseFWs["protocols"], proto.Name); found {
-					continue // skip Foundation protocols
-				}
-			}
-			if _, ok := seen[proto.Ptr]; !ok { // prevent displaying duplicates
-				var props []string
-				var setters []string
-				for _, prop := range proto.InstanceProperties {
-					props = append(props, prop.Name)
-					setters = append(setters, "set"+strings.ToUpper(prop.Name[:1])+prop.Name[1:]+":")
-				}
-				slices.Sort(props)
-				slices.Sort(setters)
-				// remove methods that are property getter/setter
-				proto.InstanceMethods = slices.DeleteFunc(proto.InstanceMethods, func(m objc.Method) bool {
-					return slices.Contains(props, m.Name) || slices.Contains(setters, m.Name)
-				})
-				proto.OptionalInstanceMethods = slices.DeleteFunc(proto.OptionalInstanceMethods, func(m objc.Method) bool {
-					return slices.Contains(props, m.Name) || slices.Contains(setters, m.Name)
-				})
-				pending = append(pending, &headerInfo{
-					FileName:      filepath.Join(o.conf.Output, o.conf.Name, proto.Name+"-Protocol.h"),
-					IpswVersion:   o.conf.IpswVersion,
-					BuildVersions: buildVersions,
-					SourceVersion: sourceVersion,
-					Name:          proto.Name + "_Protocol",
-					Imports:       imps[proto.Name+"-Protocol"],
-					Object:        o.verboseOrAddrs(&proto),
-				})
-				seen[proto.Ptr] = true
-			}
-		}
+// headerMeta is the provenance that every header of one Mach-O carries.
+type headerMeta struct {
+	buildVersions []string
+	sourceVersion string
+}
 
-		/* generate ObjC category headers */
-		cats, err := m.GetObjCCategories()
-		if err != nil {
-			if !errors.Is(err, macho.ErrObjcSectionNotFound) {
-				return err
-			}
-		}
-		slices.SortStableFunc(cats, func(a, b objc.Category) int {
-			return cmp.Compare(a.Name, b.Name)
-		})
-		for _, cat := range cats {
-			fname := filepath.Join(o.conf.Output, o.conf.Name, cat.Name+".h")
-			name := cat.Name
-			if cat.Class != nil && cat.Class.Name != "" {
-				fname = filepath.Join(o.conf.Output, o.conf.Name, cat.Class.Name+"+"+cat.Name+".h")
-				name = cat.Class.Name + "_" + cat.Name
-			}
-			pending = append(pending, &headerInfo{
-				FileName:      fname,
-				IpswVersion:   o.conf.IpswVersion,
-				BuildVersions: buildVersions,
-				SourceVersion: sourceVersion,
-				Name:          name,
-				Imports:       imps[cat.Name],
-				Object:        o.verboseOrAddrs(&cat),
-			})
-		}
+func machoHeaderMeta(m *macho.File) headerMeta {
+	var meta headerMeta
+	for _, bv := range m.GetLoadsByName("LC_BUILD_VERSION") {
+		meta.buildVersions = append(meta.buildVersions, bv.String())
+	}
+	if svers := m.GetLoadsByName("LC_SOURCE_VERSION"); len(svers) > 0 {
+		meta.sourceVersion = svers[0].String()
+	}
+	return meta
+}
 
-		uniqueHeaders(pending)
-		for _, hdr := range pending {
-			if err := writeHeader(hdr); err != nil {
-				return err
-			}
-			headers = append(headers, filepath.Base(hdr.FileName))
-		}
+// headerFileSanitizer replaces the bytes that would turn a name into a path.
+var headerFileSanitizer = strings.NewReplacer("/", "_", `\`, "_", "\x00", "_")
 
-		/* generate umbrella header */
-		if len(headers) > 0 {
-			var umbrella string
-			if slices.Contains(headers, o.conf.Name+".h") {
-				umbrella = o.conf.Name + "-Umbrella"
-			} else {
-				umbrella = o.conf.Name
-			}
+// newHeader describes the header file named file in the output folder of this Mach-O.
+// file is built from names in the Mach-O, which is not trusted.
+func (o *ObjC) newHeader(meta headerMeta, file, name, object string) *headerInfo {
+	return &headerInfo{
+		FileName: filepath.Join(o.conf.Output, o.conf.Name,
+			headerFileSanitizer.Replace(file)),
+		IpswVersion:   o.conf.IpswVersion,
+		BuildVersions: meta.buildVersions,
+		SourceVersion: meta.sourceVersion,
+		Name:          name,
+		Object:        object,
+	}
+}
 
-			for i, header := range headers {
-				headers[i] = "#import \"" + header + "\""
-			}
-
-			fname := filepath.Join(o.conf.Output, o.conf.Name, umbrella+".h")
-			if err := writeHeader(&headerInfo{
-				FileName:      fname,
-				IpswVersion:   o.conf.IpswVersion,
-				BuildVersions: buildVersions,
-				SourceVersion: sourceVersion,
-				IsUmbrella:    true,
-				Name:          strings.ReplaceAll(umbrella, "-", "_"),
-				Object:        strings.Join(headers, "\n") + "\n",
-			}); err != nil {
-				return err
-			}
-		}
-
+func (o *ObjC) writeMachoHeaders(m *macho.File) error {
+	if !m.HasObjC() {
 		return nil
 	}
 
-	if len(o.deps) > 0 {
-		for _, m := range o.deps {
-			if err := writeHeaders(m); err != nil {
-				return err
-			}
+	if id := m.DylibID(); id != nil {
+		o.useDylibName(id.Name)
+	}
+	meta := machoHeaderMeta(m)
+
+	imps, protos, err := o.processForwardDeclarations(m)
+	if err != nil {
+		return err
+	}
+	classes, err := o.classHeaders(m, imps, meta)
+	if err != nil {
+		return err
+	}
+	cats, err := o.categoryHeaders(m, imps, meta)
+	if err != nil {
+		return err
+	}
+	pending := slices.Concat(classes, o.protocolHeaders(protos, imps, meta), cats)
+	return o.writeHeaderSet(pending, meta)
+}
+
+// useDylibName names the output folder after the dylib with install name id. It keeps the
+// current name if the last element of id is not a folder name, such as "..".
+func (o *ObjC) useDylibName(id string) {
+	base := filepath.Base(id)
+	if err := utils.ValidatePathComponent(base); err != nil {
+		log.Warnf("dylib ID %q does not name a folder, writing headers to %q: %v",
+			id, o.conf.Name, err)
+		return
+	}
+	o.conf.Name = base
+}
+
+// propAccessors returns the sorted names and setter selectors of props.
+func propAccessors(props []objc.Property) (names, setters []string) {
+	for _, prop := range props {
+		names = append(names, prop.Name)
+		if prop.Name != "" {
+			setters = append(setters, "set"+strings.ToUpper(prop.Name[:1])+prop.Name[1:]+":")
 		}
 	}
+	slices.Sort(names)
+	slices.Sort(setters)
+	return names, setters
+}
 
-	return writeHeaders(o.file)
+// dropAccessors removes the methods that are property getters or setters.
+func dropAccessors(methods []objc.Method, props, setters []string) []objc.Method {
+	return slices.DeleteFunc(methods, func(m objc.Method) bool {
+		return slices.Contains(props, m.Name) || slices.Contains(setters, m.Name)
+	})
+}
+
+func (o *ObjC) classHeaders(
+	m *macho.File, imps map[string]Imports, meta headerMeta,
+) ([]*headerInfo, error) {
+	classes, err := sortedObjCClasses(m)
+	if err != nil {
+		return nil, err
+	}
+	var headers []*headerInfo
+	for _, class := range classes {
+		props, setters := propAccessors(class.Props)
+		// remove ivars that are properties
+		class.Ivars = slices.DeleteFunc(class.Ivars, func(i objc.Ivar) bool {
+			return slices.Contains(props, strings.TrimPrefix(i.Name, "_"))
+		})
+		class.InstanceMethods = dropAccessors(class.InstanceMethods, props, setters)
+		hdr := o.newHeader(meta, class.Name+".h", class.Name, o.verboseOrAddrs(&class))
+		hdr.Imports = imps[class.Name]
+		headers = append(headers, hdr)
+	}
+	return headers, nil
+}
+
+// protocolHeaders takes the protocols that processForwardDeclarations returned.
+func (o *ObjC) protocolHeaders(
+	protos []objc.Protocol, imps map[string]Imports, meta headerMeta,
+) []*headerInfo {
+	var headers []*headerInfo
+	seen := make(map[uint64]bool)
+	for _, proto := range protos {
+		if o.isFoundationProtocol(proto.Name) {
+			continue // skip Foundation protocols
+		}
+		if _, ok := seen[proto.Ptr]; ok { // prevent displaying duplicates
+			continue
+		}
+		props, setters := propAccessors(proto.InstanceProperties)
+		proto.InstanceMethods = dropAccessors(proto.InstanceMethods, props, setters)
+		proto.OptionalInstanceMethods = dropAccessors(
+			proto.OptionalInstanceMethods, props, setters)
+		hdr := o.newHeader(meta,
+			proto.Name+"-Protocol.h", proto.Name+"_Protocol", o.verboseOrAddrs(&proto))
+		hdr.Imports = imps[proto.Name+"-Protocol"]
+		headers = append(headers, hdr)
+		seen[proto.Ptr] = true
+	}
+	return headers
+}
+
+func (o *ObjC) isFoundationProtocol(name string) bool {
+	if slices.Contains(baseFrameworks, o.conf.Name) {
+		return false
+	}
+	_, found := slices.BinarySearch(o.baseFWs["protocols"], name)
+	return found
+}
+
+func (o *ObjC) categoryHeaders(
+	m *macho.File, imps map[string]Imports, meta headerMeta,
+) ([]*headerInfo, error) {
+	cats, err := m.GetObjCCategories()
+	if err != nil && !errors.Is(err, macho.ErrObjcSectionNotFound) {
+		return nil, err
+	}
+	slices.SortStableFunc(cats, func(a, b objc.Category) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	var headers []*headerInfo
+	for _, cat := range cats {
+		file, name := cat.Name+".h", cat.Name
+		if cat.Class != nil && cat.Class.Name != "" {
+			file = cat.Class.Name + "+" + cat.Name + ".h"
+			name = cat.Class.Name + "_" + cat.Name
+		}
+		hdr := o.newHeader(meta, file, name, o.verboseOrAddrs(&cat))
+		hdr.Imports = imps[cat.Name]
+		headers = append(headers, hdr)
+	}
+	return headers, nil
+}
+
+// writeHeaderSet writes the headers of one Mach-O and the umbrella header that imports them.
+func (o *ObjC) writeHeaderSet(pending []*headerInfo, meta headerMeta) error {
+	var headers []string
+	uniqueHeaders(pending)
+	for _, hdr := range pending {
+		if err := writeHeader(hdr); err != nil {
+			return err
+		}
+		headers = append(headers, filepath.Base(hdr.FileName))
+	}
+
+	/* generate umbrella header */
+	if len(headers) == 0 {
+		return nil
+	}
+	umbrella := o.conf.Name
+	if slices.Contains(headers, o.conf.Name+".h") {
+		umbrella = o.conf.Name + "-Umbrella"
+	}
+
+	for i, header := range headers {
+		headers[i] = "#import \"" + header + "\""
+	}
+
+	hdr := o.newHeader(meta, umbrella+".h",
+		strings.ReplaceAll(umbrella, "-", "_"), strings.Join(headers, "\n")+"\n")
+	hdr.IsUmbrella = true
+	return writeHeader(hdr)
 }
 
 type XCFrameworkAvailableLibrary struct {
@@ -920,8 +944,8 @@ func writeHeader(hdr *headerInfo) error {
 		if !errors.Is(err, syscall.ENAMETOOLONG) {
 			return fmt.Errorf("failed to write header %s: %w", hdr.FileName, err)
 		}
-		base := filepath.Base(strings.TrimSuffix(hdr.FileName, filepath.Ext(hdr.FileName)))
-		hdr.FileName = filepath.Join(filepath.Dir(hdr.FileName), base[:50]+".h")
+		stem := strings.TrimSuffix(filepath.Base(hdr.FileName), filepath.Ext(hdr.FileName))
+		hdr.FileName = filepath.Join(filepath.Dir(hdr.FileName), shortHeaderName(stem))
 		log.Warnf("Filename too long; truncating to '%s'", hdr.FileName)
 		if err := os.WriteFile(hdr.FileName, []byte(out.String()), 0644); err != nil {
 			return fmt.Errorf("failed to write header %s: %w", hdr.FileName, err)
@@ -931,144 +955,213 @@ func writeHeader(hdr *headerInfo) error {
 	return nil
 }
 
-func (o *ObjC) processForwardDeclarations(m *macho.File) (map[string]Imports, error) {
-	var classNames []string
-	var protoNames []string
+// shortHeaderName is the file name of a header whose own name is too long for the file
+// system. The hash of the full name keeps two long names with one prefix apart.
+func shortHeaderName(stem string) string {
+	sum := fnv.New32a()
+	_, _ = sum.Write([]byte(stem))
+	prefix := strings.ToValidUTF8(stem[:min(len(stem), 50)], "")
+	return fmt.Sprintf("%s-%08x.h", prefix, sum.Sum32())
+}
 
-	imps := make(map[string]Imports)
+// objcNames are the classes and protocols that the Mach-O being dumped declares.
+type objcNames struct {
+	classes map[string]struct{}
+	protos  map[string]struct{}
+}
 
+func newObjCNames(classes []objc.Class, protos []objc.Protocol) objcNames {
+	names := objcNames{
+		classes: make(map[string]struct{}, len(classes)),
+		protos:  make(map[string]struct{}, len(protos)),
+	}
+	for _, class := range classes {
+		names.classes[class.Name] = struct{}{}
+	}
+	for _, proto := range protos {
+		names.protos[proto.Name] = struct{}{}
+	}
+	return names
+}
+
+// declOwner is the class or protocol whose header the imports are for.
+type declOwner struct {
+	class string
+	proto string
+}
+
+func (d declOwner) name() string { return cmp.Or(d.class, d.proto) }
+
+func sortedObjCClasses(m *macho.File) ([]objc.Class, error) {
 	classes, err := m.GetObjCClasses()
-	if err != nil {
-		if !errors.Is(err, macho.ErrObjcSectionNotFound) {
-			return nil, err
-		}
+	if err != nil && !errors.Is(err, macho.ErrObjcSectionNotFound) {
+		return nil, err
 	}
 	slices.SortStableFunc(classes, func(a, b objc.Class) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
-	for _, class := range classes {
-		classNames = append(classNames, class.Name)
-	}
+	return classes, nil
+}
 
+func sortedObjCProtocols(m *macho.File) ([]objc.Protocol, error) {
 	protos, err := m.GetObjCProtocols()
-	if err != nil {
-		if !errors.Is(err, macho.ErrObjcSectionNotFound) {
-			return nil, err
-		}
+	if err != nil && !errors.Is(err, macho.ErrObjcSectionNotFound) {
+		return nil, err
 	}
 	slices.SortStableFunc(protos, func(a, b objc.Protocol) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
-	for _, proto := range protos {
-		protoNames = append(protoNames, proto.Name)
+	return protos, nil
+}
+
+// processForwardDeclarations returns the imports of each header of m, and the protocols
+// it parsed to find them, sorted by name.
+func (o *ObjC) processForwardDeclarations(
+	m *macho.File,
+) (map[string]Imports, []objc.Protocol, error) {
+	classes, err := sortedObjCClasses(m)
+	if err != nil {
+		return nil, nil, err
 	}
+	protos, err := sortedObjCProtocols(m)
+	if err != nil {
+		return nil, nil, err
+	}
+	imps, err := o.forwardDeclarations(classes, protos)
+	if err != nil {
+		return nil, nil, err
+	}
+	return imps, protos, nil
+}
+
+func (o *ObjC) forwardDeclarations(
+	classes []objc.Class, protos []objc.Protocol,
+) (map[string]Imports, error) {
+	names := newObjCNames(classes, protos)
+	imps := make(map[string]Imports)
 
 	for _, class := range classes {
-		var imp Imports
-		if superClass := class.SuperClass; superClass != "" {
-			if slices.Contains(classNames, superClass) {
-				imp.Locals = append(imp.Locals, superClass+".h")
-			} else {
-				imp.Classes = append(imp.Classes, superClass)
-			}
+		imp, err := o.classImports(&class, names)
+		if err != nil {
+			return nil, err
 		}
-		for _, prot := range class.Protocols {
-			if slices.Contains(protoNames, prot.Name) {
-				imp.Locals = append(imp.Locals, prot.Name+"-Protocol.h")
-			} else {
-				imp.Protos = append(imp.Protos, prot.Name)
-			}
-		}
-		for _, ivar := range class.Ivars {
-			typ, _ := strings.CutSuffix(ivar.Verbose(), ivar.Name+";")
-			if err := o.fillImportsForType(typ, class.Name, "", classNames, protoNames, &imp); err != nil {
-				return nil, err
-			}
-		}
-		for _, prop := range class.Props {
-			typ := prop.Type()
-			if err := o.fillImportsForType(typ, class.Name, "", classNames, protoNames, &imp); err != nil {
-				return nil, err
-			}
-		}
-		for _, method := range class.InstanceMethods {
-			if method.Types == "" {
-				log.Warnf("Instance method %s in %s has empty type encoding (TypesVMAddr=%#x)", method.Name, class.Name, method.TypesVMAddr)
-				continue
-			}
-			if err := o.fillImportsForMethod(method, class.Name, "", classNames, protoNames, &imp); err != nil {
-				return nil, err
-			}
-		}
-		for _, method := range class.ClassMethods {
-			if method.Types == "" {
-				log.Warnf("Class method %s in %s has empty type encoding (TypesVMAddr=%#x)", method.Name, class.Name, method.TypesVMAddr)
-				continue
-			}
-			if err := o.fillImportsForMethod(method, class.Name, "", classNames, protoNames, &imp); err != nil {
-				return nil, err
-			}
-		}
-		imp.uniq(o.baseFWs)
 		imps[class.Name] = imp
 	}
 
 	for _, proto := range protos {
-		var imp Imports
-		for _, prot := range proto.Prots {
-			if slices.Contains(protoNames, prot.Name) {
-				imp.Locals = append(imp.Locals, prot.Name+"-Protocol.h")
-			} else {
-				imp.Protos = append(imp.Protos, prot.Name)
-			}
+		imp, err := o.protocolImports(&proto, names)
+		if err != nil {
+			return nil, err
 		}
-		for _, prop := range proto.InstanceProperties {
-			typ := prop.Type()
-			if err := o.fillImportsForType(typ, "", proto.Name, classNames, protoNames, &imp); err != nil {
-				return nil, err
-			}
-		}
-		for _, method := range proto.InstanceMethods {
-			if method.Types == "" {
-				log.Warnf("Protocol instance method %s in %s has empty type encoding (TypesVMAddr=%#x)", method.Name, proto.Name, method.TypesVMAddr)
-				continue
-			}
-			if err := o.fillImportsForMethod(method, "", proto.Name, classNames, protoNames, &imp); err != nil {
-				return nil, err
-			}
-		}
-		for _, method := range proto.ClassMethods {
-			if method.Types == "" {
-				log.Warnf("Protocol class method %s in %s has empty type encoding (TypesVMAddr=%#x)", method.Name, proto.Name, method.TypesVMAddr)
-				continue
-			}
-			if err := o.fillImportsForMethod(method, "", proto.Name, classNames, protoNames, &imp); err != nil {
-				return nil, err
-			}
-		}
-		for _, method := range proto.OptionalInstanceMethods {
-			if method.Types == "" {
-				log.Warnf("Protocol optional instance method %s in %s has empty type encoding (TypesVMAddr=%#x)", method.Name, proto.Name, method.TypesVMAddr)
-				continue
-			}
-			if err := o.fillImportsForMethod(method, "", proto.Name, classNames, protoNames, &imp); err != nil {
-				return nil, err
-			}
-		}
-		for _, method := range proto.OptionalClassMethods {
-			if method.Types == "" {
-				log.Warnf("Protocol optional class method %s in %s has empty type encoding (TypesVMAddr=%#x)", method.Name, proto.Name, method.TypesVMAddr)
-				continue
-			}
-			if err := o.fillImportsForMethod(method, "", proto.Name, classNames, protoNames, &imp); err != nil {
-				return nil, err
-			}
-		}
-		imp.uniq(o.baseFWs)
 		imps[proto.Name+"-Protocol"] = imp
 	}
 
 	return imps, nil
+}
+
+// addProtocolImports imports local protocols and forward declares the others.
+func addProtocolImports(prots []objc.Protocol, names objcNames, imp *Imports) {
+	for _, prot := range prots {
+		if _, ok := names.protos[prot.Name]; ok {
+			imp.Locals = append(imp.Locals, prot.Name+"-Protocol.h")
+		} else {
+			imp.Protos = append(imp.Protos, prot.Name)
+		}
+	}
+}
+
+func (o *ObjC) classImports(class *objc.Class, names objcNames) (Imports, error) {
+	var imp Imports
+	if superClass := class.SuperClass; superClass != "" {
+		if _, ok := names.classes[superClass]; ok {
+			imp.Locals = append(imp.Locals, superClass+".h")
+		} else {
+			imp.Classes = append(imp.Classes, superClass)
+		}
+	}
+	addProtocolImports(class.Protocols, names, &imp)
+
+	var types []string
+	for _, ivar := range class.Ivars {
+		typ, _ := strings.CutSuffix(ivar.Verbose(), ivar.Name+";")
+		types = append(types, typ)
+	}
+	for _, prop := range class.Props {
+		types = append(types, prop.Type())
+	}
+	owner := declOwner{class: class.Name}
+	if err := o.addTypeImports(types, owner, names, &imp); err != nil {
+		return imp, err
+	}
+	err := o.addMethodGroups([]methodGroup{
+		{"Instance method", class.InstanceMethods},
+		{"Class method", class.ClassMethods},
+	}, owner, names, &imp)
+	if err != nil {
+		return imp, err
+	}
+	imp.uniq(o.baseFWs)
+	return imp, nil
+}
+
+func (o *ObjC) protocolImports(proto *objc.Protocol, names objcNames) (Imports, error) {
+	var imp Imports
+	addProtocolImports(proto.Prots, names, &imp)
+
+	var types []string
+	for _, prop := range proto.InstanceProperties {
+		types = append(types, prop.Type())
+	}
+	owner := declOwner{proto: proto.Name}
+	if err := o.addTypeImports(types, owner, names, &imp); err != nil {
+		return imp, err
+	}
+	err := o.addMethodGroups([]methodGroup{
+		{"Protocol instance method", proto.InstanceMethods},
+		{"Protocol class method", proto.ClassMethods},
+		{"Protocol optional instance method", proto.OptionalInstanceMethods},
+		{"Protocol optional class method", proto.OptionalClassMethods},
+	}, owner, names, &imp)
+	if err != nil {
+		return imp, err
+	}
+	imp.uniq(o.baseFWs)
+	return imp, nil
+}
+
+func (o *ObjC) addTypeImports(
+	types []string, owner declOwner, names objcNames, imp *Imports,
+) error {
+	for _, typ := range types {
+		if err := o.fillImportsForType(typ, owner, names, imp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// methodGroup is one of a declaration's method lists and what warnings call its methods.
+type methodGroup struct {
+	kind    string
+	methods []objc.Method
+}
+
+func (o *ObjC) addMethodGroups(
+	groups []methodGroup, owner declOwner, names objcNames, imp *Imports,
+) error {
+	for _, group := range groups {
+		for _, method := range group.methods {
+			if method.Types == "" {
+				log.Warnf("%s %s in %s has empty type encoding (TypesVMAddr=%#x)",
+					group.kind, method.Name, owner.name(), method.TypesVMAddr)
+				continue
+			}
+			if err := o.fillImportsForMethod(method, owner, names, imp); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (o *ObjC) scanBaseFrameworks() error {
@@ -1122,7 +1215,9 @@ func (o *ObjC) scanBaseFrameworks() error {
 // so entry 0 is the return type and entries 1 and 2 are the implicit self/_cmd
 // (which never need imports); the real arguments run from entry 3 through
 // NumberOfArguments() inclusive.
-func (o *ObjC) fillImportsForMethod(method objc.Method, className string, protoName string, classNames []string, protoNames []string, imp *Imports) error {
+func (o *ObjC) fillImportsForMethod(
+	method objc.Method, owner declOwner, names objcNames, imp *Imports,
+) error {
 	for i := 0; i <= method.NumberOfArguments(); i++ {
 		typ := method.ArgumentType(i)
 		// On a malformed/truncated encoding NumberOfArguments() (which counts via
@@ -1132,7 +1227,7 @@ func (o *ObjC) fillImportsForMethod(method objc.Method, className string, protoN
 		if typ == "<error>" {
 			break
 		}
-		if err := o.fillImportsForType(typ, className, protoName, classNames, protoNames, imp); err != nil {
+		if err := o.fillImportsForType(typ, owner, names, imp); err != nil {
 			return err
 		}
 		if i == 0 {
@@ -1142,90 +1237,85 @@ func (o *ObjC) fillImportsForMethod(method objc.Method, className string, protoN
 	return nil
 }
 
-func (o *ObjC) fillImportsForType(typ string, className string, protoName string, classNames []string, protoNames []string, imp *Imports) error {
+func (o *ObjC) fillImportsForType(
+	typ string, owner declOwner, names objcNames, imp *Imports,
+) error {
 	typ = strings.Trim(typ, ` *`)
 	if typ == "" {
 		return nil
 	}
-
 	// Check for outermost braces first
 	if hasOutermostDelimiters(typ, "{", "}") {
-		lTyp, mTyps, _, err := o.contextualSplit(typ, "{", ";", "}")
-		if err != nil {
-			return err
-		}
-
-		if err := o.fillImportsForType(lTyp, className, protoName, classNames, protoNames, imp); err != nil {
-			return err
-		}
-
-		for _, mTyp := range mTyps {
-			mTyp = strings.ReplaceAll(mTyp, `&`, ``)
-			if err := o.fillImportsForType(mTyp, className, protoName, classNames, protoNames, imp); err != nil {
-				return err
-			}
-		}
-
-		return nil
+		return o.fillImportsForAggregate(typ, owner, names, imp)
 	}
-
 	// Check for outermost angle brackets
 	if hasOutermostDelimiters(typ, "<", ">") {
-		lTyp, mTyps, _, err := o.contextualSplit(typ, "<", ",", ">")
-		if err != nil {
-			return err
-		}
-
-		if err := o.fillImportsForType(lTyp, className, protoName, classNames, protoNames, imp); err != nil {
-			return err
-		}
-
-		if strings.HasPrefix(lTyp, "struct ") || strings.Contains(lTyp, "::") {
-			// C++ Template
-
-			for _, mTyp := range mTyps {
-				if err := o.fillImportsForType(mTyp, className, protoName, classNames, protoNames, imp); err != nil {
-					return err
-				}
-			}
-		} else {
-			// Objective-C Qualifier
-
-			for _, mTyp := range mTyps {
-				mTyp := strings.Trim(mTyp, ` *`)
-				if mTyp == "" {
-					continue
-				}
-
-				if !slices.Contains(protoNames, mTyp) {
-					imp.Protos = append(imp.Protos, mTyp)
-					continue
-				}
-
-				if mTyp != protoName {
-					imp.Locals = append(imp.Locals, mTyp+"-Protocol.h")
-				}
-			}
-		}
-
-		return nil
+		return o.fillImportsForAngled(typ, owner, names, imp)
 	}
+	o.addClassImport(typ, owner, names, imp)
+	return nil
+}
 
+func (o *ObjC) fillImportsForAggregate(
+	typ string, owner declOwner, names objcNames, imp *Imports,
+) error {
+	lTyp, mTyps, _, err := o.contextualSplit(typ, "{", ";", "}")
+	if err != nil {
+		return err
+	}
+	for idx, mTyp := range mTyps {
+		mTyps[idx] = strings.ReplaceAll(mTyp, `&`, ``)
+	}
+	return o.addTypeImports(append([]string{lTyp}, mTyps...), owner, names, imp)
+}
+
+func (o *ObjC) fillImportsForAngled(
+	typ string, owner declOwner, names objcNames, imp *Imports,
+) error {
+	lTyp, mTyps, _, err := o.contextualSplit(typ, "<", ",", ">")
+	if err != nil {
+		return err
+	}
+	if err := o.addTypeImports([]string{lTyp}, owner, names, imp); err != nil {
+		return err
+	}
+	if strings.HasPrefix(lTyp, "struct ") || strings.Contains(lTyp, "::") {
+		// C++ Template
+		return o.addTypeImports(mTyps, owner, names, imp)
+	}
+	addQualifierImports(mTyps, owner, names, imp)
+	return nil
+}
+
+// addQualifierImports adds the imports of an Objective-C protocol qualifier list.
+func addQualifierImports(mTyps []string, owner declOwner, names objcNames, imp *Imports) {
+	for _, mTyp := range mTyps {
+		mTyp := strings.Trim(mTyp, ` *`)
+		if mTyp == "" {
+			continue
+		}
+		if _, ok := names.protos[mTyp]; !ok {
+			imp.Protos = append(imp.Protos, mTyp)
+			continue
+		}
+		if mTyp != owner.proto {
+			imp.Locals = append(imp.Locals, mTyp+"-Protocol.h")
+		}
+	}
+}
+
+func (o *ObjC) addClassImport(typ string, owner declOwner, names objcNames, imp *Imports) {
 	typ = o.nonBuiltInType(typ)
 	if typ == "" {
-		return nil
+		return
 	}
-
-	if !slices.Contains(classNames, typ) {
+	if _, ok := names.classes[typ]; !ok {
 		imp.Classes = append(imp.Classes, typ)
-		return nil
+		return
 	}
-
-	if typ != className {
+	if typ != owner.class {
 		imp.Locals = append(imp.Locals, typ+".h")
 	}
-
-	return nil
 }
 
 func (o *ObjC) nonBuiltInType(typ string) string {

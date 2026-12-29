@@ -161,10 +161,10 @@ func TestFixupSectionFinder(t *testing.T) {
 		m, addresses := fixupFilesetFixture(t, 2)
 		entries := m.FileSets()
 		entries[0].EntryID, entries[1].EntryID = "com.example.TAIL", "tail"
-		// The library's case-insensitive suffix selection resolves both IDs to
-		// the first image. Keep that behavior even when caching parsed images.
-		if got := newFixupSectionFinder(m)(addresses[1]); got != nil {
-			t.Fatalf("unexpected section from the second image: %v", got)
+		// An exact ID wins over an earlier entry that only ends with it.
+		got := newFixupSectionFinder(m)(addresses[1])
+		if got == nil || got.Name != "tail.__data" {
+			t.Fatalf("exact ID must select the second image: %v", got)
 		}
 	})
 
@@ -182,6 +182,27 @@ func TestFixupSectionFinder(t *testing.T) {
 			t.Fatalf("failed image was not retried: %v", got)
 		}
 	})
+}
+
+func TestFixupSectionFinderSharedSuffix(t *testing.T) {
+	m, addresses := fixupFilesetFixture(t, 2)
+	entries := m.FileSets()
+	entries[0].EntryID, entries[1].EntryID = "com.example.TAIL", "other.TAIL"
+	find := newFixupSectionFinder(m)
+	for i, entry := range entries {
+		got := find(addresses[i])
+		if got == nil || got.Name != entry.EntryID+".__data" {
+			t.Fatalf("entry %s resolved to %v", entry.EntryID, got)
+		}
+	}
+	// A name that is only a suffix selects the first entry that has it.
+	image, err := m.GetFileSetFileByName("tail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if image.FindSectionForVMAddr(addresses[0]) == nil {
+		t.Fatal("suffix-only name did not select the first image")
+	}
 }
 
 func BenchmarkFixupSectionLookup(b *testing.B) {

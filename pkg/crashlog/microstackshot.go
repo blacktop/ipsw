@@ -3,6 +3,7 @@ package crashlog
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -179,13 +180,38 @@ func parseFrame(line string) (MicrostackFrame, bool) {
 // open dyld_shared_cache. Frames whose image is not in the cache (the main
 // executable, loose dylibs) are left as image+offset. Mirrors the 109 path.
 func (ms *Microstackshot) Symbolicate(f *dyld.File) {
+	seeded := make(map[*dyld.CacheImage]struct{})
+	ms.symbolicateFrames(func(image string, offset uint64) (string, bool) {
+		return resolveMicrostackFrame(f, image, offset, seeded)
+	})
+}
+
+// microstackKey identifies a frame's code location within one report.
+type microstackKey struct {
+	image  string
+	offset uint64
+}
+
+// symbolicateFrames resolves each distinct location once, remembering misses too.
+func (ms *Microstackshot) symbolicateFrames(resolve func(string, uint64) (string, bool)) {
+	type result struct {
+		sym string
+		ok  bool
+	}
+	cache := make(map[microstackKey]result)
 	for idx := range ms.HeaviestStack {
 		fr := &ms.HeaviestStack[idx]
 		if fr.Symbol != "???" && fr.Symbol != "" {
 			continue
 		}
-		if sym, ok := resolveMicrostackFrame(f, fr.Image, fr.Offset); ok {
-			fr.Symbol = sym
+		key := microstackKey{fr.Image, fr.Offset}
+		res, cached := cache[key]
+		if !cached {
+			res.sym, res.ok = resolve(fr.Image, fr.Offset)
+			cache[key] = res
+		}
+		if res.ok {
+			fr.Symbol = res.sym
 		}
 	}
 }
@@ -193,7 +219,9 @@ func (ms *Microstackshot) Symbolicate(f *dyld.File) {
 // resolveMicrostackFrame maps (image, offset-into-image) to a symbol in the DSC.
 // The microstackshot offset is image-load-address-relative, so the unslid vmaddr
 // is image.LoadAddress + offset (empirically verified against a real cache).
-func resolveMicrostackFrame(f *dyld.File, imageName string, offset uint64) (string, bool) {
+func resolveMicrostackFrame(
+	f *dyld.File, imageName string, offset uint64, seeded map[*dyld.CacheImage]struct{},
+) (string, bool) {
 	image, err := f.Image(imageName)
 	if err != nil { // ImageNotFoundError: frame is the main exe or a loose dylib
 		return "", false
@@ -207,12 +235,32 @@ func resolveMicrostackFrame(f *dyld.File, imageName string, offset uint64) (stri
 	if err := image.Analyze(); err != nil {
 		return "", false
 	}
-	for _, patch := range image.PatchableExports {
-		if addr, err := image.GetVMAddress(uint64(patch.GetImplOffset())); err == nil {
-			f.AddressToSymbol.Set(addr, patch.GetName())
-		}
-	}
+	// A frame can still resolve when another export has no address.
+	_ = SeedPatchableExports(image, seeded, image.GetVMAddress, f.AddressToSymbol.Set)
 	return lookupSym(f, unslid)
+}
+
+// SeedPatchableExports names the implementations of image's patchable exports the first
+// time image is seen in seeded. An export whose offset has no address is skipped, and the
+// first such error is returned.
+func SeedPatchableExports(
+	image *dyld.CacheImage, seeded map[*dyld.CacheImage]struct{},
+	vmaddr func(uint64) (uint64, error), set func(uint64, string),
+) error {
+	if _, done := seeded[image]; done {
+		return nil
+	}
+	seeded[image] = struct{}{}
+	var firstErr error
+	for _, patch := range image.PatchableExports {
+		addr, err := vmaddr(uint64(patch.GetImplOffset()))
+		if err != nil {
+			firstErr = cmp.Or(firstErr, err)
+			continue
+		}
+		set(addr, patch.GetName())
+	}
+	return firstErr
 }
 
 // lookupSym resolves an unslid vmaddr to a symbol: exact hit first, else the

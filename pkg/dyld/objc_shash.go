@@ -2,6 +2,7 @@ package dyld
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 
@@ -132,7 +133,12 @@ func (s *StringHash) Read(r io.ReadSeeker) error {
 		return err
 	}
 
-	s.Tab = make([]byte, s.Mask()+1)
+	if err := checkExtents(r,
+		int64(s.Mask())+1, int64(s.Capacity()), 4*int64(s.Capacity())); err != nil {
+		return err
+	}
+
+	s.Tab = make([]byte, int64(s.Mask())+1)
 	if _, err := io.ReadFull(r, s.Tab); err != nil {
 		return err
 	}
@@ -153,6 +159,45 @@ func (s *StringHash) Read(r io.ReadSeeker) error {
 	return nil
 }
 
+// checkExtents fails on the first table that r cannot hold in full, so that a bad count
+// fails before anything is allocated. The tables have the given byte sizes and follow each
+// other from r's position, which is kept. The errors are the ones reading the table would
+// give: io.EOF when none of it is there, io.ErrUnexpectedEOF when part of it is.
+func checkExtents(r io.ReadSeeker, sizes ...int64) error {
+	start, err := r.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	end := start
+	for _, size := range sizes {
+		if size == 0 {
+			continue
+		}
+		if err := probeByte(r, end+size-1); err != nil {
+			if firstErr := probeByte(r, end); firstErr != nil {
+				return firstErr
+			}
+			if errors.Is(err, io.EOF) {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		end += size
+	}
+	_, err = r.Seek(start, io.SeekStart)
+	return err
+}
+
+// probeByte reports whether r has a byte at off.
+func probeByte(r io.ReadSeeker, off int64) error {
+	if _, err := r.Seek(off, io.SeekStart); err != nil {
+		return err
+	}
+	var b [1]byte
+	_, err := io.ReadFull(r, b[:])
+	return err
+}
+
 func (s *StringHash) readHeader(r io.Reader) error {
 	if s.opt.GetVersion() >= 16 {
 		var sh stringHashV16
@@ -170,7 +215,7 @@ func (s *StringHash) readHeader(r io.Reader) error {
 	return nil
 }
 
-func (s *StringHash) readObjectOffsets(r io.Reader) error {
+func (s *StringHash) readObjectOffsets(r io.ReadSeeker) error {
 	s.ObjectOffsets = make([]ObjectData, s.Capacity())
 	if err := binary.Read(r, binary.LittleEndian, s.ObjectOffsets); err != nil {
 		if err == io.ErrUnexpectedEOF { // FIXME: gross hack (selectors don't use these fields)
@@ -184,6 +229,10 @@ func (s *StringHash) readObjectOffsets(r io.Reader) error {
 		return err
 	}
 
+	size := int64(binary.Size(ObjectData(0))) * int64(s.DuplicateCount)
+	if err := checkExtents(r, size); err != nil {
+		return err
+	}
 	s.DuplicateOffsets = make([]ObjectData, s.DuplicateCount)
 	return binary.Read(r, binary.LittleEndian, s.DuplicateOffsets)
 }

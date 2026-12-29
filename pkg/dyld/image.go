@@ -2,6 +2,7 @@ package dyld
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -292,6 +293,9 @@ type CacheImage struct {
 	PublicSymbols    []*Symbol
 	ObjC             objcInfo
 
+	// localAddrs is FindLocalSymbolAtAddr's address index, built on its first use
+	localAddrs atomic.Pointer[localAddrIndex]
+
 	Analysis analysis
 
 	cache *File // pointer back to the dyld cache that the image belongs to
@@ -343,6 +347,7 @@ func (i *CacheImage) releaseParsed() {
 	i.pm = nil
 	i.PublicSymbols = nil
 	i.LocalSymbols = nil
+	i.localAddrs.Store(nil)
 	i.ObjC = objcInfo{}
 	i.Analysis.State.SetExports(false)
 	i.Analysis.State.SetPrivates(false)
@@ -1221,30 +1226,64 @@ func (i *CacheImage) localNlistBuffer() (types.UUID, []byte, int, error) {
 	return uuid, buf[:kept], size, nil
 }
 
+// localSymRef locates one local symbol's name by its address.
+type localSymRef struct {
+	addr    uint64
+	nameOff uint32
+}
+
+// localAddrIndex holds an image's local symbols sorted by address. Symbols at one
+// address keep their nlist order.
+type localAddrIndex struct {
+	uuid types.UUID // cache file holding the string pool
+	refs []localSymRef
+}
+
+func (i *CacheImage) localAddrIndex() (*localAddrIndex, error) {
+	if index := i.localAddrs.Load(); index != nil {
+		return index, nil
+	}
+	uuid, nlistBuf, size, err := i.localNlistBuffer()
+	if err != nil {
+		return nil, err
+	}
+	index := &localAddrIndex{uuid: uuid}
+	index.refs = make([]localSymRef, 0, len(nlistBuf)/size)
+	for off := 0; off < len(nlistBuf); off += size {
+		nlist := parseNlist(nlistBuf[off : off+size])
+		index.refs = append(index.refs, localSymRef{addr: nlist.Value, nameOff: nlist.Name})
+	}
+	slices.SortStableFunc(index.refs, func(a, b localSymRef) int {
+		return cmp.Compare(a.addr, b.addr)
+	})
+	i.localAddrs.Store(index)
+	return index, nil
+}
+
 // FindLocalSymbolAtAddr searches only this image's DSC local symbol nlist entries
 // for a symbol at the given address, without populating the full a2s cache.
 // Returns the symbol name or an error if not found.
 func (i *CacheImage) FindLocalSymbolAtAddr(addr uint64) (string, error) {
-	uuid, nlistBuf, size, err := i.localNlistBuffer()
+	index, err := i.localAddrIndex()
 	if err != nil {
 		return "", err
 	}
-	if len(nlistBuf) == 0 {
+	if len(index.refs) == 0 {
 		return "", fmt.Errorf("no local symbols for image")
 	}
-	strPoolBase := int64(i.cache.LocalSymInfo.StringsFileOffset)
-	strPoolSize := int64(i.cache.LocalSymInfo.StringsSize)
-	for off := 0; off < len(nlistBuf); off += size {
-		nlist := parseNlist(nlistBuf[off : off+size])
-		if nlist.Value == addr {
-			s, _, err := readStringPool(i.cache.r[uuid], strPoolBase, strPoolSize, int64(nlist.Name), nil)
-			if err != nil {
-				return "", err
-			}
-			return s, nil
-		}
+	pos, found := slices.BinarySearchFunc(index.refs, addr, func(r localSymRef, a uint64) int {
+		return cmp.Compare(r.addr, a)
+	})
+	if !found {
+		return "", fmt.Errorf("no local symbol at %#x", addr)
 	}
-	return "", fmt.Errorf("no local symbol at %#x", addr)
+	s, _, err := readStringPool(
+		i.cache.r[index.uuid], int64(i.cache.LocalSymInfo.StringsFileOffset),
+		int64(i.cache.LocalSymInfo.StringsSize), int64(index.refs[pos].nameOff), nil)
+	if err != nil {
+		return "", err
+	}
+	return s, nil
 }
 
 // ResolveLocalSymbolNames parses the image's local symbols and rewrites the
@@ -1297,6 +1336,26 @@ func (i *CacheImage) ParseLocalSymbols(dump bool) error {
 		return err
 	}
 
+	if err := i.addLocalSymbols(uuid, nlistBuf, size, dump); err != nil {
+		return err
+	}
+
+	sort.Slice(i.LocalSymbols, func(j, k int) bool {
+		return i.LocalSymbols[j].Name < i.LocalSymbols[k].Name
+	})
+
+	i.Analysis.State.SetPrivates(true)
+	return nil
+}
+
+// addLocalSymbols appends the symbols of nlistBuf to the image and names their addresses.
+// The symbols share one allocation.
+func (i *CacheImage) addLocalSymbols(uuid types.UUID, nlistBuf []byte, size int, dump bool) error {
+	count := len(nlistBuf) / size
+	slab := make([]CacheLocalSymbol64, 0, count)
+	image := i.cache.Images[i.Index]
+	image.LocalSymbols = slices.Grow(image.LocalSymbols, count)
+
 	// Read strings from string pool (reuse buffer across iterations)
 	strPoolBase := int64(i.cache.LocalSymInfo.StringsFileOffset)
 	strPoolSize := int64(i.cache.LocalSymInfo.StringsSize)
@@ -1318,8 +1377,9 @@ func (i *CacheImage) ParseLocalSymbols(dump bool) error {
 		}
 
 		i.setName(nlist.Value, s)
-		sym := &CacheLocalSymbol64{Name: s, Nlist64: nlist, FoundInDylib: i.Name}
-		i.cache.Images[i.Index].LocalSymbols = append(i.cache.Images[i.Index].LocalSymbols, sym)
+		slab = append(slab, CacheLocalSymbol64{Name: s, Nlist64: nlist, FoundInDylib: i.Name})
+		sym := &slab[len(slab)-1]
+		image.LocalSymbols = append(image.LocalSymbols, sym)
 
 		if dump {
 			if err := i.dumpLocalSymbol(*sym); err != nil {
@@ -1327,12 +1387,6 @@ func (i *CacheImage) ParseLocalSymbols(dump bool) error {
 			}
 		}
 	}
-
-	sort.Slice(i.LocalSymbols, func(j, k int) bool {
-		return i.LocalSymbols[j].Name < i.LocalSymbols[k].Name
-	})
-
-	i.Analysis.State.SetPrivates(true)
 	return nil
 }
 

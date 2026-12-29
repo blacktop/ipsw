@@ -1,6 +1,9 @@
 package crashlog
 
 import (
+	"errors"
+	"github.com/blacktop/ipsw/pkg/dyld"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,4 +108,55 @@ func hasDetail(detail []string, substr string) bool {
 		}
 	}
 	return false
+}
+
+func TestSymbolicateFramesCachesHitsAndMisses(t *testing.T) {
+	ms := &Microstackshot{HeaviestStack: []MicrostackFrame{
+		{Image: "a", Offset: 1, Symbol: "???"},
+		{Image: "a", Offset: 2, Symbol: "???"},
+		{Image: "a", Offset: 1, Symbol: "???"},
+		{Image: "a", Offset: 2},
+		{Image: "b", Offset: 1, Symbol: "???"},
+		{Image: "a", Offset: 1, Symbol: "kept"},
+	}}
+	calls := make(map[microstackKey]int)
+	ms.symbolicateFrames(func(image string, offset uint64) (string, bool) {
+		calls[microstackKey{image, offset}]++
+		return image + "_hit", offset == 1
+	})
+	want := map[microstackKey]int{{"a", 1}: 1, {"a", 2}: 1, {"b", 1}: 1}
+	if !maps.Equal(calls, want) {
+		t.Fatalf("lookups = %v, want %v", calls, want)
+	}
+	for i, sym := range []string{"a_hit", "???", "a_hit", "", "b_hit", "kept"} {
+		if got := ms.HeaviestStack[i].Symbol; got != sym {
+			t.Errorf("frame %d = %q, want %q", i, got, sym)
+		}
+	}
+}
+
+func TestSeedPatchableExportsOncePerImage(t *testing.T) {
+	image := &dyld.CacheImage{}
+	image.PatchableExports = []dyld.Patch{
+		dyld.PatchableExport{Name: "_bad", OffsetOfImpl: 1},
+		dyld.PatchableExport{Name: "_good", OffsetOfImpl: 2},
+	}
+	lookups := 0
+	names := make(map[uint64]string)
+	seeded := make(map[*dyld.CacheImage]struct{})
+	for i := range 3 {
+		err := SeedPatchableExports(image, seeded, func(off uint64) (uint64, error) {
+			lookups++
+			if off == 1 {
+				return 0, os.ErrNotExist
+			}
+			return 0x100 + off, nil
+		}, func(addr uint64, name string) { names[addr] = name })
+		if first := i == 0; errors.Is(err, os.ErrNotExist) != first || (!first && err != nil) {
+			t.Fatalf("call %d: error = %v", i, err)
+		}
+	}
+	if lookups != 2 || !maps.Equal(names, map[uint64]string{0x102: "_good"}) {
+		t.Fatalf("lookups = %d, names = %v", lookups, names)
+	}
 }

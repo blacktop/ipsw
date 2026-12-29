@@ -291,3 +291,45 @@ func TestA2SSaveAddressOrderNames(t *testing.T) {
 		t.Error("saving the same table twice is not byte-identical")
 	}
 }
+
+func TestReadStringPoolMappedMatchesBuffered(t *testing.T) {
+	long := strings.Repeat("x", 1500)
+	data := []byte("head\x00name\x00" + long + "\x00tail")
+	path := filepath.Join(t.TempDir(), "pool")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mapped, closer, _, err := openCacheFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	buffered := strings.NewReader(string(data))
+
+	size := int64(len(data))
+	for _, tt := range []struct{ base, size, idx int64 }{
+		{0, size, 0},        // first name
+		{5, size - 5, 0},    // pool base offset
+		{0, size, 4},        // empty string
+		{0, size, 10},       // longer than the initial buffer
+		{0, size, size - 4}, // ends at the file's end without a NUL
+		{0, 7, 5},           // ends at the pool's end
+		{0, size + 100, size - 2},
+		{0, size + 100, size},     // past the file
+		{0, size + 100, size + 5}, // further past the file
+		{0, size, size},           // past the pool
+	} {
+		want, _, wantErr := readStringPool(buffered, tt.base, tt.size, tt.idx, nil)
+		got, _, gotErr := readStringPool(mapped, tt.base, tt.size, tt.idx, nil)
+		if got != want || errText(gotErr) != errText(wantErr) {
+			t.Errorf("%+v: mapped = %q, %v; buffered = %q, %v", tt, got, gotErr, want, wantErr)
+		}
+	}
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}

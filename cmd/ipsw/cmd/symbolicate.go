@@ -38,6 +38,7 @@ import (
 
 	"github.com/MakeNowJust/heredoc/v2"
 	"github.com/apex/log"
+	"github.com/blacktop/go-macho"
 	"github.com/blacktop/ipsw/internal/commands/dsc"
 	"github.com/blacktop/ipsw/internal/demangle"
 	"github.com/blacktop/ipsw/internal/magic"
@@ -451,6 +452,7 @@ var symbolicateCmd = &cobra.Command{
 					return fmt.Errorf("crashlog triggering thread %d is out of range (have %d threads)", crashLog.CrashedThread, len(crashLog.Threads))
 				}
 				// Symbolicate the crashing thread's backtrace
+				seeded := make(map[*dyld.CacheImage]struct{})
 				for idx, bt := range crashLog.Threads[crashLog.CrashedThread].BackTrace {
 					image, err := f.Image(bt.Image.Name)
 					if err != nil {
@@ -462,60 +464,14 @@ var symbolicateCmd = &cobra.Command{
 					bt.Image.Slide = bt.Image.Start - image.CacheImageTextInfo.LoadAddress
 					unslidAddr := bt.Address - bt.Image.Slide
 
-					m, err := image.GetMacho()
+					symName, ok, err := symbolicate109Frame(
+						f, image, unslidAddr, seeded, demangleFlag)
 					if err != nil {
 						return err
 					}
-					defer m.Close()
-
-					// check if symbol is cached
-					if symName, ok := f.AddressToSymbol.Get(unslidAddr); ok {
-						if demangleFlag {
-							symName = demangle.Do(symName, false, false)
-						}
+					if ok {
 						crashLog.Threads[crashLog.CrashedThread].BackTrace[idx].Symbol = symName
-						continue
 					}
-
-					if fn, err := m.GetFunctionForVMAddr(unslidAddr); err == nil {
-						if symName, ok := f.AddressToSymbol.Get(fn.StartAddr); ok {
-							if demangleFlag {
-								symName = demangle.Do(symName, false, false)
-							}
-							crashLog.Threads[crashLog.CrashedThread].BackTrace[idx].Symbol = fmt.Sprintf("%s + %d", symName, unslidAddr-fn.StartAddr)
-							continue
-						}
-					}
-
-					if err := image.Analyze(); err != nil {
-						return fmt.Errorf("failed to analyze image %s; %v", image.Name, err)
-					}
-
-					for _, patch := range image.PatchableExports {
-						addr, err := image.GetVMAddress(uint64(patch.GetImplOffset()))
-						if err != nil {
-							return err
-						}
-						f.AddressToSymbol.Set(addr, patch.GetName())
-					}
-
-					if symName, ok := f.AddressToSymbol.Get(unslidAddr); ok {
-						if demangleFlag {
-							symName = demangle.Do(symName, false, false)
-						}
-						crashLog.Threads[crashLog.CrashedThread].BackTrace[idx].Symbol = symName
-						continue
-					}
-
-					if fn, err := m.GetFunctionForVMAddr(unslidAddr); err == nil {
-						if symName, ok := f.AddressToSymbol.Get(fn.StartAddr); ok {
-							if demangleFlag {
-								symName = demangle.Do(symName, false, false)
-							}
-							crashLog.Threads[crashLog.CrashedThread].BackTrace[idx].Symbol = fmt.Sprintf("%s + %d", symName, unslidAddr-fn.StartAddr)
-						}
-					}
-
 				}
 
 				fmt.Println(crashLog)
@@ -574,6 +530,58 @@ var symbolicateCmd = &cobra.Command{
 
 		return nil
 	},
+}
+
+// symbolicate109Frame names the code at unslidAddr in image, analyzing the image only
+// when the cache has no name for it yet. ok is false when nothing names it.
+func symbolicate109Frame(
+	f *dyld.File, image *dyld.CacheImage, unslidAddr uint64,
+	seeded map[*dyld.CacheImage]struct{}, demangleNames bool,
+) (string, bool, error) {
+	m, err := image.GetMacho()
+	if err != nil {
+		return "", false, err
+	}
+	defer m.Close()
+
+	// check if symbol is cached
+	if sym, ok := lookup109Symbol(f, m, unslidAddr, demangleNames); ok {
+		return sym, true, nil
+	}
+
+	if err := image.Analyze(); err != nil {
+		return "", false, fmt.Errorf("failed to analyze image %s; %v", image.Name, err)
+	}
+	if err := crashlog.SeedPatchableExports(
+		image, seeded, image.GetVMAddress, f.AddressToSymbol.Set); err != nil {
+		return "", false, err
+	}
+
+	sym, ok := lookup109Symbol(f, m, unslidAddr, demangleNames)
+	return sym, ok, nil
+}
+
+// lookup109Symbol returns the name at addr, or else the enclosing function's name plus
+// the offset into it.
+func lookup109Symbol(
+	f *dyld.File, m *macho.File, addr uint64, demangleNames bool,
+) (string, bool) {
+	name := func(at uint64) (string, bool) {
+		sym, ok := f.AddressToSymbol.Get(at)
+		if ok && demangleNames {
+			sym = demangle.Do(sym, false, false)
+		}
+		return sym, ok
+	}
+	if sym, ok := name(addr); ok {
+		return sym, true
+	}
+	if fn, err := m.GetFunctionForVMAddr(addr); err == nil {
+		if sym, ok := name(fn.StartAddr); ok {
+			return fmt.Sprintf("%s + %d", sym, addr-fn.StartAddr), true
+		}
+	}
+	return "", false
 }
 
 // isSysdiagnoseInput reports whether path is a directory or a tar(.gz) archive

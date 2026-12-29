@@ -15,7 +15,8 @@ func TestFillImportsForMethod_WellFormed(t *testing.T) {
 	var imp Imports
 	// - (void)doThing:(NSArray *)a with:(NSData *)b
 	method := objc.Method{Types: "v32@0:8@\"NSArray\"16@\"NSData\"24"}
-	if err := o.fillImportsForMethod(method, "Owner", "", nil, nil, &imp); err != nil {
+	owner := declOwner{class: "Owner"}
+	if err := o.fillImportsForMethod(method, owner, objcNames{}, &imp); err != nil {
 		t.Fatalf("fillImportsForMethod: %v", err)
 	}
 	for _, want := range []string{"NSArray", "NSData"} {
@@ -36,7 +37,8 @@ func TestFillImportsForMethod_Malformed(t *testing.T) {
 	for _, types := range []string{"v16@0:8{Foo=", "v16@0:8^^", "i16@0:8{X="} {
 		var imp Imports
 		method := objc.Method{Types: types}
-		if err := o.fillImportsForMethod(method, "Owner", "", nil, nil, &imp); err != nil {
+		owner := declOwner{class: "Owner"}
+		if err := o.fillImportsForMethod(method, owner, objcNames{}, &imp); err != nil {
 			t.Fatalf("fillImportsForMethod(%q): %v", types, err)
 		}
 		for _, junk := range []string{"=", "<error>", "error", "{Foo", "{X"} {

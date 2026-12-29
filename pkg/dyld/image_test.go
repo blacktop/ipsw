@@ -1117,3 +1117,96 @@ func TestSlideRebaseSymbolResolution(t *testing.T) {
 		t.Errorf("unresolved rebases = %+v, want %+v", unresolved, resolved)
 	}
 }
+
+// duplicateAddrImage has three local symbols, the last two at one address.
+func duplicateAddrImage() (*CacheImage, []byte) {
+	data := make([]byte, 0x200)
+	pool := []byte("\x00_high\x00_first\x00_second\x00")
+	for n, sym := range []struct {
+		name uint32
+		addr uint64
+	}{{1, 0x2000}, {7, 0x1000}, {14, 0x1000}} {
+		off := 16 + n*16
+		binary.LittleEndian.PutUint32(data[off:], sym.name)
+		data[off+4] = 0x0e
+		binary.LittleEndian.PutUint64(data[off+8:], sym.addr)
+	}
+	copy(data[0x100:], pool)
+	f := fileReading(data)
+	hdr := CacheHeader{LocalSymbolsOffset: 1}
+	copy(hdr.Magic[:], "dyld_v1  arm64e")
+	f.Headers = map[mtypes.UUID]CacheHeader{f.UUID: hdr}
+	f.LocalSymInfo.NListFileOffset = 16
+	f.LocalSymInfo.StringsFileOffset = 0x100
+	f.LocalSymInfo.StringsSize = uint32(len(pool))
+	img := &CacheImage{Name: "/usr/lib/libSynthetic.dylib", cache: f}
+	img.NlistCount = 3
+	img.pm = &macho.File{}
+	f.Images = cacheImages{img}
+
+	return img, data
+}
+
+func TestFindLocalSymbolAtAddrIndex(t *testing.T) {
+	img, _ := duplicateAddrImage()
+
+	for addr, want := range map[uint64]string{0x1000: "_first", 0x2000: "_high"} {
+		if got, err := img.FindLocalSymbolAtAddr(addr); err != nil || got != want {
+			t.Errorf("FindLocalSymbolAtAddr(%#x) = %q, %v; want %q", addr, got, err, want)
+		}
+	}
+	if _, err := img.FindLocalSymbolAtAddr(0x1800); err == nil {
+		t.Error("found a symbol at an unused address")
+	}
+	index := img.localAddrs.Load()
+	if index == nil {
+		t.Fatal("the lookups built no index")
+	}
+	if _, err := img.FindLocalSymbolAtAddr(0x1000); err != nil || img.localAddrs.Load() != index {
+		t.Fatalf("the index was rebuilt: %v", err)
+	}
+}
+
+func TestParseLocalSymbolsSharesOneAllocation(t *testing.T) {
+	img, data := duplicateAddrImage()
+	f := img.cache
+
+	if err := img.ParseLocalSymbols(false); err != nil {
+		t.Fatal(err)
+	}
+	if len(img.LocalSymbols) != 3 || cap(img.LocalSymbols) < 3 {
+		t.Fatalf("parsed %d local symbols", len(img.LocalSymbols))
+	}
+	for i, want := range []string{"_first", "_high", "_second"} {
+		if img.LocalSymbols[i].Name != want {
+			t.Errorf("symbol %d = %q, want %q", i, img.LocalSymbols[i].Name, want)
+		}
+	}
+	allocs := testing.AllocsPerRun(10, func() {
+		img.LocalSymbols = nil
+		img.Analysis.State.SetPrivates(false)
+		if err := img.addLocalSymbols(f.UUID, data[16:64], 16, false); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs > 12 {
+		t.Errorf("addLocalSymbols made %.0f allocations for 3 symbols", allocs)
+	}
+}
+
+func TestLocalAddrIndexIsReleased(t *testing.T) {
+	img, _ := duplicateAddrImage()
+
+	clears := map[string]func(){"Free": img.Free, "releaseParsed": img.releaseParsed}
+	for name, clear := range clears {
+		if _, err := img.localAddrIndex(); err != nil {
+			// Free drops the partial Mach-O, which the section filter needs.
+			t.Fatal(err)
+		}
+		clear()
+		if img.localAddrs.Load() != nil {
+			t.Errorf("%s kept the address index", name)
+		}
+		img.pm = &macho.File{}
+	}
+}
