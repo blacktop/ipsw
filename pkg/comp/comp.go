@@ -94,16 +94,10 @@ func Algorithms() []string {
 
 // Compress compresses the given data using the specified algorithm.
 func Compress(data []byte, algorithm Algorithm) ([]byte, error) {
-	if len(data) == 0 {
-		return nil, errEmpty
-	}
-	return compress(data, algorithm)
+	return run(data, algorithm, systemCompress, Codec.Compress, portableCompress)
 }
 
 // Decompress decompresses the given data using the specified algorithm.
 func Decompress(data []byte, algorithm Algorithm) ([]byte, error) {
-	if len(data) == 0 {
-		return nil, errEmpty
-	}
-	return decompress(data, algorithm)
+	return run(data, algorithm, systemDecompress, Codec.Decompress, portableDecompress)
 }

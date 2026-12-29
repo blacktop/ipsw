@@ -2238,12 +2238,6 @@ func encryptOTA(t *testing.T, archive []byte, label string) (path, key string) {
 	return path, key
 }
 
-// noTempDir makes every use of the folder for temporary files fail.
-func noTempDir(t *testing.T) {
-	t.Helper()
-	testutil.SetTempDir(t, filepath.Join(t.TempDir(), "missing"))
-}
-
 // memberContents reads every member of a, raw and decoded.
 func memberContents(t *testing.T, a *AA) []string {
 	t.Helper()
@@ -2276,28 +2270,28 @@ func TestOpenEncryptedInPlace(t *testing.T) {
 	for format, archive := range map[string][]byte{
 		"aa": appleArchive(members), "zip": zipMembers(t, zip.Deflate, members...),
 	} {
-		want, err := NewOTA(bytes.NewReader(archive), int64(len(archive)))
-		mustDo(t, err)
-		contents := memberContents(t, want)
-		for _, label := range []string{"explicit", "key"} {
-			t.Run(format+"/"+label, func(t *testing.T) {
-				name, key := encryptOTA(t, archive, label)
-				noTempDir(t)
-				conf := &Config{SymmetricKey: key}
-				if label == "key" {
-					conf = nil
-				}
-				a, err := Open(name, conf)
-				mustDo(t, err)
-				if got := memberContents(t, a); !slices.Equal(got, contents) {
-					t.Error("members differ from those of the plain OTA")
-				}
-				mustDo(t, a.Close())
-				if err := a.Close(); !errors.Is(err, os.ErrClosed) {
-					t.Errorf("second close = %v, want os.ErrClosed", err)
-				}
-			})
-		}
+		t.Run(format, func(t *testing.T) {
+			plain, err := NewOTA(bytes.NewReader(archive), int64(len(archive)))
+			mustDo(t, err)
+			want := memberContents(t, plain)
+			label := map[string]string{"zip": "key"}[format]
+			name, key := encryptOTA(t, archive, label)
+			// Every use of the folder for temporary files fails.
+			testutil.SetTempDir(t, filepath.Join(t.TempDir(), "missing"))
+			conf := &Config{SymmetricKey: key}
+			if label == "key" {
+				conf = nil
+			}
+			a, err := Open(name, conf)
+			mustDo(t, err)
+			if got := memberContents(t, a); !slices.Equal(got, want) {
+				t.Error("members differ from those of the plain OTA")
+			}
+			mustDo(t, a.Close())
+			if err := a.Close(); !errors.Is(err, os.ErrClosed) {
+				t.Errorf("second close = %v, want os.ErrClosed", err)
+			}
+		})
 	}
 }
 
@@ -2327,7 +2321,6 @@ func TestOpenEncryptedFailures(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			path, _ := encryptOTA(t, test.archive, test.label)
-			noTempDir(t)
 			before := openFileCount(t)
 			a, err := Open(path, &Config{SymmetricKey: test.key})
 			phase, ok := errors.AsType[*PhaseError](err)

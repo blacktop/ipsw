@@ -153,9 +153,12 @@ type codeReader struct {
 
 // function returns the bytes of fn. A function that does not lie wholly inside
 // one readable code section is read on its own.
-func (r *codeReader) function(fn mtypes.Function) ([]byte, error) {
+func (r codeReader) function(fn mtypes.Function) ([]byte, error) {
 	for _, sec := range r.m.Sections {
-		if !holdsFunction(sec, fn) {
+		if !sec.Flags.IsPureInstructions() && !sec.Flags.IsSomeInstructions() {
+			continue
+		}
+		if fn.StartAddr < sec.Addr || fn.StartAddr >= fn.EndAddr || fn.EndAddr-sec.Addr > sec.Size {
 			continue
 		}
 		if data := r.section(sec); data != nil {
@@ -167,23 +170,11 @@ func (r *codeReader) function(fn mtypes.Function) ([]byte, error) {
 	return r.m.GetFunctionData(fn)
 }
 
-func holdsFunction(sec *mtypes.Section, fn mtypes.Function) bool {
-	if !sec.Flags.IsPureInstructions() && !sec.Flags.IsSomeInstructions() {
-		return false
-	}
-	return fn.StartAddr < fn.EndAddr && fn.StartAddr >= sec.Addr && fn.EndAddr-sec.Addr <= sec.Size
-}
-
-func (r *codeReader) section(sec *mtypes.Section) []byte {
+// section reads sec through the same address path as a single function.
+func (r codeReader) section(sec *mtypes.Section) []byte {
 	data, ok := r.sections[sec]
 	if !ok {
-		// Read through the same address path as a single function.
-		var err error
-		whole := mtypes.Function{StartAddr: sec.Addr, EndAddr: sec.Addr + sec.Size}
-		data, err = r.m.GetFunctionData(whole)
-		if err != nil {
-			data = nil
-		}
+		data, _ = r.m.GetFunctionData(mtypes.Function{StartAddr: sec.Addr, EndAddr: sec.Addr + sec.Size})
 		r.sections[sec] = data
 	}
 	return data

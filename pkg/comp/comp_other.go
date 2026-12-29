@@ -2,10 +2,6 @@
 
 package comp
 
-func compress(data []byte, algorithm Algorithm) ([]byte, error) {
-	return fallbackCompress(data, algorithm)
-}
+func systemCompress([]byte, Algorithm) ([]byte, error) { return nil, ErrUnsupported }
 
-func decompress(data []byte, algorithm Algorithm) ([]byte, error) {
-	return fallbackDecompress(data, algorithm)
-}
+func systemDecompress([]byte, Algorithm) ([]byte, error) { return nil, ErrUnsupported }

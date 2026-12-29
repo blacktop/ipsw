@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/binary"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -65,67 +66,34 @@ func TestParseZipFilesSelectsDeviceTreeMembers(t *testing.T) {
 		"Firmware/all_flash/LLB.a1ap.im4p":        []byte("ignored"),
 		"DeviceTree.a1ap.im4p.plist":              []byte("ignored"),
 	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for name := range trees {
-		names = append(names, name)
-	}
-	slices.Sort(names)
+	names := slices.Sorted(maps.Keys(trees))
 	want := []string{"DeviceTree.a1ap.im4p", "DeviceTree.a2ap.im4p"}
-	if !slices.Equal(names, want) {
-		t.Fatalf("parsed %v, want %v", names, want)
+	if err != nil || !slices.Equal(names, want) {
+		t.Fatalf("parsed %v, %v; want %v", names, err, want)
 	}
 }
 
 func TestParseZipFilesReportsBadMembers(t *testing.T) {
 	t.Parallel()
-	for _, tt := range []struct {
-		name, member, want string
-		keys               []string
+	for name, tt := range map[string]struct {
+		member, want string
+		keys         []string
+		declared     uint64
 	}{
-		{"im4p", "DeviceTree.bad.im4p", "failed to parse Img4 DeviceTree", nil},
-		{"img3", "DeviceTree.bad.img3", "failed to parse Img3 DeviceTree", nil},
-		{"key", "DeviceTree.bad.im4p", "failed to decode --iv-key", []string{"zz"}},
-		{"empty key", "DeviceTree.bad.im4p", "--iv-key holds 0 bytes", []string{""}},
-		{"short key", "DeviceTree.bad.img3", "--iv-key holds 2 bytes", []string{"0011"}},
+		"im4p":      {"DeviceTree.bad.im4p", "failed to parse Img4 DeviceTree", nil, 7},
+		"img3":      {"DeviceTree.bad.img3", "failed to parse Img3 DeviceTree", nil, 7},
+		"key":       {"DeviceTree.bad.im4p", "failed to decode --iv-key", []string{"zz"}, 7},
+		"empty key": {"DeviceTree.bad.im4p", "--iv-key holds 0 bytes", []string{""}, 7},
+		"short key": {"DeviceTree.bad.img3", "--iv-key holds 2 bytes", []string{"0011"}, 7},
+		"oversized": {"DeviceTree.bad.im4p", "failed to read DeviceTree.bad.im4p", nil, 1 << 62},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			files := zipFiles(t, map[string][]byte{tt.member: []byte("garbage")})
+			files[0].UncompressedSize64 = tt.declared
 			_, err := ParseZipFiles(files, tt.keys...)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("ParseZipFiles() error = %v, want %q", err, tt.want)
 			}
 		})
-	}
-}
-
-func TestParseZipFilesRejectsOversizedDeclaration(t *testing.T) {
-	t.Parallel()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	w, err := zw.CreateRaw(&zip.FileHeader{
-		Name:               "DeviceTree.big.im4p",
-		Method:             zip.Store,
-		CompressedSize64:   1,
-		UncompressedSize64: 1 << 62,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Write([]byte{0}); err != nil {
-		t.Fatal(err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = ParseZipFiles(zr.File)
-	if err == nil || !strings.Contains(err.Error(), "DeviceTree.big.im4p") {
-		t.Fatalf("ParseZipFiles() error = %v, want the oversized member named", err)
 	}
 }

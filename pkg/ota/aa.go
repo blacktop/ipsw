@@ -173,7 +173,11 @@ func openFile(f *os.File, isAEA bool, conf *Config) (*AA, error) {
 	var archive io.ReaderAt = f
 	size := fi.Size()
 	if isAEA {
-		plain, err := openAEA(f, size, conf)
+		var plain *aea.Reader
+		key, err := symmetricKey(f, size, conf)
+		if err == nil {
+			plain, err = aea.NewReader(f, size, key)
+		}
 		if err != nil {
 			return nil, wrapPhase(PhaseAEADecrypt, "", fmt.Errorf(
 				"failed to decrypt AEA: %w (try providing --key-val, --key-db, "+
@@ -186,14 +190,6 @@ func openFile(f *os.File, isAEA bool, conf *Config) (*AA, error) {
 		return nil, wrapPhase(PhaseOTAOpen, "", err)
 	}
 	return a, nil
-}
-
-func openAEA(f *os.File, size int64, conf *Config) (*aea.Reader, error) {
-	key, err := symmetricKey(f, size, conf)
-	if err != nil {
-		return nil, err
-	}
-	return aea.NewReader(f, size, key)
 }
 
 // symmetricKey takes the key from conf, else from the file name, else looks it

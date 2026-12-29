@@ -87,18 +87,18 @@ func BuildCallSiteIndex(funcs []FuncBody, window int) CallSiteIndex {
 	if window <= 0 {
 		window = DefaultCallSiteWindow
 	}
-	workers := min(runtime.GOMAXPROCS(0), len(funcs))
-	if len(funcs) < parallelFuncs {
-		workers = 1
+	workers := 1
+	if len(funcs) >= parallelFuncs {
+		workers = runtime.GOMAXPROCS(0)
 	}
 	parts := make([]CallSiteIndex, workers)
 	var wg sync.WaitGroup
-	for w := 1; w < workers; w++ {
+	for w := range workers {
 		chunk := funcs[w*len(funcs)/workers : (w+1)*len(funcs)/workers]
 		wg.Go(func() { parts[w] = scanFuncs(chunk, window) })
 	}
-	idx := scanFuncs(funcs[:len(funcs)/workers], window)
 	wg.Wait()
+	idx := parts[0]
 	for _, part := range parts[1:] {
 		for key, sites := range part {
 			idx[key] = append(idx[key], sites...)
@@ -126,24 +126,13 @@ func (idx CallSiteIndex) Sites(offset uint64, hash uint16) []CallSite {
 
 func (idx CallSiteIndex) sortSites() {
 	for _, sites := range idx {
-		slices.SortFunc(sites, compareSites)
+		slices.SortFunc(sites, func(a, b CallSite) int {
+			return cmp.Or(
+				cmp.Compare(a.Addr, b.Addr),
+				cmp.Compare(a.CallerFuncAddr, b.CallerFuncAddr),
+			)
+		})
 	}
-}
-
-// compareSites orders by every field of CallSite, so equal sites are identical.
-func compareSites(a, b CallSite) int {
-	return cmp.Or(
-		cmp.Compare(a.Addr, b.Addr),
-		cmp.Compare(a.CallerFuncAddr, b.CallerFuncAddr),
-		cmp.Compare(keyRank(a.KeyB), keyRank(b.KeyB)),
-	)
-}
-
-func keyRank(keyB bool) int {
-	if keyB {
-		return 1
-	}
-	return 0
 }
 
 func (idx CallSiteIndex) scan(instrs []xref.Instruction, funcAddr uint64, window int) {

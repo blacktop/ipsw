@@ -100,7 +100,10 @@ func (i *Info) ForDevice(device string) (*Info, error) {
 	if i == nil || i.Plists == nil || i.Plists.BuildManifest == nil {
 		return nil, fmt.Errorf("cannot select device %q: no BuildManifest.plist found", device)
 	}
-	identities := i.identitiesFor(device)
+	identities := slices.DeleteFunc(slices.Clone(i.Plists.BuildIdentities), func(bi plist.BuildIdentity) bool {
+		return !strings.EqualFold(device, i.identityProduct(bi)) &&
+			!strings.EqualFold(device, bi.Info.DeviceClass)
+	})
 	if len(identities) == 0 {
 		return nil, fmt.Errorf("no BuildManifest identity matches device %q (use a product type or device class)", device)
 	}
@@ -113,18 +116,6 @@ func (i *Info) ForDevice(device string) (*Info, error) {
 	}
 	// A new Info, so the narrowed manifest does not inherit cached lookups.
 	return &Info{Plists: &copyPlists, DeviceTrees: i.DeviceTrees}, nil
-}
-
-// identitiesFor returns the build identities of a product type or device class.
-func (i *Info) identitiesFor(device string) []plist.BuildIdentity {
-	var identities []plist.BuildIdentity
-	for _, bi := range i.Plists.BuildIdentities {
-		if strings.EqualFold(device, i.identityProduct(bi)) ||
-			strings.EqualFold(device, bi.Info.DeviceClass) {
-			identities = append(identities, bi)
-		}
-	}
-	return identities
 }
 
 // ProductType resolves a board (device class) selector to the product type of

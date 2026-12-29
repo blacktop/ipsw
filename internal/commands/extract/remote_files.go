@@ -153,13 +153,6 @@ type sourceError struct{ error }
 
 func (e sourceError) Unwrap() error { return e.error }
 
-func fromSource(err error) error {
-	if err == nil {
-		return nil
-	}
-	return sourceError{err}
-}
-
 func isSourceError(err error) bool {
 	_, ok := errors.AsType[sourceError](err)
 	return ok
@@ -175,13 +168,13 @@ type sourceReader struct {
 func (r *sourceReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	r.left -= int64(n)
-	if err == io.EOF {
-		if r.left <= 0 {
-			return n, err
-		}
+	if err == io.EOF && r.left > 0 {
 		err = io.ErrUnexpectedEOF
 	}
-	return n, fromSource(err)
+	if err == nil || err == io.EOF {
+		return n, err
+	}
+	return n, sourceError{err}
 }
 
 func (s dmgSearch) open(name string, source *io.SectionReader) (explore.Image, uint64, error) {
@@ -315,7 +308,13 @@ func (s dmgSearch) copyFiles(image explore.Image, id uint64) ([]string, error) {
 	}
 	err := w.walk(&imageNode{entry: explore.ImageEntry{ID: id, Kind: explore.Folder}}, false)
 	if w.needsMount(err) {
-		err = errors.Join(err, w.discard())
+		// A copy from the mount could not replace the files that are read-only.
+		for _, name := range w.created {
+			if removeErr := w.root.Remove(name); !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, removeErr)
+			}
+		}
+		w.artifacts = nil
 	}
 	if w.root != nil {
 		err = errors.Join(err, w.root.Close())
@@ -331,19 +330,6 @@ func (w *imageWalk) recordNew(name string) {
 	if _, err := w.root.Lstat(name); w.mountable && errors.Is(err, os.ErrNotExist) {
 		w.created = append(w.created, name)
 	}
-}
-
-// discard removes the files this search created. A copy from the mount could not
-// replace the ones that are read-only.
-func (w *imageWalk) discard() error {
-	var errs []error
-	for _, name := range w.created {
-		if err := w.root.Remove(name); !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, err)
-		}
-	}
-	w.artifacts = nil
-	return errors.Join(errs...)
 }
 
 func (w *imageWalk) openRoot() error {
@@ -370,7 +356,7 @@ func (d *imageNode) child(entry explore.ImageEntry) (*imageNode, error) {
 		for p := d; p != nil; p = p.parent {
 			depth++
 			if depth > maxRangedDepth || p.entry.ID == entry.ID {
-				return nil, fromSource(errors.New("disk image directory cycle or depth limit"))
+				return nil, sourceError{errors.New("disk image directory cycle or depth limit")}
 			}
 		}
 	}
@@ -383,7 +369,7 @@ func (w *imageWalk) list(dir *imageNode) error {
 	}
 	entries, err := w.image.ReadDir(dir.entry.ID)
 	if err != nil {
-		return fromSource(err)
+		return sourceError{err}
 	}
 	if !w.ranged {
 		// Match filepath.Walk's lexical order, including the first visit via a link.
@@ -405,7 +391,7 @@ func (w *imageWalk) walk(dir *imageNode, linked bool) error {
 	}
 	for _, entry := range dir.entries {
 		if !validImageName(entry.Name) {
-			return fromSource(fmt.Errorf("invalid image entry %q in %q", entry.Name, dir.name))
+			return sourceError{fmt.Errorf("invalid image entry %q in %q", entry.Name, dir.name)}
 		}
 		if err := w.visit(dir, entry, linked); err != nil {
 			return err
@@ -469,7 +455,7 @@ func (w *imageWalk) resolve(node *imageNode) (*imageNode, error) {
 		}
 		target, err := w.image.Readlink(node.entry.ID)
 		if err != nil {
-			return nil, fromSource(err)
+			return nil, sourceError{err}
 		}
 		if target == "" || path.IsAbs(target) {
 			return nil, fmt.Errorf("invalid relative image link %q", target)
@@ -543,7 +529,7 @@ func (w *imageWalk) copyMatch(entry explore.ImageEntry, name string) error {
 	}
 	stat, err := w.image.Stat(entry.ID)
 	if err != nil {
-		return fromSource(fmt.Errorf("stat %s: %w", name, err))
+		return sourceError{fmt.Errorf("stat %s: %w", name, err)}
 	}
 	if !stat.Mode.IsRegular() {
 		return nil
@@ -584,7 +570,7 @@ func (w *imageWalk) copyOrdinary(entry explore.ImageEntry, name string, mode os.
 func (w *imageWalk) copyFile(id uint64, name string, mode os.FileMode) error {
 	file, size, err := w.image.Open(id)
 	if err != nil {
-		return fromSource(fmt.Errorf("open %s: %w", name, err))
+		return sourceError{fmt.Errorf("open %s: %w", name, err)}
 	}
 	in := &sourceReader{Reader: io.NewSectionReader(file, 0, size), left: size}
 	if w.ranged {
@@ -649,7 +635,7 @@ func (w *imageWalk) followOutput(name string) (string, error) {
 func (w *imageWalk) copyLink(id uint64, name string) error {
 	target, err := w.image.Readlink(id)
 	if err != nil {
-		return fromSource(err)
+		return sourceError{err}
 	}
 	if leavesImage(name, target) {
 		return fmt.Errorf("link target %q outside image", target)

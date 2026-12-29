@@ -2,6 +2,7 @@ package ota
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blacktop/ipsw/pkg/dyld"
 	"github.com/blacktop/ipsw/pkg/ota"
 )
 
@@ -1363,5 +1365,127 @@ func TestExtractDSCKeepsPriorFileWhenAssetCopyFailsBeforeWriting(t *testing.T) {
 	}
 	if rep.Complete {
 		t.Error("report.Complete = true despite the failed asset copy")
+	}
+}
+
+func TestExtractDSCReportsEachFamily(t *testing.T) {
+	const system = "out/24G720__MacOS/System/Library/dyld/dyld_shared_cache_arm64e"
+	const driverKit = "out/24G720__MacOS/System/DriverKit/System/Library/dyld/dyld_shared_cache_arm64e"
+	const intel = "out/24G720__MacOS/System/Library/dyld/dyld_shared_cache_x86_64"
+	for _, tt := range []struct {
+		name                     string
+		files, broken, wantPaths []string
+	}{
+		{"both valid", []string{system, driverKit}, nil, nil},
+		{"broken System valid DriverKit", []string{system, driverKit}, []string{system}, []string{system}},
+		{"both broken", []string{system, driverKit}, []string{system, driverKit}, []string{system, driverKit}},
+		{"DriverKit sidecars only", []string{system, driverKit + ".01"}, nil, []string{driverKit}},
+		{"System sidecars only", []string{system + ".01", driverKit}, nil, []string{system}},
+		{"same directory different architectures", []string{system, intel}, []string{intel}, []string{intel}},
+		{"sidecar before its primary", []string{system + ".01", system}, nil, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := testOpts()
+			opts.ValidateFamily = func(path string) error {
+				if !slices.Contains(tt.files, path) {
+					t.Fatalf("validated non-primary %q", path)
+				}
+				if slices.Contains(tt.broken, path) {
+					return errors.New("missing required subcache")
+				}
+				return nil
+			}
+			rep := extractDSC(&fakeDSCSource{payload: tt.files}, opts)
+			if rep.Complete != (len(tt.wantPaths) == 0) || len(rep.Files) != len(tt.files) {
+				t.Fatalf("report = %+v", rep)
+			}
+			// Decode the public JSON field, also pinning its report-relative form.
+			data, err := json.Marshal(rep)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire struct {
+				Errors []struct{ Phase, Source, Path string }
+			}
+			if err := json.Unmarshal(data, &wire); err != nil {
+				t.Fatal(err)
+			}
+			var paths, wantPaths []string
+			for _, failure := range wire.Errors {
+				if failure.Phase != string(ota.PhaseDSCValidation) || failure.Source != sourcePayloadV2 {
+					t.Fatalf("unexpected failure: %+v", failure)
+				}
+				paths = append(paths, failure.Path)
+			}
+			for _, path := range tt.wantPaths {
+				wantPaths = append(wantPaths, strings.TrimPrefix(path, "out/"))
+			}
+			slices.Sort(paths)
+			slices.Sort(wantPaths)
+			if !slices.Equal(paths, wantPaths) {
+				t.Fatalf("error paths = %v, want %v", paths, wantPaths)
+			}
+		})
+	}
+}
+
+func TestExtractDSCValidatesFamiliesAlongsideDiscoveryFailures(t *testing.T) {
+	opts := testOpts()
+	opts.Arches = []string{"arm64e", "x86_64"}
+	opts.ValidateFamily = func(path string) error { return errors.New("missing subcache") }
+	rep := extractDSC(&fakeDSCSource{payload: []string{
+		"out/24G720__MacOS/System/Library/dyld/dyld_shared_cache_arm64e",
+	}}, opts)
+	if rep.Complete || len(rep.Errors) != 2 || rep.Errors[0].Phase != ota.PhaseDSCDiscovery || rep.Errors[1].Phase != ota.PhaseDSCValidation {
+		t.Fatalf("report = %+v, want discovery and independent family validation failures", rep)
+	}
+}
+
+func TestValidateDSCFamilySyntheticHeaders(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dyld_shared_cache_arm64e_x1")
+	for _, tt := range []struct {
+		name      string
+		signature []uint32
+		subcaches uint32
+		wantErr   string
+	}{
+		{name: "self-contained", signature: []uint32{0xfade0cc0, 12, 0}},
+		// A well-formed subcache array isolates the absent file from
+		// malformed-header handling in dyld.Open.
+		{"missing subcache", []uint32{0xfade0cc0, 12, 0}, 1, path + ".01"},
+		// The superblob header and its one index entry are intact, but the code
+		// directory they locate is zeros.
+		{"damaged signature", []uint32{0xfade0cc0, 28, 1, 0, 20, 0, 0}, 0, "failed to read code signature"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var header dyld.CacheHeader
+			size := uint32(binary.Size(header))
+			copy(header.Magic[:], "dyld_v1arm64ex1")
+			header.UUID[0] = 1
+			header.MappingOffset = size
+			header.CodeSignatureOffset = uint64(size)
+			header.CodeSignatureSize = uint64(binary.Size(tt.signature))
+			header.SubCacheArrayCount = tt.subcaches
+			if tt.subcaches > 0 {
+				header.SubCacheArrayOffset = size + uint32(binary.Size(tt.signature))
+			}
+			var subcache struct {
+				UUID          [16]byte
+				CacheVMOffset uint64
+				FileSuffix    [32]byte
+			}
+			subcache.UUID[0] = 2
+			copy(subcache.FileSuffix[:], ".01")
+			var data bytes.Buffer
+			if err := errors.Join(
+				binary.Write(&data, binary.LittleEndian, header),
+				binary.Write(&data, binary.BigEndian, tt.signature),
+				binary.Write(&data, binary.LittleEndian, subcache),
+				os.WriteFile(path, data.Bytes(), 0o600),
+			); err != nil {
+				t.Fatal(err)
+			}
+			checkError(t, validateDSCFamily(path), tt.wantErr)
+		})
 	}
 }

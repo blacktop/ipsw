@@ -20,22 +20,30 @@ const maxDictCap = min(lzma.MaxDictCap, math.MaxInt)
 
 // portableCompress writes the same stream formats as Apple's libcompression.
 func portableCompress(data []byte, algorithm Algorithm) ([]byte, error) {
-	var out []byte
+	var out bytes.Buffer
+	var w io.WriteCloser
 	var err error
 	switch algorithm {
 	case ZLIB:
-		out, err = deflate(data)
+		// COMPRESSION_ZLIB is raw RFC 1951: it has no zlib header.
+		w, err = flate.NewWriter(&out, flate.DefaultCompression)
 	case LZMA:
-		out, err = compressXZ(data)
+		// COMPRESSION_LZMA writes XZ streams without an integrity check.
+		w, err = xz.WriterConfig{NoCheckSum: true}.NewWriter(&out)
 	case LZFSE, LZFSE_IBOOT:
-		out, err = compressLZFSE(data, algorithm)
+		err = compressLZFSE(&out, data, algorithm)
 	default:
 		err = ErrUnsupported
+	}
+	if err == nil && w != nil {
+		if _, err = w.Write(data); err == nil {
+			err = w.Close()
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to compress %s data: %w", algorithm, err)
 	}
-	return out, nil
+	return out.Bytes(), nil
 }
 
 // portableDecompress reads the same stream formats as Apple's libcompression.
@@ -59,36 +67,6 @@ func portableDecompress(data []byte, algorithm Algorithm) ([]byte, error) {
 		return nil, fmt.Errorf("failed to decompress %s data: %w", algorithm, err)
 	}
 	return out, nil
-}
-
-// deflate returns a raw RFC 1951 stream: COMPRESSION_ZLIB has no zlib header.
-func deflate(data []byte) ([]byte, error) {
-	var out bytes.Buffer
-	w, err := flate.NewWriter(&out, flate.DefaultCompression)
-	if err != nil {
-		return nil, err
-	}
-	return finish(&out, w, data)
-}
-
-func compressXZ(data []byte) ([]byte, error) {
-	var out bytes.Buffer
-	// COMPRESSION_LZMA writes XZ streams without an integrity check.
-	w, err := xz.WriterConfig{NoCheckSum: true}.NewWriter(&out)
-	if err != nil {
-		return nil, err
-	}
-	return finish(&out, w, data)
-}
-
-func finish(out *bytes.Buffer, w io.WriteCloser, data []byte) ([]byte, error) {
-	if _, err := w.Write(data); err != nil {
-		return nil, err
-	}
-	if err := w.Close(); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
 }
 
 // decompressXZ reads the stream that data starts with. Like libcompression, it

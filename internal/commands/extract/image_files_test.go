@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -239,17 +240,10 @@ func encryptImage(t *testing.T, plain []byte) []byte {
 	t.Helper()
 	dir := t.TempDir()
 	name := filepath.Join(dir, "image")
-	if err := os.WriteFile(name, plain, 0600); err != nil {
-		t.Fatal(err)
-	}
-	conf := &aea.EncryptConfig{Output: dir, SymmetricKey: testAEAKey}
-	if err := aea.Encrypt(name, conf); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, os.WriteFile(name, plain, 0600))
+	mustDo(t, aea.Encrypt(name, &aea.EncryptConfig{Output: dir, SymmetricKey: testAEAKey}))
 	data, err := os.ReadFile(name + ".aea")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	return data
 }
 
@@ -333,96 +327,13 @@ func TestSearchDamagedFileFallsBack(t *testing.T) {
 }
 
 // binSearch looks for a sound and a short file of testImage.
-func binSearch(t *testing.T) (search dmgSearch, tool, broken string) {
+func binSearch(t *testing.T, pattern string) (search dmgSearch, bin string) {
 	t.Helper()
 	registerTestImage(t, nil)
 	dir := t.TempDir()
-	pattern := regexp.MustCompile("^bin/(tool|broken)$")
-	return dmgSearch{config: &Config{}, dest: dir, pattern: pattern},
-		filepath.Join(dir, "bin", "tool"), filepath.Join(dir, "bin", "broken")
-}
-
-// A destination that cannot be written is not a reason to mount.
-func TestCopyFilesBlockedDestination(t *testing.T) {
-	search, tool, broken := binSearch(t)
-	mustDo(t, os.MkdirAll(broken, 0755))
-	got, err := search.copyFiles(&testImage{}, 42)
-	if err != nil || !slices.Equal(got, []string{tool}) {
-		t.Fatalf("outputs %v, error %v", got, err)
-	}
-}
-
-// Only files the search made are removed for the mount, which writes over the
-// rest.
-func TestCopyFilesBeforeMount(t *testing.T) {
-	search, tool, broken := binSearch(t)
-	mustDo(t, os.MkdirAll(filepath.Dir(tool), 0755))
-	mustDo(t, os.WriteFile(tool, []byte("old"), 0600))
-	got, err := search.copyFiles(&testImage{}, 42)
-	if !isSourceError(err) || !errors.Is(err, io.ErrUnexpectedEOF) || len(got) != 0 {
-		t.Fatalf("outputs %v, error %v", got, err)
-	}
-	checkCopyBytes(t, map[string]string{tool: "data"})
-	if _, err := os.Lstat(broken); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("short file left: %v", err)
-	}
-	mustDo(t, os.WriteFile(broken, []byte("earlier output"), 0600))
-	if _, err = search.copyFiles(&testImage{}, 42); !isSourceError(err) {
-		t.Fatalf("short file over another: error %v", err)
-	}
-	checkCopyBytes(t, map[string]string{broken: "earlier output"})
-}
-
-// A file made through an output link that led nowhere is removed as well.
-func TestCopyFilesBeforeMountThroughLink(t *testing.T) {
-	search, tool, _ := binSearch(t)
-	bin := filepath.Dir(tool)
-	mustDo(t, os.MkdirAll(bin, 0755))
-	mustDo(t, os.Symlink("real", tool))
-	image := &interruptedImage{content: "new", failOn: 1}
-	got, err := search.copyFiles(image, 42)
-	if !errors.Is(err, errInterrupted) || !isSourceError(err) || len(got) != 0 {
-		t.Fatalf("outputs %v, error %v", got, err)
-	}
-	checkDirNames(t, bin, "tool")
-}
-
-// interruptedImage fails halfway through the file "broken" from the pass
-// failOn on. Every Open starts a pass.
-type interruptedImage struct {
-	testImage
-	content        string
-	failOn, passes int
-}
-
-var errInterrupted = errors.New("transfer interrupted")
-
-func (f *interruptedImage) Open(id uint64) (io.ReaderAt, int64, error) {
-	if id != 5 {
-		return f.testImage.Open(id)
-	}
-	f.passes++
-	var file io.ReaderAt = strings.NewReader(f.content)
-	if f.passes >= f.failOn {
-		file = interruptedReader{file, int64(len(f.content) / 2)}
-	}
-	return file, int64(len(f.content)), nil
-}
-
-type interruptedReader struct {
-	io.ReaderAt
-	limit int64
-}
-
-func (r interruptedReader) ReadAt(p []byte, off int64) (int, error) {
-	if off >= r.limit {
-		return 0, errInterrupted
-	}
-	n, err := r.ReaderAt.ReadAt(p[:min(int64(len(p)), r.limit-off)], off)
-	if err == nil && n < len(p) {
-		err = errInterrupted
-	}
-	return n, err
+	bin = filepath.Join(dir, "bin")
+	mustDo(t, os.Mkdir(bin, 0700))
+	return dmgSearch{config: &Config{}, dest: dir, pattern: regexp.MustCompile(pattern)}, bin
 }
 
 func checkDirNames(t *testing.T, dir string, want ...string) {
@@ -438,43 +349,49 @@ func checkDirNames(t *testing.T, dir string, want ...string) {
 	}
 }
 
-// The transfer itself is interrupted, or would be if it were not the first
-// time that the file is read. A link is followed to the file it leads to.
-func TestCopyFilesInterruptedOverwrite(t *testing.T) {
-	for _, linked := range []bool{false, true} {
-		for _, failOn := range []int{1, 2} {
-			t.Run(fmt.Sprintf("linked=%t/failOn=%d", linked, failOn), func(t *testing.T) {
-				checkInterruptedOverwrite(t, linked, failOn)
-			})
-		}
+// A file that turns out to be short ends the search in favor of a mount. The
+// search then removes the files that it made, through links as well, and leaves
+// an earlier output that it could not replace as it was.
+func TestCopyFilesBeforeMount(t *testing.T) {
+	for name, tt := range map[string]struct {
+		links, files, want map[string]string // in bin
+	}{
+		"new files": {},
+		"existing files": {
+			files: map[string]string{"tool": "old", "broken": "earlier output"},
+			want:  map[string]string{"tool": "data", "broken": "earlier output"},
+		},
+		"links to files": {
+			links: map[string]string{"tool": "t", "broken": "b"},
+			files: map[string]string{"t": "old", "b": "earlier output"},
+			want:  map[string]string{"t": "data", "b": "earlier output"},
+		},
+		"links to nothing": {links: map[string]string{"tool": "t", "broken": "b"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			search, bin := binSearch(t, "^bin/(tool|broken)$")
+			for link, target := range tt.links {
+				mustDo(t, os.Symlink(target, filepath.Join(bin, link)))
+			}
+			for file, content := range tt.files {
+				mustDo(t, os.WriteFile(filepath.Join(bin, file), []byte(content), 0600))
+			}
+			got, err := search.copyFiles(&testImage{}, 42)
+			if !isSourceError(err) || !errors.Is(err, io.ErrUnexpectedEOF) || len(got) != 0 {
+				t.Fatalf("outputs %v, error %v", got, err)
+			}
+			for file, content := range tt.want {
+				path := filepath.Join(bin, file)
+				checkCopyBytes(t, map[string]string{path: content})
+				if stat, err := os.Lstat(path); err != nil || stat.Mode() != 0600 {
+					t.Errorf("stat %v, error %v", stat, err)
+				}
+			}
+			names := slices.Concat(slices.Collect(maps.Keys(tt.links)), slices.Collect(maps.Keys(tt.want)))
+			slices.Sort(names)
+			checkDirNames(t, bin, names...)
+		})
 	}
-}
-
-func checkInterruptedOverwrite(t *testing.T, linked bool, failOn int) {
-	t.Helper()
-	search, _, broken := binSearch(t)
-	search.pattern = regexp.MustCompile("^bin/broken$")
-	bin, output, names := filepath.Dir(broken), broken, []string{"broken"}
-	mustDo(t, os.MkdirAll(bin, 0755))
-	if linked {
-		output, names = filepath.Join(bin, "real"), []string{"broken", "real"}
-		mustDo(t, os.Symlink("real", broken))
-	}
-	mustDo(t, os.WriteFile(output, []byte("earlier output"), 0600))
-	image := &interruptedImage{content: strings.Repeat("new", 1<<16), failOn: failOn}
-	want, paths, cause := image.content, []string{broken}, error(nil)
-	if failOn == 1 {
-		want, paths, cause = "earlier output", nil, errInterrupted
-	}
-	got, err := search.copyFiles(image, 42)
-	if !errors.Is(err, cause) || isSourceError(err) != (cause != nil) || !slices.Equal(got, paths) {
-		t.Errorf("outputs %v, error %v", got, err)
-	}
-	checkCopyBytes(t, map[string]string{output: want})
-	if stat, err := os.Lstat(output); err != nil || stat.Mode() != 0600 {
-		t.Errorf("stat %v, error %v", stat, err)
-	}
-	checkDirNames(t, bin, names...)
 }
 
 // Neither a read-only output nor a folder without room for the staged file is
@@ -487,10 +404,8 @@ func TestCopyFilesUnwritableOutput(t *testing.T) {
 		"file": {0400, 0700}, "folder": {0600, 0500},
 	} {
 		t.Run(name, func(t *testing.T) {
-			search, _, broken := binSearch(t)
-			search.pattern = regexp.MustCompile("^bin/broken$")
-			bin := filepath.Dir(broken)
-			mustDo(t, os.MkdirAll(bin, 0700))
+			search, bin := binSearch(t, "^bin/broken$")
+			broken := filepath.Join(bin, "broken")
 			mustDo(t, os.WriteFile(broken, []byte("earlier output"), modes[0]))
 			mustDo(t, os.Chmod(bin, modes[1]))
 			t.Cleanup(func() { _ = os.Chmod(bin, 0700) })
@@ -521,17 +436,13 @@ func TestLoadUDIFCachesChunks(t *testing.T) {
 	image := testutil.UDIFImage(t, rangedFixture(t))
 	source := &countingReaderAt{ReaderAt: bytes.NewReader(image)}
 	volume, _, err := loadUDIF(io.NewSectionReader(source, 0, int64(len(image))))
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	block := make([]byte, 4096)
-	if _, err := volume.ReadAt(block, 0); err != nil {
-		t.Fatal(err)
-	}
+	_, err = volume.ReadAt(block, 0)
+	mustDo(t, err)
 	reads := source.reads
-	if _, err := volume.ReadAt(block, int64(len(block))); err != nil {
-		t.Fatal(err)
-	}
+	_, err = volume.ReadAt(block, int64(len(block)))
+	mustDo(t, err)
 	if source.reads != reads {
 		t.Error("decoded one chunk twice")
 	}

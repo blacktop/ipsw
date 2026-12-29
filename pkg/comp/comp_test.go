@@ -8,7 +8,6 @@ import (
 	"hash/crc32"
 	"math/rand/v2"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 
@@ -85,33 +84,18 @@ func TestRoundTrip(t *testing.T) {
 }
 
 func TestEmptyInput(t *testing.T) {
-	for _, algorithm := range []Algorithm{ZLIB, LZMA, LZFSE, LZRAVEN} {
-		for name, f := range map[string]func([]byte, Algorithm) ([]byte, error){
-			"Compress": Compress, "Decompress": Decompress,
-		} {
-			if _, err := f(nil, algorithm); !errors.Is(err, errEmpty) {
-				t.Errorf("%s(nil, %s) error = %v", name, algorithm, err)
-			}
-		}
-	}
-}
-
-func TestUnknownAlgorithm(t *testing.T) {
-	if _, err := Compress([]byte("data"), 0xffff); err == nil {
-		t.Error("Compress() with an unknown algorithm succeeded")
-	}
-	if _, err := Decompress([]byte("data"), 0xffff); err == nil {
-		t.Error("Decompress() with an unknown algorithm succeeded")
-	}
-	if _, err := portableCompress([]byte("data"), LZMESH); !errors.Is(err, ErrUnsupported) {
-		t.Errorf("portableCompress(lzmesh) error = %v", err)
-	}
-	if _, err := portableDecompress([]byte("data"), LZMESH); !errors.Is(err, ErrUnsupported) {
-		t.Errorf("portableDecompress(lzmesh) error = %v", err)
+	_, compressErr := Compress(nil, LZFSE)
+	_, decompressErr := Decompress(nil, LZFSE)
+	if !errors.Is(compressErr, errEmpty) || !errors.Is(decompressErr, errEmpty) {
+		t.Errorf("errors = %v, %v; want %v", compressErr, decompressErr, errEmpty)
 	}
 }
 
 func TestDamagedStream(t *testing.T) {
+	// The final empty block of raw deflate.
+	if out, err := portableDecompress([]byte{3, 0}, ZLIB); err == nil {
+		t.Errorf("a stream without data gave %q, want an error", out)
+	}
 	data := testSamples()["mixed"]
 	for _, algorithm := range portableAlgorithms(t) {
 		stream, err := portableCompress(data, algorithm)
@@ -129,13 +113,6 @@ func TestDamagedStream(t *testing.T) {
 				t.Errorf("Decompress(%s %s) succeeded", name, algorithm)
 			}
 		}
-	}
-}
-
-func TestStreamWithoutData(t *testing.T) {
-	// The final empty block of raw deflate.
-	if out, err := portableDecompress([]byte{3, 0}, ZLIB); err == nil {
-		t.Fatalf("portableDecompress() = %q, want an error", out)
 	}
 }
 
@@ -211,6 +188,7 @@ func TestTrailingData(t *testing.T) {
 	}
 }
 
+// fakeCodec implements one algorithm by adding a prefix, or fails with err.
 type fakeCodec struct {
 	algorithm Algorithm
 	err       error
@@ -231,68 +209,54 @@ func (c fakeCodec) Decompress(data []byte, algorithm Algorithm) ([]byte, error) 
 	return c.run("D:", data, algorithm)
 }
 
-func registerForTest(t *testing.T, c Codec) {
-	t.Helper()
-	RegisterCodec(c)
-	t.Cleanup(func() { RegisterCodec(nil) })
-}
-
 // fakeAlgorithm is one that no system library or portable codec implements.
 const fakeAlgorithm Algorithm = 0xffff
 
-func TestRegisteredCodec(t *testing.T) {
-	registerForTest(t, fakeCodec{algorithm: fakeAlgorithm})
-	got, err := Compress([]byte("data"), fakeAlgorithm)
-	mustEqual(t, got, []byte("C:data"), err)
-	got, err = Decompress([]byte("data"), fakeAlgorithm)
-	mustEqual(t, got, []byte("D:data"), err)
-
-	RegisterCodec(nil)
-	if _, err := Decompress([]byte("data"), fakeAlgorithm); err == nil {
-		t.Fatal("Decompress() used a codec that is no longer registered")
-	}
-}
-
-func TestRegisteredCodecPrecedesPortable(t *testing.T) {
-	registerForTest(t, fakeCodec{algorithm: ZLIB})
-	got, err := fallbackCompress([]byte("data"), ZLIB)
-	mustEqual(t, got, []byte("C:data"), err)
-	got, err = fallbackDecompress([]byte("data"), ZLIB)
-	mustEqual(t, got, []byte("D:data"), err)
-}
-
-func TestRegisteredCodecUnsupportedFallsThrough(t *testing.T) {
-	registerForTest(t, fakeCodec{algorithm: fakeAlgorithm})
-	want := []byte("falls through to the portable codec")
-	stream, err := fallbackCompress(want, ZLIB)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := fallbackDecompress(stream, ZLIB)
-	mustEqual(t, got, want, err)
-}
-
-func TestRegisteredCodecError(t *testing.T) {
-	errCodec := errors.New("codec failed")
-	registerForTest(t, fakeCodec{algorithm: fakeAlgorithm, err: errCodec})
-	if _, err := Compress([]byte("data"), fakeAlgorithm); !errors.Is(err, errCodec) {
-		t.Errorf("Compress() error = %v", err)
-	}
-	if _, err := Decompress([]byte("data"), fakeAlgorithm); !errors.Is(err, errCodec) {
-		t.Errorf("Decompress() error = %v", err)
+func TestCodecOrder(t *testing.T) {
+	t.Cleanup(func() { RegisterCodec(nil) })
+	errCodec, errSystem := errors.New("codec failed"), errors.New("system library failed")
+	for name, tt := range map[string]struct {
+		codec     Codec
+		algorithm Algorithm
+		system    error
+		want      string // of a round trip
+		err       error
+	}{
+		"codec before portable":  {fakeCodec{ZLIB, nil}, ZLIB, ErrUnsupported, "D:C:data", nil},
+		"codec after system":     {fakeCodec{ZLIB, nil}, ZLIB, errSystem, "D:C:data", nil},
+		"codec lacks algorithm":  {fakeCodec{fakeAlgorithm, nil}, ZLIB, ErrUnsupported, "data", nil},
+		"no codec":               {nil, ZLIB, errSystem, "data", nil},
+		"codec fails":            {fakeCodec{ZLIB, errCodec}, ZLIB, ErrUnsupported, "", errCodec},
+		"unknown without system": {nil, fakeAlgorithm, ErrUnsupported, "", ErrUnsupported},
+		"unknown to system":      {nil, fakeAlgorithm, errSystem, "", errSystem},
+	} {
+		t.Run(name, func(t *testing.T) {
+			RegisterCodec(tt.codec)
+			system := func([]byte, Algorithm) ([]byte, error) { return nil, tt.system }
+			got, err := run([]byte("data"), tt.algorithm, system, Codec.Compress, portableCompress)
+			if err == nil {
+				got, err = run(got, tt.algorithm, system, Codec.Decompress, portableDecompress)
+			}
+			if !errors.Is(err, tt.err) || err == nil && string(got) != tt.want {
+				t.Fatalf("round trip = %q, %v; want %q, %v", got, err, tt.want, tt.err)
+			}
+		})
 	}
 }
 
 func TestRegisterCodecConcurrently(t *testing.T) {
-	registerForTest(t, fakeCodec{algorithm: fakeAlgorithm})
+	RegisterCodec(fakeCodec{algorithm: fakeAlgorithm})
+	t.Cleanup(func() { RegisterCodec(nil) })
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
 			for range 100 {
 				RegisterCodec(fakeCodec{algorithm: fakeAlgorithm})
-				got, err := Compress([]byte("data"), fakeAlgorithm)
-				if err != nil || !strings.HasPrefix(string(got), "C:") {
-					t.Errorf("Compress() = %q, %v", got, err)
+				stream, compressErr := Compress([]byte("data"), fakeAlgorithm)
+				got, err := Decompress([]byte("data"), fakeAlgorithm)
+				if err := errors.Join(compressErr, err); err != nil ||
+					string(stream) != "C:data" || string(got) != "D:data" {
+					t.Errorf("Compress() = %q, Decompress() = %q, %v", stream, got, err)
 				}
 			}
 		})

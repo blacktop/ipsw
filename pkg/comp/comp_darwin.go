@@ -12,20 +12,6 @@ import (
 	"unsafe"
 )
 
-// compress compresses the given data using the specified algorithm. When libcompression
-// fails, as it does for an algorithm this macOS lacks, the fallback codecs get a try.
-func compress(data []byte, algorithm Algorithm) ([]byte, error) {
-	out, err := systemCompress(data, algorithm)
-	if err == nil {
-		return out, nil
-	}
-	out, fallbackErr := fallbackCompress(data, algorithm)
-	if errors.Is(fallbackErr, ErrUnsupported) {
-		return nil, err
-	}
-	return out, fallbackErr
-}
-
 func systemCompress(data []byte, algorithm Algorithm) ([]byte, error) {
 	destBuf := make([]byte, len(data)+256) // Allocate a buffer large enough for compressed data
 
@@ -43,20 +29,6 @@ func systemCompress(data []byte, algorithm Algorithm) ([]byte, error) {
 	}
 
 	return destBuf[:size], nil
-}
-
-// decompress decompresses the given data using the specified algorithm. When libcompression
-// fails, as it does for an algorithm this macOS lacks, the fallback codecs get a try.
-func decompress(data []byte, algorithm Algorithm) ([]byte, error) {
-	out, err := systemDecompress(data, algorithm)
-	if err == nil {
-		return out, nil
-	}
-	out, fallbackErr := fallbackDecompress(data, algorithm)
-	if errors.Is(fallbackErr, ErrUnsupported) {
-		return nil, err
-	}
-	return out, fallbackErr
 }
 
 func systemDecompress(data []byte, algorithm Algorithm) ([]byte, error) {

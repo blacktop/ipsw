@@ -27,22 +27,31 @@ func RegisterCodec(c Codec) {
 	registered.Store(&c)
 }
 
-func fallbackCompress(data []byte, algorithm Algorithm) ([]byte, error) {
-	if c := registered.Load(); c != nil {
-		out, err := (*c).Compress(data, algorithm)
-		if !errors.Is(err, ErrUnsupported) {
-			return out, err
-		}
-	}
-	return portableCompress(data, algorithm)
-}
+type codecFunc func(data []byte, algorithm Algorithm) ([]byte, error)
 
-func fallbackDecompress(data []byte, algorithm Algorithm) ([]byte, error) {
+// run tries the system library, then the registered codec, then the portable one.
+// Where the system library exists but fails, as it does for an algorithm this macOS
+// lacks, its error stands for an algorithm that the others do not implement either.
+func run(
+	data []byte, algorithm Algorithm, system codecFunc,
+	method func(Codec, []byte, Algorithm) ([]byte, error), portable codecFunc,
+) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, errEmpty
+	}
+	out, systemErr := system(data, algorithm)
+	if systemErr == nil {
+		return out, nil
+	}
 	if c := registered.Load(); c != nil {
-		out, err := (*c).Decompress(data, algorithm)
+		out, err := method(*c, data, algorithm)
 		if !errors.Is(err, ErrUnsupported) {
 			return out, err
 		}
 	}
-	return portableDecompress(data, algorithm)
+	out, err := portable(data, algorithm)
+	if errors.Is(err, ErrUnsupported) && !errors.Is(systemErr, ErrUnsupported) {
+		return nil, systemErr
+	}
+	return out, err
 }

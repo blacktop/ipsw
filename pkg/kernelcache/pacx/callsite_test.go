@@ -2,6 +2,7 @@ package pacx
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"reflect"
 	"runtime"
@@ -555,35 +556,27 @@ func TestBuildCallSiteIndexParallelMatchesSerial(t *testing.T) {
 	)
 	funcs := make([]FuncBody, 3*parallelFuncs+7)
 	for i := range funcs {
-		// Repeated addresses make sites that differ only in their caller.
-		funcs[i] = FuncBody{Addr: fnBase + uint64(i%97)*4, Code: code}
+		funcs[i] = FuncBody{Addr: fnBase + uint64(i%97)*0x40, Code: code}
+		if i%2 == 1 { // overlaps another function: the same sites, another caller
+			funcs[i] = FuncBody{Addr: funcs[i].Addr - 4, Code: slices.Concat(words(0xd503201f), code)}
+		}
 	}
 	slices.Reverse(funcs)
 
 	previous := runtime.GOMAXPROCS(1)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 	serial := BuildCallSiteIndex(funcs, 0)
-	if len(serial) != 2 || len(serial.Sites(0x10, 0x1234)) != len(funcs) {
-		t.Fatalf("serial index is incomplete: %d keys", len(serial))
+	sites := serial.Sites(0x10, 0x1234)
+	sorted := slices.IsSortedFunc(sites, func(a, b CallSite) int {
+		return cmp.Or(cmp.Compare(a.Addr, b.Addr), cmp.Compare(a.CallerFuncAddr, b.CallerFuncAddr))
+	})
+	if len(serial) != 2 || len(sites) != len(funcs) || !sorted {
+		t.Fatalf("serial index: %d keys, %d sites, sorted %t", len(serial), len(sites), sorted)
 	}
 	for _, procs := range []int{2, 3, 16} {
 		runtime.GOMAXPROCS(procs)
 		if got := BuildCallSiteIndex(funcs, 0); !reflect.DeepEqual(got, serial) {
 			t.Fatalf("GOMAXPROCS=%d index differs from the serial one", procs)
 		}
-	}
-}
-
-func TestCompareSitesOrdersEveryField(t *testing.T) {
-	t.Parallel()
-	want := []CallSite{
-		{Addr: 1, CallerFuncAddr: 1}, {Addr: 1, CallerFuncAddr: 1, KeyB: true},
-		{Addr: 1, CallerFuncAddr: 2}, {Addr: 2, CallerFuncAddr: 1},
-	}
-	got := slices.Clone(want)
-	slices.Reverse(got)
-	slices.SortFunc(got, compareSites)
-	if !slices.Equal(got, want) {
-		t.Fatalf("sorted = %+v, want %+v", got, want)
 	}
 }

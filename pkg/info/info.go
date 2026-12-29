@@ -633,34 +633,40 @@ func (i *Info) GetDevicesForKernelCache(kc string) []string {
 }
 
 // kernelCacheIndex holds the lookups behind kernelcache names. The maps are
-// built once and then only read; devices memoizes one list per basename.
+// built once and then only read.
 type kernelCacheIndex struct {
 	once     sync.Once
-	boards   map[string][]string // lowercase manifest path -> board configs
-	products map[string][]string // lowercase board config -> DeviceTree products
+	devices  map[string][]string // lowercase manifest path -> sorted products
 	families map[string][]string // name without extension -> basenames
-	devices  sync.Map            // basename -> []string
 }
 
 func (i *Info) kernelCacheLookup() *kernelCacheIndex {
 	idx := &i.kernels
 	idx.once.Do(func() {
-		idx.products = i.deviceTreeProducts()
-		idx.boards = make(map[string][]string)
+		products := i.deviceTreeProducts()
+		idx.devices = make(map[string][]string)
 		idx.families = make(map[string][]string)
 		for bconf, kcaches := range i.Plists.GetKernelCaches() {
 			for _, kc := range kcaches {
-				key := strings.ToLower(kc)
-				idx.boards[key] = append(idx.boards[key], bconf)
 				base := filepath.Base(kc)
+				devices, ok := products[strings.ToLower(bconf)]
+				if !ok {
+					devices = i.getDevicesForBuildIdentityKernelCache(base, bconf)
+				}
+				key := strings.ToLower(kc)
+				idx.devices[key] = append(idx.devices[key], devices...)
 				prefix := strings.TrimSuffix(base, filepath.Ext(base))
 				idx.families[prefix] = utils.UniqueAppend(idx.families[prefix], base)
 			}
+		}
+		for key, devices := range idx.devices {
+			idx.devices[key] = utils.SortDevices(utils.Unique(devices))
 		}
 	})
 	return idx
 }
 
+// deviceTreeProducts maps each lowercase board config to its DeviceTree products.
 func (i *Info) deviceTreeProducts() map[string][]string {
 	products := make(map[string][]string, len(i.DeviceTrees))
 	for _, dtree := range i.DeviceTrees {
@@ -677,25 +683,9 @@ func (i *Info) deviceTreeProducts() map[string][]string {
 	return products
 }
 
-// kernelCacheDevices returns the cached device list, which callers must not modify.
+// kernelCacheDevices returns the indexed device list, which callers must not modify.
 func (i *Info) kernelCacheDevices(base string) []string {
-	idx := i.kernelCacheLookup()
-	if cached, ok := idx.devices.Load(base); ok {
-		if devices, ok := cached.([]string); ok {
-			return devices
-		}
-	}
-	var devices []string
-	for _, bconf := range idx.boards[strings.ToLower(base)] {
-		if products, ok := idx.products[strings.ToLower(bconf)]; ok {
-			devices = append(devices, products...)
-		} else {
-			devices = append(devices, i.getDevicesForBuildIdentityKernelCache(base, bconf)...)
-		}
-	}
-	devices = utils.SortDevices(utils.Unique(devices))
-	idx.devices.Store(base, devices)
-	return devices
+	return i.kernelCacheLookup().devices[strings.ToLower(base)]
 }
 
 // GetKernelCacheForDevice returns the kernelcache path(s) for a given device ProductType (e.g., "Mac16,8", "iPhone17,1")

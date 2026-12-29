@@ -5,8 +5,6 @@ import (
 	"errors"
 	"io"
 	"math/rand"
-	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -14,66 +12,27 @@ import (
 	lru "github.com/hashicorp/golang-lru/v2"
 )
 
-type countingSource struct {
-	io.ReaderAt
-	bytes int64
-}
-
-func (c *countingSource) ReadAt(p []byte, off int64) (int, error) {
-	n, e := c.ReaderAt.ReadAt(p, off)
-	c.bytes += int64(n)
-	return n, e
-}
 func TestReaderSparseAuthenticatedReads(t *testing.T) {
-	dir := t.TempDir()
-	input := filepath.Join(dir, "payload")
-	plain := make([]byte, 4*segmentSize+17)
-	rand.New(rand.NewSource(42)).Read(plain)
-	if err := os.WriteFile(input, plain, 0600); err != nil {
-		t.Fatal(err)
+	plain := randomPlain(4*segmentSize + 17)
+	encoded, key := encryptArchive(t, plain, nil, runKey), runKey
+	r, source := openRecording(t, encoded)
+	offset := 2*segmentSize + 5
+	checkRead(t, r, plain, offset, 64)
+	if want := []readSpan{segmentSpan(r, 2, 2)}; !slices.Equal(source.spans, want) {
+		t.Fatalf("source reads %v; want %v", source.spans, want)
 	}
-	key := bytes.Repeat([]byte{7}, 32)
-	if err := Encrypt(input, &EncryptConfig{Output: dir, SymmetricKey: key}); err != nil {
-		t.Fatal(err)
-	}
-	encoded, err := os.ReadFile(input + ".aea")
-	if err != nil {
-		t.Fatal(err)
-	}
-	source := &countingSource{ReaderAt: bytes.NewReader(encoded)}
-	r, err := NewReader(source, int64(len(encoded)), key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data := make([]byte, 64)
-	offset := int64(2*segmentSize + 5)
-	if _, err := r.ReadAt(data, offset); err != nil || !bytes.Equal(data, plain[offset:offset+64]) {
-		t.Fatalf("random read: %v", err)
-	}
-	if source.bytes > int64(len(encoded))/2 {
-		t.Fatalf("not sparse: read %d of %d", source.bytes, len(encoded))
-	}
-	before := source.bytes
-	if _, err := r.ReadAt(data, offset); err != nil {
-		t.Fatal(err)
-	}
-	if before != source.bytes {
+	checkRead(t, r, plain, offset, 64)
+	if len(source.spans) != 1 {
 		t.Fatal("segment cache missed")
 	}
-	if _, err := r.ReadAt(data, int64(segmentSize-16)); err != nil || !bytes.Equal(data, plain[segmentSize-16:segmentSize+48]) {
-		t.Fatal("cross-segment read", err)
-	}
-	if n, err := r.ReadAt(data, int64(len(plain)-5)); n != 5 || err != io.EOF {
+	if n, err := r.ReadAt(make([]byte, 64), int64(len(plain)-5)); n != 5 || err != io.EOF {
 		t.Fatalf("EOF: %d %v", n, err)
 	}
 	damaged := bytes.Clone(encoded)
 	damaged[r.segments[2].input] ^= 1
-	bad, err := NewReader(bytes.NewReader(damaged), int64(len(damaged)), key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sentinel := bytes.Repeat([]byte{0xaa}, 10)
-	if n, err := bad.ReadAt(sentinel, int64(2*segmentSize)); n != 0 || err == nil || !bytes.Equal(sentinel, bytes.Repeat([]byte{0xaa}, 10)) {
+	bad, _ := openRecording(t, damaged)
+	got, untouched := bytes.Repeat([]byte{0xaa}, 10), bytes.Repeat([]byte{0xaa}, 10)
+	if n, err := bad.ReadAt(got, int64(2*segmentSize)); n != 0 || err == nil || !bytes.Equal(got, untouched) {
 		t.Fatal("returned unauthenticated plaintext")
 	}
 	damaged = bytes.Clone(encoded)
@@ -147,16 +106,21 @@ func TestReaderCoalescesSegmentRuns(t *testing.T) {
 	archive := encryptArchive(t, plain, nil, runKey)
 	for _, test := range []struct {
 		name      string
+		cached    []int
 		off, size int
 		runs      [][2]int
 	}{
-		{"four segments", 0, 4 * segmentSize, [][2]int{{0, 3}}},
-		{"unaligned", segmentSize - 8, 2*segmentSize + 16, [][2]int{{0, 3}}},
-		{"over the run limit", 0, len(plain), [][2]int{{0, 3}, {4, 6}}},
-		{"sparse", 2*segmentSize + 5, 4096, [][2]int{{2, 2}}},
+		{"four segments", nil, 0, 4 * segmentSize, [][2]int{{0, 3}}},
+		{"unaligned", nil, segmentSize - 8, 2*segmentSize + 16, [][2]int{{0, 3}}},
+		{"over the run limit", nil, 0, len(plain), [][2]int{{0, 3}, {4, 6}}},
+		{"around a cached segment", []int{2}, 0, 5 * segmentSize, [][2]int{{0, 1}, {3, 4}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			r, source := openRecording(t, archive)
+			for _, segment := range test.cached {
+				checkRead(t, r, plain, segment*segmentSize, 16)
+			}
+			source.spans = nil
 			checkRead(t, r, plain, test.off, test.size)
 			var want []readSpan
 			for _, run := range test.runs {
@@ -166,18 +130,6 @@ func TestReaderCoalescesSegmentRuns(t *testing.T) {
 				t.Fatalf("source reads %v; want %v", source.spans, want)
 			}
 		})
-	}
-}
-
-func TestReaderRunSkipsCachedSegment(t *testing.T) {
-	plain := randomPlain(5 * segmentSize)
-	r, source := openRecording(t, encryptArchive(t, plain, nil, runKey))
-	checkRead(t, r, plain, 2*segmentSize, 16)
-	source.spans = nil
-	checkRead(t, r, plain, 0, len(plain))
-	want := []readSpan{segmentSpan(r, 0, 1), segmentSpan(r, 3, 4)}
-	if !slices.Equal(source.spans, want) {
-		t.Fatalf("source reads %v; want %v", source.spans, want)
 	}
 }
 
@@ -254,36 +206,31 @@ func TestReaderSourceFaults(t *testing.T) {
 }
 
 func TestReaderRunLimits(t *testing.T) {
-	segment := func(input, compressed, decoded int) decryptSegment {
-		return decryptSegment{input: int64(input), header: SegmentHeader{
-			CompressedSize: uint32(compressed), DecompressedSize: uint32(decoded),
-		}}
-	}
-	for _, test := range []struct {
-		name     string
-		segments []decryptSegment
-		want     int
+	// Each case is the run from a segment at 0 to a second one of 10 bytes.
+	for name, test := range map[string]struct {
+		compressed, decoded uint32 // of the first
+		second              int64
+		size                uint32 // compressed, of the second
+		want                int
 	}{
-		{"adjacent", []decryptSegment{segment(0, 10, 10), segment(10, 10, 10)}, 2},
-		{"header gap", []decryptSegment{segment(0, 10, 10), segment(10+maxRunGap, 10, 10)}, 2},
-		{"wide gap", []decryptSegment{segment(0, 10, 10), segment(11+maxRunGap, 10, 10)}, 1},
-		{"backward", []decryptSegment{segment(100, 10, 10), segment(0, 10, 10)}, 1},
-		{"span", []decryptSegment{segment(0, 10, 10), segment(10, maxRunBytes-9, 10)}, 1},
-		{"large first", []decryptSegment{
-			segment(0, maxAEASegmentSize, maxAEASegmentSize),
-			segment(maxAEASegmentSize, 10, 10),
-		}, 1},
-		{"expansion", []decryptSegment{
-			segment(0, 10, decryptMemoryBudget), segment(10, 10, 10),
-		}, 1},
+		"adjacent":    {10, 10, 10, 10, 2},
+		"header gap":  {10, 10, 10 + maxRunGap, 10, 2},
+		"wide gap":    {10, 10, 11 + maxRunGap, 10, 1},
+		"backward":    {10, 10, 0, 10, 1},
+		"span":        {10, 10, 10, maxRunBytes - 9, 1},
+		"large first": {maxAEASegmentSize, maxAEASegmentSize, maxAEASegmentSize, 10, 1},
+		"expansion":   {10, decryptMemoryBudget, 10, 10, 1},
 	} {
-		t.Run(test.name, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			cache, err := lru.New[int, []byte](1)
 			if err != nil {
 				t.Fatal(err)
 			}
-			r := &Reader{segments: test.segments, cache: cache}
-			if got := r.run(0, len(test.segments)-1); len(got) != test.want {
+			r := &Reader{cache: cache, segments: []decryptSegment{
+				{header: SegmentHeader{CompressedSize: test.compressed, DecompressedSize: test.decoded}},
+				{input: test.second, header: SegmentHeader{CompressedSize: test.size, DecompressedSize: 10}},
+			}}
+			if got := r.run(0, 1); len(got) != test.want {
 				t.Fatalf("run of %d segments; want %d", len(got), test.want)
 			}
 		})

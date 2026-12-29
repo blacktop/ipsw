@@ -6,12 +6,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -22,25 +21,9 @@ import (
 )
 
 func TestExtractWithInfoTargetsOnlyNamedKernelcache(t *testing.T) {
-	ipswPath := filepath.Join(t.TempDir(), "test.ipsw")
-	f, err := os.Create(ipswPath)
-	if err != nil {
-		t.Fatalf("Create(%s): %v", ipswPath, err)
-	}
-	zw := zip.NewWriter(f)
-	member, err := zw.Create("Firmware/kernelcache.release.other")
-	if err != nil {
-		t.Fatalf("Create kernelcache member: %v", err)
-	}
-	if _, err := member.Write([]byte("deliberately invalid IMG4")); err != nil {
-		t.Fatalf("Write kernelcache member: %v", err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatalf("Close zip: %v", err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("Close IPSW: %v", err)
-	}
+	ipswPath := writeStoredZip(t, []zipMember{
+		{"Firmware/kernelcache.release.other", []byte("deliberately invalid IMG4")},
+	})
 
 	out, err := ExtractWithInfo(&info.Info{}, ipswPath, t.TempDir(), "Firmware/kernelcache.release.target")
 	if err != nil {
@@ -63,20 +46,11 @@ func TestExtractWithInfoTargetsOnlyNamedKernelcache(t *testing.T) {
 }
 
 func TestExtractKernelcachesReportsOwnedCleanupFailure(t *testing.T) {
-	ip := filepath.Join(t.TempDir(), "empty.ipsw")
-	f, err := os.Create(ip)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := zip.NewWriter(f).Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
+	data, _ := kernelcacheIm4p(t, "image")
+	ip := writeStoredZip(t, []zipMember{{"kernelcache.release.a", data}})
 	wantErr := errors.New("injected removal failure")
 	removed := false
-	_, err = extractKernelcachesWithCleanup(&info.Info{}, ip, t.TempDir(), nil, func(path string) error {
+	_, err := extractKernelcachesWithCleanup(&info.Info{}, ip, t.TempDir(), nil, func(path string) error {
 		removed = true
 		return errors.Join(os.RemoveAll(path), wantErr)
 	})
@@ -142,12 +116,11 @@ func TestThinSingleSliceDropsTrailingPadding(t *testing.T) {
 }
 
 // kernelcacheIm4p wraps an uncompressed image that ends in tag.
-func kernelcacheIm4p(t *testing.T, tag string) (member, image []byte) {
+func kernelcacheIm4p(t *testing.T, tag string) (member []byte, image string) {
 	t.Helper()
-	image = binary.LittleEndian.AppendUint64(nil, uint64(types.Magic64))
-	image = append(image, tag...)
+	data := append(binary.LittleEndian.AppendUint64(nil, uint64(types.Magic64)), tag...)
 	payload, err := img4.CreatePayload(&img4.CreatePayloadConfig{
-		Type: img4.IM4P_KERNELCACHE, Version: "test", Data: image, Compression: "none",
+		Type: img4.IM4P_KERNELCACHE, Version: "test", Data: data, Compression: "none",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +128,7 @@ func kernelcacheIm4p(t *testing.T, tag string) (member, image []byte) {
 	if member, err = payload.Marshal(); err != nil {
 		t.Fatal(err)
 	}
-	return member, image
+	return member, string(data)
 }
 
 type zipMember struct {
@@ -186,140 +159,116 @@ func writeStoredZip(t *testing.T, members []zipMember) string {
 	return ipsw
 }
 
-func kernelcacheInfo(boards map[string]string) *info.Info {
+// checkDir fails unless dir holds exactly the files in want, by name.
+func checkDir(t *testing.T, dir string, want map[string]string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != len(want) {
+		t.Errorf("%s holds %v, %v; want %d files", dir, entries, err, len(want))
+	}
+	for name, content := range want {
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(data) != content {
+			t.Errorf("%s = %q, %v; want %q", name, data, err, content)
+		}
+	}
+}
+
+func TestExtractKernelcachesInParallel(t *testing.T) {
 	manifest := &plist.BuildManifest{}
-	for product, path := range boards {
+	var members []zipMember
+	dest := t.TempDir()
+	want := make(map[string]string)
+	wantDevices := make(map[string][]string)
+	for n := range 12 {
+		name, device := fmt.Sprintf("kernelcache.release.b%02d", n), fmt.Sprintf("iPhone%d,1", n+1)
 		manifest.BuildIdentities = append(manifest.BuildIdentities, plist.BuildIdentity{
-			ApProductType: product,
-			Info:          plist.IdentityInfo{DeviceClass: product},
+			ApProductType: device,
+			Info:          plist.IdentityInfo{DeviceClass: device},
 			Manifest: map[string]plist.IdentityManifest{
-				"KernelCache": {Info: map[string]any{"Path": path}},
+				"KernelCache": {Info: map[string]any{"Path": name}},
 			},
 		})
-	}
-	return &info.Info{Plists: &plist.Plists{BuildManifest: manifest}}
-}
-
-func dirContents(t *testing.T, dir string) map[string]string {
-	t.Helper()
-	contents := make(map[string]string)
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || path == dir {
-			return err
-		}
-		if d.IsDir() {
-			contents[filepath.Base(path)+"/"] = ""
-			return nil
-		}
-		data, err := os.ReadFile(path)
-		contents[filepath.Base(path)] = string(data)
-		return err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return contents
-}
-
-func byBaseName(artifacts map[string][]string) map[string][]string {
-	relative := make(map[string][]string, len(artifacts))
-	for path, devices := range artifacts {
-		relative[filepath.Base(path)] = devices
-	}
-	return relative
-}
-
-func TestExtractKernelcachesParallelMatchesSerial(t *testing.T) {
-	boards := make(map[string]string)
-	var members []zipMember
-	want := make(map[string]string)
-	for n := range 12 {
-		name := fmt.Sprintf("kernelcache.release.b%02d", n)
-		boards[fmt.Sprintf("iPhone%d,1", n+1)] = name
 		data, image := kernelcacheIm4p(t, name)
 		members = append(members, zipMember{name, data})
-		want[fmt.Sprintf("kernelcache.release.iPhone%d,1", n+1)] = string(image)
+		want["kernelcache.release."+device] = image
+		wantDevices[filepath.Join(dest, "kernelcache.release."+device)] = []string{device}
 	}
 	// A later member with the same output name wins.
 	data, image := kernelcacheIm4p(t, "replacement")
 	members = append(members, zipMember{"Other/kernelcache.release.b03", data})
-	want["kernelcache.release.iPhone4,1"] = string(image)
-	ipsw := writeStoredZip(t, members)
-
-	previous := runtime.GOMAXPROCS(0)
-	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
-	var serial map[string][]string
-	for _, procs := range []int{1, 8} {
-		runtime.GOMAXPROCS(procs)
-		dest := filepath.Join(t.TempDir(), "out")
-		artifacts, err := ExtractWithInfo(kernelcacheInfo(boards), ipsw, dest)
-		if err != nil {
-			t.Fatalf("GOMAXPROCS=%d: %v", procs, err)
-		}
-		if got := dirContents(t, dest); !maps.Equal(got, want) {
-			t.Fatalf("GOMAXPROCS=%d wrote %q, want %q", procs, got, want)
-		}
-		relative := byBaseName(artifacts)
-		if serial == nil {
-			serial = relative
-			continue
-		}
-		if !maps.EqualFunc(relative, serial, slices.Equal[[]string]) {
-			t.Fatalf("parallel artifacts = %v, serial = %v", relative, serial)
-		}
+	want["kernelcache.release.iPhone4,1"] = image
+	existing := filepath.Join(dest, "kernelcache.release.iPhone1,1")
+	if err := os.WriteFile(existing, []byte("earlier output"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if got := serial["kernelcache.release.iPhone4,1"]; !slices.Equal(got, []string{"iPhone4,1"}) {
-		t.Fatalf("replaced member devices = %v, want iPhone4,1", got)
+
+	i := &info.Info{Plists: &plist.Plists{BuildManifest: manifest}}
+	artifacts, err := ExtractWithInfo(i, writeStoredZip(t, members), dest)
+	if err != nil || !maps.EqualFunc(artifacts, wantDevices, slices.Equal[[]string]) {
+		t.Fatalf("artifacts = %v, %v; want %v", artifacts, err, wantDevices)
+	}
+	checkDir(t, dest, want)
+	if fi, err := os.Stat(existing); err != nil || fi.Mode() != 0o600 {
+		t.Errorf("replaced output: %v, %v; want mode 0600", fi, err)
 	}
 }
 
 func TestExtractKernelcachesFailurePublishesNothing(t *testing.T) {
-	var members []zipMember
-	for n := range 8 {
-		data, _ := kernelcacheIm4p(t, "good")
-		members = append(members, zipMember{fmt.Sprintf("kernelcache.release.g%d", n), data})
-	}
-	members = slices.Insert(members, 4, zipMember{"kernelcache.release.bad", []byte("not IMG4")})
-	ipsw := writeStoredZip(t, members)
-	dest := t.TempDir()
-	existing := filepath.Join(dest, "kernelcache.release.g0")
-	if err := os.WriteFile(existing, []byte("keep me"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	artifacts, err := ExtractWithInfo(&info.Info{}, ipsw, dest)
-	if err == nil || !strings.Contains(err.Error(), "failed to parse im4p kernelcache data") {
-		t.Fatalf("error = %v, want IMG4 parse error", err)
-	}
-	if artifacts != nil {
-		t.Fatalf("artifacts = %v, want none", artifacts)
-	}
-	want := map[string]string{"kernelcache.release.g0": "keep me"}
-	if got := dirContents(t, dest); !maps.Equal(got, want) {
-		t.Fatalf("destination = %q, want %q", got, want)
+	good, _ := kernelcacheIm4p(t, "good")
+	damaged, _ := kernelcacheIm4p(t, "checksum-target")
+	for name, tt := range map[string]struct {
+		bad  []byte
+		want string
+	}{
+		"not IMG4": {[]byte("not IMG4"), "failed to parse im4p kernelcache data"},
+		"checksum": {damaged, zip.ErrChecksum.Error()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ipsw := writeStoredZip(t, []zipMember{
+				{"kernelcache.release.g0", good}, {"kernelcache.release.g1", good},
+				{"kernelcache.release.bad", tt.bad}, {"kernelcache.release.g2", good},
+			})
+			raw, err := os.ReadFile(ipsw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw = bytes.Replace(raw, []byte("checksum-target"), []byte("Checksum-target"), 1)
+			if err := os.WriteFile(ipsw, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dest := t.TempDir()
+			existing := filepath.Join(dest, "kernelcache.release.g0")
+			if err := os.WriteFile(existing, []byte("keep me"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err = ExtractWithInfo(&info.Info{}, ipsw, dest)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want %q", err, tt.want)
+			}
+			checkDir(t, dest, map[string]string{"kernelcache.release.g0": "keep me"})
+		})
 	}
 }
 
-func TestExtractKernelcachesRejectsChecksumMismatch(t *testing.T) {
-	data, _ := kernelcacheIm4p(t, "checksum-target")
-	ipsw := writeStoredZip(t, []zipMember{{"kernelcache.release.a", data}})
-	raw, err := os.ReadFile(ipsw)
+// Every member is larger than the budget, so each has to wait for the one before
+// it to give the whole budget back.
+func TestStageKernelcachesOverBudget(t *testing.T) {
+	data, image := kernelcacheIm4p(t, "image")
+	var members []zipMember
+	want := make(map[string]string)
+	for n := range 8 {
+		members = append(members, zipMember{fmt.Sprintf("kernelcache.release.%d", n), data})
+		want[strconv.Itoa(n)] = image
+	}
+	zr, err := zip.OpenReader(writeStoredZip(t, members))
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw[bytes.Index(raw, []byte("checksum-target"))] = 'C'
-	if err := os.WriteFile(ipsw, raw, 0o600); err != nil {
+	defer zr.Close()
+	stage := t.TempDir()
+	jobs := planKernelcacheJobs(&info.Info{}, zr.File, "", nil)
+	if err := stageKernelcaches(jobs, stage, kernelcacheWeight); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ExtractWithInfo(&info.Info{}, ipsw, t.TempDir()); !errors.Is(err, zip.ErrChecksum) {
-		t.Fatalf("error = %v, want %v", err, zip.ErrChecksum)
-	}
-}
-
-func TestAdmissionWeightNeverExceedsBudget(t *testing.T) {
-	for _, size := range []uint64{0, 1, 34 << 20, kernelcacheBudget, 1<<64 - 1} {
-		if got := admissionWeight(size); got < 0 || got > kernelcacheBudget {
-			t.Errorf("admissionWeight(%d) = %d, outside [0, %d]", size, got, kernelcacheBudget)
-		}
-	}
+	checkDir(t, stage, want)
 }

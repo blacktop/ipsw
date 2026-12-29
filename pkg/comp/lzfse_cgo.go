@@ -3,6 +3,7 @@
 package comp
 
 import (
+	"bytes"
 	"errors"
 	"slices"
 
@@ -18,27 +19,20 @@ const (
 	ibootChunkSize = 15000
 )
 
-func compressLZFSE(data []byte, algorithm Algorithm) ([]byte, error) {
-	if algorithm != LZFSE_IBOOT {
-		return encodeLZFSE(data)
+func compressLZFSE(out *bytes.Buffer, data []byte, algorithm Algorithm) error {
+	chunkSize := len(data)
+	if algorithm == LZFSE_IBOOT {
+		chunkSize = ibootChunkSize
 	}
-	var out []byte
-	for chunk := range slices.Chunk(data, ibootChunkSize) {
-		stream, err := encodeLZFSE(chunk)
-		if err != nil {
-			return nil, err
+	for chunk := range slices.Chunk(data, chunkSize) {
+		stream := lzfse.EncodeBuffer(chunk)
+		if len(stream) < len(lzfseEndOfStream) {
+			return errors.New("LZFSE encoder failed")
 		}
-		out = append(out, stream[:len(stream)-len(lzfseEndOfStream)]...)
+		out.Write(stream[:len(stream)-len(lzfseEndOfStream)])
 	}
-	return append(out, lzfseEndOfStream...), nil
-}
-
-func encodeLZFSE(data []byte) ([]byte, error) {
-	out := lzfse.EncodeBuffer(data)
-	if len(out) < len(lzfseEndOfStream) {
-		return nil, errors.New("LZFSE encoder failed")
-	}
-	return out, nil
+	out.WriteString(lzfseEndOfStream)
+	return nil
 }
 
 func decompressLZFSE(data []byte) ([]byte, error) {

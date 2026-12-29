@@ -107,16 +107,50 @@ func (x *coreExtractor) assets(idx int) (string, []bundle.Asset) {
 	return string(entry.Name.Bytes), assets
 }
 
+// extract writes one core and, for all but the first, its assets.
+func (x *coreExtractor) extract(idx int, bf bundle.File) error {
+	if err := x.root.MkdirAll(bf.Type, 0o750); err != nil {
+		dir := filepath.Join(x.output, bf.Type)
+		return fmt.Errorf("failed to create directory %s: %v", dir, err)
+	}
+	name := filepath.Join(bf.Type, bf.Name)
+	err := x.create(name, func(of *os.File) error { return x.writeCore(of, idx, bf) })
+	if err != nil {
+		return err
+	}
+	assetName, assets := x.assets(idx)
+	for _, asset := range assets { // brkr_artifact
+		// TODO: parse 'brkr_artifact' which is a map[string]any or a plist essentially
+		assetFile := name + "." + assetName
+		fname := filepath.Join(x.output, assetFile)
+		// Read before create, which would truncate the file of an earlier run.
+		data, err := x.read(fname, uint64(asset.Offset), uint64(asset.Size))
+		if err != nil {
+			return err
+		}
+		err = x.create(assetFile, func(of *os.File) error {
+			if _, err := of.Write(data); err != nil {
+				return fmt.Errorf("failed to write data to file %s: %v", fname, err)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // create creates or truncates name, a path relative to the output directory,
 // lets write fill it and records it as an output file.
-func (x *coreExtractor) create(name string, write func(*os.File, string) error) error {
+func (x *coreExtractor) create(name string, write func(*os.File) error) error {
 	fname := filepath.Join(x.output, name)
 	of, err := x.root.Create(name)
 	if err != nil {
 		return fmt.Errorf("failed to create file %s: %v", fname, err)
 	}
 	defer of.Close()
-	if err := write(of, fname); err != nil {
+	if err := write(of); err != nil {
 		return err
 	}
 	if err := of.Close(); err != nil {
@@ -126,50 +160,55 @@ func (x *coreExtractor) create(name string, write func(*os.File, string) error) 
 	return nil
 }
 
-// extract writes one core and, for all but the first, its assets.
-func (x *coreExtractor) extract(idx int, bf bundle.File) error {
-	if err := x.root.MkdirAll(bf.Type, 0o750); err != nil {
-		dir := filepath.Join(x.output, bf.Type)
-		return fmt.Errorf("failed to create directory %s: %v", dir, err)
+func (x *coreExtractor) writeCore(of *os.File, idx int, bf bundle.File) error {
+	header, err := x.header(of.Name(), idx, bf)
+	if err != nil {
+		return err
 	}
-	name := filepath.Join(bf.Type, bf.Name)
-	err := x.create(name, func(of *os.File, fname string) error {
-		return x.writeCore(of, fname, idx, bf)
+	m, err := macho.NewFile(bytes.NewReader(header), macho.FileConfig{
+		LoadIncluding: []types.LoadCmd{types.LC_SEGMENT_64},
 	})
 	if err != nil {
-		return err
-	}
-	return x.extractAssets(idx, name)
-}
-
-func (x *coreExtractor) writeCore(of *os.File, fname string, idx int, bf bundle.File) error {
-	var m *macho.File
-	var err error
-	if idx == 0 { // SYSTEM/kernel
-		m, err = x.writeKernelHeader(of, fname)
-	} else {
-		m, err = x.textMachO(fname, bf)
-	}
-	if err != nil {
-		return err
+		return fmt.Errorf("failed to parse MachO file: %v", err)
 	}
 	defer m.Close()
 
+	if idx == 0 { // no section holds the MACHOHEADERLC of SYSTEM/kernel
+		if _, err := of.Write(header); err != nil {
+			return fmt.Errorf("failed to write data to file %s: %v", of.Name(), err)
+		}
+	}
 	// write data to correct offsets
 	for _, sec := range bf.Sections {
 		seg := m.Segment("__" + sec.Name)
 		if seg == nil { // lookup segment in MachO header
-			return fmt.Errorf("failed to find segment %s for %s", sec.Name, fname)
+			return fmt.Errorf("failed to find segment %s for %s", sec.Name, of.Name())
 		}
-		data, err := x.read(fname, x.sectionOffset(idx, sec, seg), sec.Size)
-		if err != nil {
+		if err := x.copyTo(of, seg.Offset, x.sectionOffset(idx, sec, seg), sec.Size); err != nil {
 			return err
-		}
-		if _, err := of.WriteAt(data, int64(seg.Offset)); err != nil {
-			return fmt.Errorf("failed to write data to file %s: %v", fname, err)
 		}
 	}
 	return nil
+}
+
+// header returns the bytes that start with a core's Mach-O header: the first
+// asset for the first core (the kernel), the TEXT segment for the others.
+func (x *coreExtractor) header(fname string, idx int, bf bundle.File) ([]byte, error) {
+	if idx == 0 {
+		if len(x.bn.Config.Assets) == 0 {
+			return nil, fmt.Errorf("failed to find Mach-O header asset for %s", fname)
+		}
+		asset := x.bn.Config.Assets[0]
+		return x.read(fname, uint64(asset.Offset), uint64(asset.Size))
+	}
+	text := bf.Segment("TEXT")
+	if text == nil {
+		text = bf.Segment("HEADER")
+	}
+	if text == nil {
+		return nil, fmt.Errorf("failed to find TEXT segment")
+	}
+	return x.read(fname, text.Offset, text.Size)
 }
 
 // sectionOffset returns where in the bundle the bytes of sec start. A type 4
@@ -179,6 +218,18 @@ func (x *coreExtractor) sectionOffset(idx int, sec bundle.Section, seg *macho.Se
 		return uint64(x.bn.Config.Assets[0].Offset) + seg.Offset
 	}
 	return sec.Offset
+}
+
+// copyTo writes the size bytes of the bundle at offset to of, at the offset at.
+func (x *coreExtractor) copyTo(of *os.File, at, offset, size uint64) error {
+	data, err := x.read(of.Name(), offset, size)
+	if err != nil {
+		return err
+	}
+	if _, err := of.WriteAt(data, int64(at)); err != nil {
+		return fmt.Errorf("failed to write data to file %s: %v", of.Name(), err)
+	}
+	return nil
 }
 
 // read returns the size bytes of the bundle at offset that go into fname.
@@ -191,78 +242,6 @@ func (x *coreExtractor) read(fname string, offset, size uint64) ([]byte, error) 
 			"%d bytes at offset %d exceed the %d byte bundle", fname, size, offset, length)
 	}
 	return x.data[offset : offset+size], nil
-}
-
-// writeKernelHeader writes the kernel's Mach-O header asset to of and returns
-// the parsed header.
-func (x *coreExtractor) writeKernelHeader(of *os.File, fname string) (*macho.File, error) {
-	if len(x.bn.Config.Assets) == 0 {
-		return nil, fmt.Errorf("failed to find Mach-O header asset for %s", fname)
-	}
-	asset := x.bn.Config.Assets[0]
-	data, err := x.read(fname, uint64(asset.Offset), uint64(asset.Size))
-	if err != nil {
-		return nil, err
-	}
-	m, err := parseSegments(data)
-	if err != nil {
-		return nil, err
-	}
-	// write MACHOHEADERLC to kernel
-	if _, err := of.Write(data); err != nil {
-		return nil, fmt.Errorf("failed to write data to file %s: %v", fname, err)
-	}
-	return m, nil
-}
-
-// textMachO parses the Mach-O header at the start of a core's TEXT segment.
-func (x *coreExtractor) textMachO(fname string, bf bundle.File) (*macho.File, error) {
-	text := bf.Segment("TEXT")
-	if text == nil {
-		text = bf.Segment("HEADER")
-	}
-	if text == nil {
-		return nil, fmt.Errorf("failed to find TEXT segment")
-	}
-	data, err := x.read(fname, text.Offset, text.Size)
-	if err != nil {
-		return nil, err
-	}
-	return parseSegments(data)
-}
-
-func parseSegments(data []byte) (*macho.File, error) {
-	m, err := macho.NewFile(bytes.NewReader(data), macho.FileConfig{
-		LoadIncluding: []types.LoadCmd{types.LC_SEGMENT_64},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse MachO file: %v", err)
-	}
-	return m, nil
-}
-
-// extractAssets writes the assets belonging to the core written as name.
-func (x *coreExtractor) extractAssets(idx int, name string) error {
-	assetName, assets := x.assets(idx)
-	for _, asset := range assets { // brkr_artifact
-		aname := name + "." + assetName
-		fname := filepath.Join(x.output, aname)
-		// TODO: parse 'brkr_artifact' which is a map[string]any or a plist essentially
-		data, err := x.read(fname, uint64(asset.Offset), uint64(asset.Size))
-		if err != nil {
-			return err
-		}
-		err = x.create(aname, func(of *os.File, fname string) error {
-			if _, err := of.Write(data); err != nil {
-				return fmt.Errorf("failed to write data to file %s: %v", fname, err)
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func isSupportedExclaveBundle(bn *bundle.Bundle) bool {
