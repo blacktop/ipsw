@@ -1101,3 +1101,29 @@ func TestFindLocalSymbolAtAddrIndex(t *testing.T) {
 		t.Error("Free kept the address index")
 	}
 }
+
+func TestLocalNlistBufferRejectsEntriesPastEOF(t *testing.T) {
+	for _, tt := range []struct {
+		name, want   string
+		start, count uint32
+	}{
+		{"count", "NlistCount 268435456", 0, hugeCount},
+		{"start index", "NlistStartIndex 4294967295", math.MaxUint32, 1},
+		{"both", "NlistCount 4294967295 at NlistStartIndex 4294967295",
+			math.MaxUint32, math.MaxUint32},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := fileReading(make([]byte, 0x40))
+			header := CacheHeader{LocalSymbolsOffset: 1}
+			copy(header.Magic[:], "dyld_v1  arm64e")
+			f.Headers = map[mtypes.UUID]CacheHeader{f.UUID: header}
+			img := &CacheImage{Name: "/usr/lib/libSynthetic.dylib", cache: f}
+			img.NlistStartIndex, img.NlistCount = tt.start, tt.count
+			f.Images = cacheImages{img}
+			checkRejectedCheaply(t, tt.want, func() error {
+				_, _, _, err := img.localNlistBuffer()
+				return err
+			})
+		})
+	}
+}

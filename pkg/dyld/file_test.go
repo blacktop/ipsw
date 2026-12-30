@@ -977,20 +977,13 @@ func TestSharedStringTableBounds(t *testing.T) {
 
 // TestSharedStringTableRejectsOversizedWithoutAllocating advertises a table far
 // larger than the cache file; rejecting it must not allocate the advertised
-// size first. TotalAlloc is process-wide, so the threshold is a tolerance.
+// size first.
 func TestSharedStringTableRejectsOversizedWithoutAllocating(t *testing.T) {
-	const advertised = 16 << 20
 	f, uuid := strtabTestFile(strtabReader())
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	_, err := f.sharedStringTable(uuid, strtabOff, advertised)
-	runtime.ReadMemStats(&after)
-	if err == nil {
-		t.Fatal("oversized table accepted")
-	}
-	if got := after.TotalAlloc - before.TotalAlloc; got > advertised/16 {
-		t.Fatalf("rejecting a %d-byte table allocated %d bytes", advertised, got)
-	}
+	checkRejectedCheaply(t, "extends past the end", func() error {
+		_, err := f.sharedStringTable(uuid, strtabOff, 1<<30)
+		return err
+	})
 }
 
 // failingReaderAt serves its first ok reads from data and fails every later
@@ -1478,5 +1471,258 @@ func TestSearchRejectsEmptyString(t *testing.T) {
 	}
 	if _, err := f.SearchMany([][]byte{[]byte("a"), {}}); err == nil {
 		t.Error("SearchMany with an empty string succeeded")
+	}
+}
+
+// hugeCount is a table length whose element array takes gigabytes for every
+// table it is used with, but which no test file holds.
+const hugeCount = 1 << 28
+
+// checkRejectedCheaply runs parse, whose error must contain want, and checks
+// that nothing near the declared size was allocated first. TotalAlloc is
+// process-wide, so the threshold is a tolerance.
+func checkRejectedCheaply(t *testing.T, want string, parse func() error) {
+	t.Helper()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := parse()
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("error = %v, want one containing %q", err, want)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 4<<20 {
+		t.Errorf("rejection allocated %d bytes", got)
+	}
+}
+
+// acceleratorTables is accelerator info followed by one entry of each table.
+type acceleratorTables struct {
+	Info        CacheAcceleratorInfo
+	Extra       CacheImageInfoExtra
+	Initializer CacheAcceleratorInitializer
+	DOF         CacheAcceleratorDof
+	Range       CacheRangeEntry
+}
+
+// acceleratorCacheBytes builds a one-image cache with accelerator info.
+func acceleratorCacheBytes(t *testing.T, change func(*acceleratorTables)) []byte {
+	t.Helper()
+	const base, mappings, images, tables, signature = 0x100000000, 0x300, 0x400, 0x600, 0x800
+	data := syntheticPrimaryBytes(t, layoutSelfContained, func(h *CacheHeader) {
+		h.MappingOffset, h.MappingCount = mappings, 1
+		h.ImagesOffsetOld, h.ImagesCountOld = images, 1
+		h.CodeSignatureOffset = signature
+		h.AccelerateInfoAddrUnusedOrDyldAddr = base + tables
+	})
+	data = append(data, make([]byte, 0x1000-len(data))...)
+	info := uint32(binary.Size(CacheAcceleratorInfo{}))
+	accel := acceleratorTables{
+		Info: CacheAcceleratorInfo{
+			Version: 1, ImageExtrasCount: 1, InitializersCount: 1, DofSectionsCount: 1,
+			RangeTableCount: 1, ImagesExtrasOffset: info, InitializersOffset: info + 32,
+			DofSectionsOffset: info + 40, RangeTableOffset: info + 56,
+			// Nothing reads these tables, so their sizes must not matter.
+			DepListCount: math.MaxUint32, ReExportCount: math.MaxUint32, DylibTrieSize: math.MaxUint32,
+		},
+		Extra:       CacheImageInfoExtra{ExportsTrieAddr: base + 0x900},
+		Initializer: CacheAcceleratorInitializer{FunctionOffset: 0x10},
+		DOF:         CacheAcceleratorDof{SectionAddress: base + 0x20, SectionSize: 8},
+		Range:       CacheRangeEntry{StartAddress: base + 0x30, Size: 4},
+	}
+	if change != nil {
+		change(&accel)
+	}
+	for offset, value := range map[int]any{
+		mappings: CacheMappingInfo{Address: base, Size: uint64(len(data))},
+		images:   CacheImageInfo{Address: base, PathFileOffset: 0x500},
+		tables:   accel,
+	} {
+		if _, err := binary.Encode(data[offset:], binary.LittleEndian, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := binary.Encode(data[signature:], binary.BigEndian, fakeCodeSignature); err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestParseCacheAcceleratorInfo(t *testing.T) {
+	f, err := NewFile(bytes.NewReader(acceleratorCacheBytes(t, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	img := f.Images[0]
+	if img.ExportsTrieAddr != 0x100000900 || img.Initializer != 0x100000010 ||
+		img.DOFSectionAddr != 0x100000020 || img.DOFSectionSize != 8 {
+		t.Errorf("image = %+v", img)
+	}
+	want := []rangeEntry{{StartAddr: 0x100000030, FileOffset: 0x30, Size: 4}}
+	if !slices.Equal(img.RangeEntries, want) {
+		t.Errorf("RangeEntries = %+v, want %+v", img.RangeEntries, want)
+	}
+}
+
+func TestParseCacheRejectsAcceleratorIndices(t *testing.T) {
+	for _, tt := range []struct {
+		want   string
+		change func(*acceleratorTables)
+	}{
+		{"ImageExtrasCount 2", func(a *acceleratorTables) { a.Info.ImageExtrasCount = 2 }},
+		{"initializer ImageIndex 1", func(a *acceleratorTables) { a.Initializer.ImageIndex = 1 }},
+		{"DOF ImageIndex 4294967295",
+			func(a *acceleratorTables) { a.DOF.ImageIndex = math.MaxUint32 }},
+		{"range entry ImageIndex 1", func(a *acceleratorTables) { a.Range.ImageIndex = 1 }},
+	} {
+		t.Run(tt.want, func(t *testing.T) {
+			_, err := NewFile(bytes.NewReader(acceleratorCacheBytes(t, tt.change)))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want one containing %q", err, tt.want)
+			}
+		})
+	}
+	t.Run("no mappings", func(t *testing.T) {
+		f := &File{Images: cacheImages{{}}}
+		err := f.setInitializer(mtypes.UUID{1}, CacheAcceleratorInitializer{FunctionOffset: 0x10})
+		if err == nil || !strings.Contains(err.Error(), "FunctionOffset 0x10") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+}
+
+func TestParseCacheRejectsOversizedPrimaryTables(t *testing.T) {
+	for _, tt := range []struct {
+		name, want string
+		layout     syntheticLayout
+		change     func(*CacheHeader)
+	}{
+		{"subcaches", "SubCacheArrayCount 268435456", layoutOneSubcache,
+			func(h *CacheHeader) { h.SubCacheArrayCount = hugeCount }},
+		{"old subcaches", "SubCacheArrayCount 268435456", layoutOneOldSubcache,
+			func(h *CacheHeader) { h.SubCacheArrayCount = hugeCount }},
+		{"TPRO mappings", "TPROMappingsCount 268435456", layoutSelfContained,
+			func(h *CacheHeader) { h.TPROMappingsCount = hugeCount }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := syntheticPrimaryBytes(t, tt.layout, tt.change)
+			checkRejectedCheaply(t, tt.want, func() error {
+				_, err := NewFile(bytes.NewReader(data))
+				return err
+			})
+		})
+	}
+}
+
+// stubIslandFile returns a cache with one stub island file of size bytes.
+func stubIslandFile(size int, codeSignatureOffset uint64) *File {
+	f := fileReading(make([]byte, size))
+	f.SubCacheInfo = []SubcacheEntry{{UUID: f.UUID}}
+	f.Headers = map[mtypes.UUID]CacheHeader{f.UUID: {CodeSignatureOffset: codeSignatureOffset}}
+	f.MappingsWithSlideInfo = map[mtypes.UUID]cacheMappingsWithSlideInfo{f.UUID: {{
+		CacheMappingAndSlideInfo: CacheMappingAndSlideInfo{Flags: DYLD_CACHE_MAPPING_TEXT_STUBS}}}}
+	return f
+}
+
+func TestStubIslandBounds(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		codeSignatureOffset uint64
+		want                string // empty accepts the island
+	}{
+		{"no stubs", 0x4000, ""},
+		{"ends at end of file", 0x4010, ""},
+		{"no signature", 0, "CodeSignatureOffset 0x0 is before the first stub"},
+		{"before stubs", 0x3fff, "CodeSignatureOffset 0x3fff is before the first stub"},
+		{"past end of file", 0x4011, "CodeSignatureOffset 0x4011"},
+		{"far past end of file", 4 << 30, "CodeSignatureOffset 0x100000000"},
+		{"overflow", math.MaxUint64, "CodeSignatureOffset 0xffffffffffffffff"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := stubIslandFile(0x4010, tt.codeSignatureOffset)
+			for _, parse := range []func() error{
+				f.ParseStubIslands,
+				func() error { _, err := f.GetStubIslandPointerSlots(); return err },
+			} {
+				if tt.want != "" {
+					checkRejectedCheaply(t, tt.want, parse)
+				} else if err := parse(); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+}
+
+func TestVersionedTablesRejectOversizedCounts(t *testing.T) {
+	const base, offset = 0x1000, 0x10
+	for _, tt := range []struct {
+		name, want string
+		size       uint64 // the header's size for the whole table
+		parse      func(*File) error
+	}{
+		{"prewarming", "prewarming header Count 268435456", 0x20, (*File).ParsePrewarmData},
+		{"prewarming, huge size", "prewarming header Count 268435456",
+			math.MaxInt64, (*File).ParsePrewarmData},
+		{"function variants", "function variant info Count 268435456",
+			0x40, (*File).ParseFunctionVariantInfo},
+		{"function variants, huge size", "function variant info Count 268435456",
+			math.MaxInt64, (*File).ParseFunctionVariantInfo},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := make([]byte, 0x100)
+			binary.LittleEndian.PutUint32(data[offset:], 1)
+			countField := data[offset+4:]
+			f := fileReading(data)
+			f.Headers = map[mtypes.UUID]CacheHeader{f.UUID: {
+				MappingOffset: math.MaxUint32, SharedRegionStart: base,
+				PrewarmingDataOffset: offset, PrewarmingDataSize: tt.size,
+				FunctionVariantInfoAddr: base + offset, FunctionVariantInfoSize: tt.size,
+			}}
+			f.Mappings = map[mtypes.UUID]cacheMappings{f.UUID: {{
+				Address: base, Size: uint64(len(data))}}}
+			binary.LittleEndian.PutUint32(countField, 1)
+			if err := tt.parse(f); err != nil {
+				t.Fatalf("one entry: %v", err)
+			}
+			binary.LittleEndian.PutUint32(countField, hugeCount)
+			checkRejectedCheaply(t, tt.want, func() error { return tt.parse(f) })
+		})
+	}
+}
+
+func TestSlideInfoRejectsOversizedTables(t *testing.T) {
+	const starts = 1 << 31
+	for _, tt := range []struct {
+		name, want string
+		size       uint64 // SlideInfoSize; zero means the header does not give one
+		header     any
+	}{
+		{"entries", "EntriesCount 268435456", 0, CacheSlideInfo{Version: 1, EntriesCount: hugeCount}},
+		{"toc", "TocCount 2147483648", 0, CacheSlideInfo{Version: 1, TocCount: starts}},
+		{"v2 starts", "PageStartsCount 2147483648", 0,
+			CacheSlideInfo2{Version: 2, PageStartsCount: starts}},
+		{"v2 extras", "PageExtrasCount 2147483648", 0,
+			CacheSlideInfo2{Version: 2, PageExtrasCount: starts}},
+		{"v5 starts", "PageStartsCount 2147483648", 0,
+			CacheSlideInfo5{Version: 5, PageStartsCount: starts}},
+		{"entries, huge size", "EntriesCount 268435456", math.MaxInt64,
+			CacheSlideInfo{Version: 1, EntriesCount: hugeCount}},
+		{"starts, huge size", "PageStartsCount 2147483648", math.MaxInt64,
+			CacheSlideInfo3{Version: 3, PageStartsCount: starts}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := make([]byte, 0x100)
+			if _, err := binary.Encode(data[0x40:], binary.LittleEndian, tt.header); err != nil {
+				t.Fatal(err)
+			}
+			f := fileReading(data)
+			mapping := &CacheMappingWithSlideInfo{CacheMappingAndSlideInfo: CacheMappingAndSlideInfo{
+				SlideInfoOffset: 0x40, SlideInfoSize: tt.size}}
+			checkRejectedCheaply(t, tt.want, func() error {
+				_, err := f.GetRebaseInfoForPages(f.UUID, mapping, 0, 0)
+				return err
+			})
+		})
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -393,4 +394,16 @@ func TestFindPublicSymForAddressUsesParsedSymbols(t *testing.T) {
 	if sym, err := f.FindPublicSymForAddress(0x1000); err != nil || sym.Name != "_foo" {
 		t.Fatalf("symbol = %+v, %v; want _foo", sym, err)
 	}
+}
+
+func TestGetExportTrieSymbolsRejectsOversizedTrie(t *testing.T) {
+	f := fileReading(make([]byte, 0x40))
+	f.Mappings = map[types.UUID]cacheMappings{f.UUID: {{Address: 0x1000, Size: 0x40}}}
+	img := &CacheImage{Name: "/usr/lib/libSynthetic.dylib", cache: f, cuuid: f.UUID}
+	img.CacheImageInfoExtra = CacheImageInfoExtra{
+		ExportsTrieAddr: 0x1010, ExportsTrieSize: math.MaxUint32}
+	checkRejectedCheaply(t, "export trie size 4294967295", func() error {
+		_, err := f.GetExportTrieSymbols(img)
+		return err
+	})
 }

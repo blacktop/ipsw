@@ -39,19 +39,23 @@ func slideCacheFixture(t *testing.T, version uint32) (*File, *CacheMappingWithSl
 	var header any
 	starts := []uint16{0xffff, 0x18}
 	var extras []uint16
+	tables := 1
 	switch version {
 	case 1:
+		tables = 2
 		header = CacheSlideInfo{Version: 1, TocOffset: 24, TocCount: 2, EntriesOffset: 28, EntriesCount: 1, EntriesSize: 0}
 		starts = []uint16{0, 0}
 	case 2:
 		header = CacheSlideInfo2{Version: 2, PageSize: 0x1000, PageStartsOffset: 40, PageStartsCount: 2, PageExtrasOffset: 44, PageExtrasCount: 1, DeltaMask: 0xc000000000000000}
 		starts = []uint16{DYLD_CACHE_SLIDE_PAGE_ATTR_NO_REBASE, DYLD_CACHE_SLIDE_PAGE_ATTR_EXTRA}
+		tables = 2
 		extras = []uint16{DYLD_CACHE_SLIDE_PAGE_ATTR_END | 0x18/4}
 	case 3:
 		header = CacheSlideInfo3{Version: 3, PageSize: 0x1000, PageStartsCount: 2}
 	case 4:
 		header = CacheSlideInfo4{Version: 4, PageSize: 0x1000, PageStartsOffset: 40, PageStartsCount: 2, PageExtrasOffset: 44, PageExtrasCount: 1, DeltaMask: 0xc0000000}
 		starts = []uint16{DYLD_CACHE_SLIDE4_PAGE_NO_REBASE, DYLD_CACHE_SLIDE4_PAGE_USE_EXTRA}
+		tables = 2
 		extras = []uint16{DYLD_CACHE_SLIDE4_PAGE_EXTRA_END | 0x18/4}
 	case 5:
 		header = CacheSlideInfo5{Version: 5, PageSize: 0x1000, PageStartsCount: 2}
@@ -74,7 +78,8 @@ func slideCacheFixture(t *testing.T, version uint32) (*File, *CacheMappingWithSl
 	tracker := &slideReadTracker{data: data}
 	f.r[f.UUID] = tracker
 	f.AddressToSymbol.Set(0x18000, "target")
-	return f, mapping, tracker, info.Len() + 4
+	// The version is read twice, and each table's last byte is read before the table.
+	return f, mapping, tracker, info.Len() + 4 + tables
 }
 
 func TestSlideMetadataSharedAcrossConcurrentWalks(t *testing.T) {
@@ -153,11 +158,11 @@ func TestSlideHeaderOnlyAndMixedVersions(t *testing.T) {
 	if tracker.metadataBytes != reads {
 		t.Fatal("header reread")
 	}
-	if _, err := f.GetRebaseInfoForPages(f.UUID, mapping, 0, 0); err != io.EOF {
+	if _, err := f.GetRebaseInfoForPages(f.UUID, mapping, 0, 0); !errors.Is(err, io.EOF) {
 		t.Fatalf("truncated table: %v", err)
 	}
 	reads = tracker.metadataBytes
-	if _, err := f.GetRebaseInfoForPages(f.UUID, mapping, 0, 0); err != io.EOF {
+	if _, err := f.GetRebaseInfoForPages(f.UUID, mapping, 0, 0); !errors.Is(err, io.EOF) {
 		t.Fatalf("cached table error: %v", err)
 	}
 	if tracker.metadataBytes != reads {

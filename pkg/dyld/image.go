@@ -1170,12 +1170,14 @@ func (i *CacheImage) localNlistBuffer() (types.UUID, []byte, int, error) {
 	if i.cache.Headers[uuid].LocalSymbolsOffset == 0 {
 		return uuid, nil, 0, ErrNoLocals
 	}
-	count := int(i.cache.Images[i.Index].NlistCount)
+	entry := i.cache.Images[i.Index].CacheLocalSymbolsEntry64
 	size := nlistSize(i.cache.Is64bit())
-	offset := int64(i.cache.LocalSymInfo.NListFileOffset) +
-		int64(i.cache.Images[i.Index].NlistStartIndex)*int64(size)
-	buf := make([]byte, count*size)
-	if _, err := i.cache.r[uuid].ReadAt(buf, offset); err != nil {
+	// These fields are 32-bit, so 64-bit arithmetic on them cannot overflow or go negative.
+	offset := int64(i.cache.LocalSymInfo.NListFileOffset) + int64(entry.NlistStartIndex)*int64(size)
+	sr := io.NewSectionReader(i.cache.r[uuid], offset, math.MaxInt64-offset)
+	buf, err := readArray[byte](sr, i.cache.ByteOrder, uint64(entry.NlistCount)*uint64(size),
+		fmt.Sprintf("NlistCount %d at NlistStartIndex %d", entry.NlistCount, entry.NlistStartIndex))
+	if err != nil {
 		return uuid, nil, 0, fmt.Errorf("failed to read nlist entries for %s: %w", filepath.Base(i.Name), err)
 	}
 	if len(buf) == 0 {

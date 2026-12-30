@@ -929,25 +929,11 @@ func (f *File) parseCache(r io.ReaderAt, uuid mtypes.UUID, size int64) error {
 					if err := binary.Read(sr, f.ByteOrder, &f.AcceleratorInfo); err != nil {
 						return err
 					}
-					// Read dyld 16-bit array of sorted image indexes.
-					sr.Seek(accelInfoPtr+int64(f.AcceleratorInfo.BottomUpListOffset), io.SeekStart)
-					bottomUpList := make([]uint16, f.AcceleratorInfo.ImageExtrasCount)
-					if err := binary.Read(sr, f.ByteOrder, bottomUpList); err != nil {
-						return err
-					}
-					// Read dyld 16-bit array of dependencies.
-					sr.Seek(accelInfoPtr+int64(f.AcceleratorInfo.DepListOffset), io.SeekStart)
-					depList := make([]uint16, f.AcceleratorInfo.DepListCount)
-					if err := binary.Read(sr, f.ByteOrder, depList); err != nil {
-						return err
-					}
-					// Read dyld 16-bit array of re-exports.
-					sr.Seek(accelInfoPtr+int64(f.AcceleratorInfo.ReExportListOffset), io.SeekStart)
-					reExportList := make([]uint16, f.AcceleratorInfo.ReExportCount)
-					if err := binary.Read(sr, f.ByteOrder, reExportList); err != nil {
-						return err
-					}
 					// Read dyld image info extras.
+					if uint64(f.AcceleratorInfo.ImageExtrasCount) > uint64(len(f.Images)) {
+						return fmt.Errorf("accelerator info ImageExtrasCount %d exceeds the %d images",
+							f.AcceleratorInfo.ImageExtrasCount, len(f.Images))
+					}
 					sr.Seek(accelInfoPtr+int64(f.AcceleratorInfo.ImagesExtrasOffset), io.SeekStart)
 					for i := uint32(0); i != f.AcceleratorInfo.ImageExtrasCount; i++ {
 						imgXtrInfo := CacheImageInfoExtra{}
@@ -964,7 +950,9 @@ func (f *File) parseCache(r io.ReaderAt, uuid mtypes.UUID, size int64) error {
 							return err
 						}
 						// fmt.Printf("  image[%3d] 0x%X\n", accelInit.ImageIndex, f.Mappings[0].Address+uint64(accelInit.FunctionOffset))
-						f.Images[accelInit.ImageIndex].Initializer = f.Mappings[uuid][0].Address + uint64(accelInit.FunctionOffset)
+						if err := f.setInitializer(uuid, accelInit); err != nil {
+							return err
+						}
 					}
 					// Read dyld DOF sections list.
 					sr.Seek(accelInfoPtr+int64(f.AcceleratorInfo.DofSectionsOffset), io.SeekStart)
@@ -974,8 +962,12 @@ func (f *File) parseCache(r io.ReaderAt, uuid mtypes.UUID, size int64) error {
 							return err
 						}
 						// fmt.Printf("  image[%3d] 0x%X -> 0x%X\n", accelDOF.ImageIndex, accelDOF.SectionAddress, accelDOF.SectionAddress+uint64(accelDOF.SectionSize))
-						f.Images[accelDOF.ImageIndex].DOFSectionAddr = accelDOF.SectionAddress
-						f.Images[accelDOF.ImageIndex].DOFSectionSize = accelDOF.SectionSize
+						image, err := f.imageAt("accelerator info DOF ImageIndex", uint64(accelDOF.ImageIndex))
+						if err != nil {
+							return err
+						}
+						image.DOFSectionAddr = accelDOF.SectionAddress
+						image.DOFSectionSize = accelDOF.SectionSize
 					}
 					// Read dyld offset to start of ss.
 					sr.Seek(accelInfoPtr+int64(f.AcceleratorInfo.RangeTableOffset), io.SeekStart)
@@ -989,17 +981,15 @@ func (f *File) parseCache(r io.ReaderAt, uuid mtypes.UUID, size int64) error {
 						if err != nil {
 							return fmt.Errorf("failed to get range entry's file offset: %v", err)
 						}
-						f.Images[rEntry.ImageIndex].RangeEntries = append(f.Images[rEntry.ImageIndex].RangeEntries, rangeEntry{
+						image, err := f.imageAt("accelerator info range entry ImageIndex", uint64(rEntry.ImageIndex))
+						if err != nil {
+							return err
+						}
+						image.RangeEntries = append(image.RangeEntries, rangeEntry{
 							StartAddr:  rEntry.StartAddress,
 							FileOffset: offset,
 							Size:       rEntry.Size,
 						})
-					}
-					// Read dyld trie containing all dylib paths.
-					sr.Seek(accelInfoPtr+int64(f.AcceleratorInfo.DylibTrieOffset), io.SeekStart)
-					dylibTrie := make([]byte, f.AcceleratorInfo.DylibTrieSize)
-					if _, err := io.ReadFull(sr, dylibTrie); err != nil {
-						return err
 					}
 				}
 			}
@@ -1041,39 +1031,75 @@ func (f *File) parseCache(r io.ReaderAt, uuid mtypes.UUID, size int64) error {
 	}
 	if f.Headers[uuid].SubCacheArrayCount > 0 {
 		sr.Seek(int64(f.Headers[uuid].SubCacheArrayOffset), io.SeekStart)
-		f.SubCacheInfo = make([]SubcacheEntry, f.Headers[uuid].SubCacheArrayCount)
-		// TODO: gross hack to read the subcache info for pre iOS 16.
-		if f.Headers[f.UUID].MappingOffset >= 0x200 {
-			subCacheInfo := make([]subcacheEntry, f.Headers[uuid].SubCacheArrayCount)
-			if err := binary.Read(sr, f.ByteOrder, subCacheInfo); err != nil {
-				return err
-			}
-			for idx, scinfo := range subCacheInfo {
-				f.SubCacheInfo[idx].UUID = scinfo.UUID
-				f.SubCacheInfo[idx].CacheVMOffset = scinfo.CacheVMOffset
-				f.SubCacheInfo[idx].Extention = string(bytes.Trim(scinfo.FileSuffix[:], "\x00"))
-			}
-		} else {
-			subCacheInfo := make([]subcacheEntryV1, f.Headers[uuid].SubCacheArrayCount)
-			if err := binary.Read(sr, f.ByteOrder, subCacheInfo); err != nil {
-				return err
-			}
-			for idx, scinfo := range subCacheInfo {
-				f.SubCacheInfo[idx].UUID = scinfo.UUID
-				f.SubCacheInfo[idx].CacheVMOffset = scinfo.CacheVMOffset
-			}
+		if err := f.readSubCacheInfo(sr, f.Headers[uuid]); err != nil {
+			return fmt.Errorf("failed to read subcache array: %w", err)
 		}
 	}
 
 	if f.Headers[uuid].MappingOffset >= 0x208 {
 		// read TPRO mapping info
 		sr.Seek(int64(f.Headers[uuid].TPROMappingsOffset), io.SeekStart)
-		f.TPROMappings = make([]TPROMapping, f.Headers[uuid].TPROMappingsCount)
-		if err := binary.Read(sr, f.ByteOrder, f.TPROMappings); err != nil {
-			return fmt.Errorf("failed to read DSC TPRO mappings (new in iOS18.0): %v", err)
+		count := uint64(f.Headers[uuid].TPROMappingsCount)
+		f.TPROMappings, err = readArray[TPROMapping](
+			sr, f.ByteOrder, count, fmt.Sprintf("TPROMappingsCount %d", count))
+		if err != nil {
+			return fmt.Errorf("failed to read DSC TPRO mappings (new in iOS18.0): %w", err)
 		}
 	}
 
+	return nil
+}
+
+// imageAt returns the image that a table's index field, named by what, refers to.
+func (f *File) imageAt(what string, index uint64) (*CacheImage, error) {
+	if index >= uint64(len(f.Images)) {
+		return nil, fmt.Errorf("%s %d is out of range for %d images", what, index, len(f.Images))
+	}
+	return f.Images[index], nil
+}
+
+// setInitializer records an initializer, whose offset is relative to the first mapping.
+func (f *File) setInitializer(uuid mtypes.UUID, entry CacheAcceleratorInitializer) error {
+	image, err := f.imageAt("accelerator info initializer ImageIndex", uint64(entry.ImageIndex))
+	if err != nil {
+		return err
+	}
+	if len(f.Mappings[uuid]) == 0 {
+		return fmt.Errorf("accelerator info initializer FunctionOffset %#x: cache %s has no Mappings",
+			entry.FunctionOffset, uuid)
+	}
+	image.Initializer = f.Mappings[uuid][0].Address + uint64(entry.FunctionOffset)
+	return nil
+}
+
+// readSubCacheInfo reads the subcache array at the reader's current position.
+func (f *File) readSubCacheInfo(sr *io.SectionReader, header CacheHeader) error {
+	count := uint64(header.SubCacheArrayCount)
+	what := fmt.Sprintf("SubCacheArrayCount %d", count)
+	// TODO: gross hack to read the subcache info for pre iOS 16.
+	if header.MappingOffset < 0x200 {
+		entries, err := readArray[subcacheEntryV1](sr, f.ByteOrder, count, what)
+		if err != nil {
+			return err
+		}
+		f.SubCacheInfo = make([]SubcacheEntry, len(entries))
+		for idx, entry := range entries {
+			f.SubCacheInfo[idx] = SubcacheEntry{UUID: entry.UUID, CacheVMOffset: entry.CacheVMOffset}
+		}
+		return nil
+	}
+	entries, err := readArray[subcacheEntry](sr, f.ByteOrder, count, what)
+	if err != nil {
+		return err
+	}
+	f.SubCacheInfo = make([]SubcacheEntry, len(entries))
+	for idx, entry := range entries {
+		f.SubCacheInfo[idx] = SubcacheEntry{
+			UUID:          entry.UUID,
+			CacheVMOffset: entry.CacheVMOffset,
+			Extention:     string(bytes.Trim(entry.FileSuffix[:], "\x00")),
+		}
+	}
 	return nil
 }
 
@@ -1154,18 +1180,32 @@ func (f *File) ParseImageArrays() error {
 	return nil
 }
 
+// stubIslandOffset is the file offset of the first stub in a stub island cache file.
+const stubIslandOffset = 0x4000
+
+// readStubIsland reads the stubs, which end at the cache file's code signature.
+func (f *File) readStubIsland(uuid mtypes.UUID) ([]byte, error) {
+	end := f.Headers[uuid].CodeSignatureOffset
+	if end < stubIslandOffset {
+		return nil, fmt.Errorf("CodeSignatureOffset %#x is before the first stub at %#x",
+			end, stubIslandOffset)
+	}
+	sr := io.NewSectionReader(f.r[uuid], stubIslandOffset, math.MaxInt64-stubIslandOffset)
+	return readArray[byte](sr, f.ByteOrder, end-stubIslandOffset,
+		fmt.Sprintf("stub island ending at CodeSignatureOffset %#x", end))
+}
+
 func (f *File) ParseStubIslands() error {
 	for _, sc := range f.SubCacheInfo {
 		for _, mapping := range f.MappingsWithSlideInfo[sc.UUID] {
 			if mapping.Flags.IsTextStubs() {
 				// found a stub island
-				dat := make([]byte, f.Headers[sc.UUID].CodeSignatureOffset-0x4000)
-				if _, err := f.r[sc.UUID].ReadAt(dat, 0x4000); err != nil {
-					return fmt.Errorf("ParseStubIslands: failed to read stub island data: %v", err)
+				dat, err := f.readStubIsland(sc.UUID)
+				if err != nil {
+					return fmt.Errorf("ParseStubIslands: failed to read stub island data: %w", err)
 				}
-				stubs, err := disass.ParseStubsASM(dat, mapping.Address+0x4000, func(u uint64) (uint64, error) {
-					return f.ReadPointerAtAddress(u)
-				})
+				stubs, err := disass.ParseStubsASM(
+					dat, mapping.Address+stubIslandOffset, f.ReadPointerAtAddress)
 				if err != nil {
 					return fmt.Errorf("ParseStubIslands: failed to parse stub island assembly: %v", err)
 				}
@@ -1184,13 +1224,12 @@ func (f *File) GetStubIslandPointerSlots() (map[uint64]uint64, error) {
 			if !mapping.Flags.IsTextStubs() {
 				continue
 			}
-			dat := make([]byte, f.Headers[sc.UUID].CodeSignatureOffset-0x4000)
-			if _, err := f.r[sc.UUID].ReadAt(dat, 0x4000); err != nil {
-				return nil, fmt.Errorf("GetStubIslandPointerSlots: failed to read stub island data: %v", err)
+			dat, err := f.readStubIsland(sc.UUID)
+			if err != nil {
+				return nil, fmt.Errorf("GetStubIslandPointerSlots: failed to read stub island data: %w", err)
 			}
-			stubs, err := disass.ParseStubsASM(dat, mapping.Address+0x4000, func(u uint64) (uint64, error) {
-				return u, nil
-			})
+			stubs, err := disass.ParseStubsASM(dat, mapping.Address+stubIslandOffset,
+				func(u uint64) (uint64, error) { return u, nil })
 			if err != nil {
 				return nil, fmt.Errorf("GetStubIslandPointerSlots: failed to parse stub island assembly: %v", err)
 			}
@@ -1222,9 +1261,10 @@ func (f *File) ParsePrewarmData() error {
 		if err := binary.Read(sr, f.ByteOrder, &pw.Count); err != nil {
 			return fmt.Errorf("failed to read prewarming header count: %v", err)
 		}
-		pw.Entries = make([]PrewarmingEntry, pw.Count)
-		if err := binary.Read(sr, f.ByteOrder, &pw.Entries); err != nil {
-			return fmt.Errorf("failed to read prewarming entries: %v", err)
+		pw.Entries, err = readArray[PrewarmingEntry](
+			sr, f.ByteOrder, uint64(pw.Count), fmt.Sprintf("prewarming header Count %d", pw.Count))
+		if err != nil {
+			return fmt.Errorf("failed to read prewarming entries: %w", err)
 		}
 		f.prewarmData = &pw
 		return nil
@@ -1254,9 +1294,10 @@ func (f *File) ParseFunctionVariantInfo() error {
 		if err := binary.Read(sr, f.ByteOrder, &fv.Count); err != nil {
 			return fmt.Errorf("failed to read function variant info count: %v", err)
 		}
-		fv.Entries = make([]CacheFunctionVariantEntry, fv.Count)
-		if err := binary.Read(sr, f.ByteOrder, &fv.Entries); err != nil {
-			return fmt.Errorf("failed to read function variant entries: %v", err)
+		fv.Entries, err = readArray[CacheFunctionVariantEntry](
+			sr, f.ByteOrder, uint64(fv.Count), fmt.Sprintf("function variant info Count %d", fv.Count))
+		if err != nil {
+			return fmt.Errorf("failed to read function variant entries: %w", err)
 		}
 		return nil
 	}
@@ -1386,20 +1427,18 @@ func (f *File) loadSlideInfo(uuid mtypes.UUID, mapping *CacheMappingWithSlideInf
 
 func (c *cachedSlideInfo) readTables(reader io.ReaderAt, mapping *CacheMappingWithSlideInfo) error {
 	sr := io.NewSectionReader(reader, int64(mapping.SlideInfoOffset), 1<<63-1-int64(mapping.SlideInfoOffset))
-	readStarts := func(offset, count uint32) ([]uint16, error) {
+	readStarts := func(field string, offset, count uint32) ([]uint16, error) {
 		if mapping.SlideInfoSize != 0 && (uint64(offset) > mapping.SlideInfoSize || uint64(count)*2 > mapping.SlideInfoSize-uint64(offset)) {
 			return nil, io.ErrUnexpectedEOF
 		}
 		if _, err := sr.Seek(int64(offset), io.SeekStart); err != nil {
 			return nil, err
 		}
-		values := make([]uint16, count)
-		if err := binary.Read(sr, binary.LittleEndian, values); err != nil {
-			return nil, err
-		}
-		return values, nil
+		return readArray[uint16](
+			sr, binary.LittleEndian, uint64(count), fmt.Sprintf("slide info %s %d", field, count))
 	}
 	var startsOffset, startsCount, extrasOffset, extrasCount uint32
+	startsField := "PageStartsCount"
 	switch h := c.header.(type) {
 	case CacheSlideInfo:
 		if mapping.SlideInfoSize != 0 && (uint64(h.EntriesOffset) > mapping.SlideInfoSize || uint64(h.EntriesCount)*128 > mapping.SlideInfoSize-uint64(h.EntriesOffset)) {
@@ -1408,13 +1447,17 @@ func (c *cachedSlideInfo) readTables(reader io.ReaderAt, mapping *CacheMappingWi
 		if _, err := sr.Seek(int64(h.EntriesOffset), io.SeekStart); err != nil {
 			return err
 		}
+		if err := checkArrayExtent(sr, uint64(binary.Size(CacheSlideInfoEntry{})),
+			uint64(h.EntriesCount), fmt.Sprintf("slide info EntriesCount %d", h.EntriesCount)); err != nil {
+			return err
+		}
 		c.entries = make([]CacheSlideInfoEntry, h.EntriesCount)
 		for i := range c.entries {
 			if _, err := io.ReadFull(sr, c.entries[i].bits[:]); err != nil {
 				return err
 			}
 		}
-		startsOffset, startsCount = h.TocOffset, h.TocCount
+		startsField, startsOffset, startsCount = "TocCount", h.TocOffset, h.TocCount
 	case CacheSlideInfo2:
 		startsOffset, startsCount = h.PageStartsOffset, h.PageStartsCount
 		extrasOffset, extrasCount = h.PageExtrasOffset, h.PageExtrasCount
@@ -1427,12 +1470,12 @@ func (c *cachedSlideInfo) readTables(reader io.ReaderAt, mapping *CacheMappingWi
 		startsOffset, startsCount = uint32(binary.Size(h)), h.PageStartsCount
 	}
 	var err error
-	c.starts, err = readStarts(startsOffset, startsCount)
+	c.starts, err = readStarts(startsField, startsOffset, startsCount)
 	if err != nil {
 		return err
 	}
 	if extrasCount != 0 {
-		c.extras, err = readStarts(extrasOffset, extrasCount)
+		c.extras, err = readStarts("PageExtrasCount", extrasOffset, extrasCount)
 	}
 	return err
 }
@@ -1831,13 +1874,6 @@ func patchRange[T any](table []T, start, count uint32, what string) ([]T, error)
 	return table[start:end:end], nil
 }
 
-func (f *File) patchImage(index int) (*CacheImage, error) {
-	if index >= len(f.Images) {
-		return nil, fmt.Errorf("patch table index %d exceeds %d images", index, len(f.Images))
-	}
-	return f.Images[index], nil
-}
-
 // patchTableAt reads a table from whichever cache file maps addr.
 func patchTableAt[T any](f *File, addr, count uint64, what string) ([]T, error) {
 	uuid, off, err := f.GetOffset(addr)
@@ -1891,7 +1927,7 @@ func (f *File) parsePatchInfoV1() error {
 		if patch.PatchExportsCount == 0 {
 			continue
 		}
-		image, err := f.patchImage(i)
+		image, err := f.imageAt("patch table index", uint64(i))
 		if err != nil {
 			return err
 		}
@@ -2004,7 +2040,7 @@ func (t *patchTables[L, G]) addClientExports(
 		if total == 0 {
 			continue
 		}
-		image, err := f.patchImage(i)
+		image, err := f.imageAt("patch table index", uint64(i))
 		if err != nil {
 			return err
 		}
@@ -2062,7 +2098,7 @@ func (t *patchTables[L, G]) addGotExports(
 		if len(exports) == 0 {
 			continue
 		}
-		image, err := f.patchImage(i)
+		image, err := f.imageAt("patch table index", uint64(i))
 		if err != nil {
 			return err
 		}

@@ -163,9 +163,10 @@ func (f *File) GetExportTrieSymbols(i *CacheImage) ([]trie.TrieExport, error) {
 		return nil, fmt.Errorf("failed to seek to export trie offset in cache: %v", err)
 	}
 
-	exportTrie := make([]byte, eTrieSize)
-	if _, err := io.ReadFull(sr, exportTrie); err != nil {
-		return nil, fmt.Errorf("failed to read export trie data: %v", err)
+	exportTrie, err := readArray[byte](
+		sr, f.ByteOrder, eTrieSize, fmt.Sprintf("export trie size %d", eTrieSize))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read export trie data: %w", err)
 	}
 
 	syms, err := parseTrieExports(exportTrie, i.LoadAddress)

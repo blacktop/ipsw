@@ -109,7 +109,6 @@ func GetDscPathsInMount(mountPoint string, driverKit, all bool) ([]string, error
 // GetDscPathsInMountStrict returns the main caches in a complete, validated
 // cache-file inventory. Names and locations do not determine cache identity.
 func GetDscPathsInMountStrict(mountPoint string, driverKit, all bool) ([]string, error) {
-	const maxCacheFiles = 4096
 	mountPoint = utils.MountedFilesystemRoot(mountPoint)
 	headers := make(map[string]CacheHeader)
 	uuids := make(map[types.UUID]string)
@@ -127,9 +126,6 @@ func GetDscPathsInMountStrict(mountPoint string, driverKit, all bool) ([]string,
 		}
 		if header == nil {
 			return nil
-		}
-		if len(paths) == maxCacheFiles {
-			return fmt.Errorf("cache inventory exceeds %d files at %s", maxCacheFiles, strictDscPath(mountPoint, name))
 		}
 		if prior, exists := uuids[header.UUID]; exists {
 			return fmt.Errorf("cache %s duplicates UUID of %s", strictDscPath(mountPoint, name), strictDscPath(mountPoint, prior))
