@@ -20,8 +20,6 @@ type Config struct {
 }
 
 func GetAllStructs(path string) (map[string]*dwf.StructType, error) {
-	types := make(map[string]*dwf.StructType)
-
 	m, err := macho.Open(path)
 	if err != nil {
 		return nil, err
@@ -33,37 +31,37 @@ func GetAllStructs(path string) (map[string]*dwf.StructType, error) {
 		return nil, err
 	}
 
+	return allStructs(df)
+}
+
+func allStructs(df *dwf.Data) (map[string]*dwf.StructType, error) {
+	types := make(map[string]*dwf.StructType)
 	r := df.Reader()
 
 	for {
 		entry, err := r.Next()
 		if err != nil {
-			break
+			return nil, fmt.Errorf("failed to read DWARF entry: %w", err)
 		}
 		if entry == nil {
-			break
+			return types, nil
 		}
-
-		var st *dwf.StructType
-		if entry.Tag == dwf.TagStructType {
-			typ, err := df.Type(entry.Offset)
-			if err != nil {
-				continue
-			}
-			st = typ.(*dwf.StructType)
-			if st.Incomplete {
-				continue
-			}
-			types[st.StructName] = st
+		if entry.Tag != dwf.TagStructType {
+			continue
 		}
+		typ, err := df.Type(entry.Offset)
+		if err != nil {
+			continue
+		}
+		st, ok := typ.(*dwf.StructType)
+		if !ok || st.Incomplete {
+			continue
+		}
+		types[st.StructName] = st
 	}
-
-	return types, nil
 }
 
 func GetAllEnums(path string) (map[string]*dwf.EnumType, error) {
-	enums := make(map[string]*dwf.EnumType)
-
 	m, err := macho.Open(path)
 	if err != nil {
 		return nil, err
@@ -75,28 +73,34 @@ func GetAllEnums(path string) (map[string]*dwf.EnumType, error) {
 		return nil, err
 	}
 
+	return allEnums(df)
+}
+
+func allEnums(df *dwf.Data) (map[string]*dwf.EnumType, error) {
+	enums := make(map[string]*dwf.EnumType)
 	r := df.Reader()
 
 	for {
 		entry, err := r.Next()
 		if err != nil {
-			break
+			return nil, fmt.Errorf("failed to read DWARF entry: %w", err)
 		}
 		if entry == nil {
-			break
+			return enums, nil
 		}
-
-		if entry.Tag == dwf.TagEnumerationType {
-			typ, err := df.Type(entry.Offset)
-			if err != nil {
-				continue
-			}
-			enum := typ.(*dwf.EnumType)
-			enums[enum.EnumName] = enum
+		if entry.Tag != dwf.TagEnumerationType {
+			continue
 		}
+		typ, err := df.Type(entry.Offset)
+		if err != nil {
+			continue
+		}
+		enum, ok := typ.(*dwf.EnumType)
+		if !ok {
+			continue
+		}
+		enums[enum.EnumName] = enum
 	}
-
-	return enums, nil
 }
 
 func fileAt(fs []*dwf.LineFile, idx int64) (string, bool) {
@@ -264,25 +268,37 @@ func GetType(path, name string, showOffsets bool) (typeMap map[string]string, er
 			return nil, fmt.Errorf("failed to get type for entry: %v", err)
 		}
 
-		switch t := typ.(type) {
-		case *dwf.StructType:
-			if t.Incomplete {
-				continue
-			}
-			typeMap[filename] = t.Defn(showOffsets)
-		case *dwf.ArrayType, *dwf.PtrType, *dwf.EnumType:
-			typeMap[filename] = t.String()
-		case *dwf.TypedefType:
-			if enum, ok := t.Type.(*dwf.EnumType); ok {
-				typeMap[filename] = fmt.Sprintf("typedef %s %s;", enum.String(), t.Name)
-			}
-			typeMap[filename] = fmt.Sprintf("typedef %s %s;", t.Type.Common().Name, t.Name)
-		default:
-			return nil, fmt.Errorf("did not find supported type: found %s; %s", entry.Tag, typ.String())
+		rendered, ok, err := formatType(entry.Tag, typ, showOffsets)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			typeMap[filename] = rendered
 		}
 	}
 
 	return typeMap, nil
+}
+
+func formatType(tag dwf.Tag, typ dwf.Type, showOffsets bool) (string, bool, error) {
+	switch t := typ.(type) {
+	case *dwf.StructType:
+		if t.Incomplete {
+			return "", false, nil
+		}
+		return t.Defn(showOffsets), true, nil
+	case *dwf.ArrayType, *dwf.PtrType, *dwf.EnumType:
+		return t.String(), true, nil
+	case *dwf.TypedefType:
+		if enum, ok := t.Type.(*dwf.EnumType); ok {
+			return fmt.Sprintf("typedef %s %s;", enum.String(), t.Name), true, nil
+		}
+		return fmt.Sprintf("typedef %s %s;", t.Type.Common().Name, t.Name), true, nil
+	default:
+		return "", false, fmt.Errorf(
+			"did not find supported type: found %s; %s", tag, typ.String(),
+		)
+	}
 }
 
 func DiffStructures(prevMachO, currMachO string, conf *Config) (string, error) {
