@@ -3,13 +3,19 @@ package crashlog
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
+	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/types"
+	"github.com/blacktop/ipsw/internal/model"
+	"github.com/blacktop/ipsw/pkg/dyld"
 	"github.com/blacktop/ipsw/pkg/signature"
 )
 
@@ -17,12 +23,23 @@ const (
 	fakeKernelBase  = 0xfffffe0007004000
 	fakeProcessBase = 0x100000000
 	fakeSlide       = 0x4000000
+	fakeCacheBase   = 0x180000000
+	fakeDylibBase   = fakeCacheBase + 0x1000
 )
 
-// writePanicMacho writes a Mach-O with functions at +0x800, +0x840 and +0x880, up
-// to +0x8c0, of which the first two have the symbols <prefix>_first and
-// <prefix>_second.
 func writePanicMacho(t *testing.T, path string, uuid types.UUID, base uint64, prefix string) {
+	t.Helper()
+	if err := os.WriteFile(path, panicMacho(t, uuid, base, prefix, 0), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// panicMacho returns a Mach-O, to be stored at fileOff of its file, with functions
+// at +0x800, +0x840 and +0x880, up to +0x8c0, of which the first two have the
+// symbols <prefix>_first and <prefix>_second.
+func panicMacho(
+	t *testing.T, uuid types.UUID, base uint64, prefix string, fileOff uint32,
+) []byte {
 	t.Helper()
 	data := make([]byte, 0x1000)
 	put := func(off int, value any) int {
@@ -34,27 +51,31 @@ func writePanicMacho(t *testing.T, path string, uuid types.UUID, base uint64, pr
 		return off + n
 	}
 	segment := types.Segment64{LoadCmd: types.LC_SEGMENT_64, Len: 72 + 2*80,
-		Addr: base, Memsz: 0x1000, Filesz: 0x1000, Nsect: 2}
+		Addr: base, Memsz: 0x1000, Offset: uint64(fileOff), Filesz: 0x1000, Nsect: 2}
 	copy(segment.Name[:], "__TEXT")
-	text := types.Section64{Addr: base + 0x800, Size: 0xc0, Offset: 0x800,
+	text := types.Section64{Addr: base + 0x800, Size: 0xc0, Offset: fileOff + 0x800,
 		Flags: types.PURE_INSTRUCTIONS}
 	copy(text.Name[:], "__text")
 	copy(text.Seg[:], "__TEXT")
-	constants := types.Section64{Addr: base + 0xa00, Size: 0x100, Offset: 0xa00}
+	constants := types.Section64{Addr: base + 0xa00, Size: 0x100, Offset: fileOff + 0xa00}
 	copy(constants.Name[:], "__const")
 	copy(constants.Seg[:], "__TEXT")
+	linkedit := types.Segment64{LoadCmd: types.LC_SEGMENT_64, Len: 72,
+		Addr: base + 0xc00, Memsz: 0x400, Offset: uint64(fileOff) + 0xc00, Filesz: 0x400}
+	copy(linkedit.Name[:], "__LINKEDIT")
 	strtab := "\x00_" + prefix + "_first\x00_" + prefix + "_second\x00"
 	second := uint32(len("\x00_" + prefix + "_first\x00"))
 
 	off := 0
 	for _, value := range []any{
 		types.FileHeader{Magic: types.Magic64, CPU: types.CPUArm64, Type: types.MH_EXECUTE,
-			NCommands: 4, SizeCommands: segment.Len + 24 + 24 + 16},
-		segment, text, constants,
+			NCommands: 5, SizeCommands: segment.Len + linkedit.Len + 24 + 24 + 16},
+		segment, text, constants, linkedit,
 		types.UUIDCmd{LoadCmd: types.LC_UUID, Len: 24, UUID: uuid},
 		types.SymtabCmd{LoadCmd: types.LC_SYMTAB, Len: 24,
-			Symoff: 0xc00, Nsyms: 2, Stroff: 0xd00, Strsize: uint32(len(strtab))},
-		types.LinkEditDataCmd{LoadCmd: types.LC_FUNCTION_STARTS, Len: 16, Offset: 0xe00, Size: 8},
+			Symoff: fileOff + 0xc00, Nsyms: 2, Stroff: fileOff + 0xd00, Strsize: uint32(len(strtab))},
+		types.LinkEditDataCmd{LoadCmd: types.LC_FUNCTION_STARTS, Len: 16,
+			Offset: fileOff + 0xe00, Size: 8},
 	} {
 		off = put(off, value)
 	}
@@ -68,9 +89,7 @@ func writePanicMacho(t *testing.T, path string, uuid types.UUID, base uint64, pr
 		Value: base + 0x840})
 	copy(data[0xd00:], strtab)
 	copy(data[0xe00:], []byte{0x80, 0x10, 0x40, 0x40, 0})
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	return data
 }
 
 // panicReport returns a synthetic report and the folder of its process's Mach-O.
@@ -194,8 +213,8 @@ func dropFunctionStarts(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	binary.LittleEndian.PutUint32(data[16:], 3)         // NCommands
-	binary.LittleEndian.PutUint32(data[20:], 232+24+24) // SizeCommands
+	binary.LittleEndian.PutUint32(data[16:], 4)            // NCommands
+	binary.LittleEndian.PutUint32(data[20:], 232+72+24+24) // SizeCommands
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -277,5 +296,194 @@ func TestSymbolicate210WithoutKernel(t *testing.T) {
 	}
 	if img := i.Payload.BinaryImages[1]; img.Name != "kernelcache" || img.Slide != 0x4000 {
 		t.Errorf("kernel image = %+v", img)
+	}
+}
+
+// Finding an image again, for example in its dSYM, must not end the search for
+// the others.
+func TestAddMachoCountsEachImageOnce(t *testing.T) {
+	i := &Ips{Config: &Config{}, Payload: IPSPayload{BinaryImages: []BinaryImage{
+		{Source: "Process", Base: fakeProcessBase, UUID: types.UUID{2}.String()},
+		{Source: "Process", Base: fakeProcessBase, UUID: types.UUID{3}.String()},
+	}}}
+	s := newPanicSymbolicator(i, "")
+	for _, step := range []struct {
+		uuid      byte
+		image     int
+		unlocated int
+	}{{2, 0, 1}, {2, 0, 1}, {3, 1, 0}} {
+		path := filepath.Join(t.TempDir(), "fake")
+		writePanicMacho(t, path, types.UUID{step.uuid}, fakeProcessBase, "fake")
+		m, err := macho.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		images := s.addMacho(path, m)
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if len(images) != 1 || images[0] != step.image || s.unlocated != step.unlocated ||
+			i.Payload.BinaryImages[step.image].Path != path {
+			t.Errorf("UUID %d: images = %v, unlocated = %d, want image %d and %d",
+				step.uuid, images, s.unlocated, step.image, step.unlocated)
+		}
+	}
+}
+
+// fakeDylibUUID returns the UUID of the only dylib of a fakeCache.
+func fakeDylibUUID(cache types.UUID) types.UUID { return types.UUID{0xd, cache[0]} }
+
+// fakeCache returns a shared cache with one dylib, made by panicMacho, at
+// fakeDylibBase.
+func fakeCache(t *testing.T, uuid types.UUID, prefix string) *dyld.File {
+	t.Helper()
+	const nameOffset, signatureOffset = 0xf00, 0xf80
+	header := dyld.CacheHeader{
+		MappingOffset: 0x800, MappingCount: 1, ImagesOffsetOld: 0x900, ImagesCountOld: 1,
+		ImagesTextOffset: 0xa00, ImagesTextCount: 1,
+		CodeSignatureOffset: signatureOffset, CodeSignatureSize: 12,
+		SlideInfoOffsetUnused: 1, // register the mapping for address lookups
+		UUID:                  uuid, SharedRegionStart: fakeCacheBase,
+	}
+	copy(header.Magic[:], "dyld_v1   arm64")
+	cache := make([]byte, 0x1000, 0x2000)
+	for off, value := range map[int]any{
+		0: header,
+		0x800: dyld.CacheMappingInfo{
+			Address: fakeCacheBase, Size: 0x2000, MaxProt: 5, InitProt: 5},
+		0xa00: dyld.CacheImageTextInfo{
+			UUID: fakeDylibUUID(uuid), LoadAddress: fakeDylibBase, TextSegmentSize: 0x1000,
+			PathOffset: nameOffset},
+		0x900:           dyld.CacheImageInfo{Address: fakeDylibBase, PathFileOffset: nameOffset},
+		signatureOffset: [3]uint32{0xc00cdefa, 0x0c000000, 0}, // an empty signature
+	} {
+		if _, err := binary.Encode(cache[off:], binary.LittleEndian, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copy(cache[nameOffset:], "/usr/lib/libfake.dylib")
+	cache = append(cache, panicMacho(t, fakeDylibUUID(uuid), fakeDylibBase, prefix, 0x1000)...)
+	f, err := dyld.NewFile(bytes.NewReader(cache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	return f
+}
+
+func TestSymbolicateSharedCacheFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		start  uint64 // of the cache, which an old one does not record
+		slide  uint64
+		offset uint64 // into the dylib
+		want   frameWant
+	}{
+		{"old", 0, 0, 0x844, frameWant{"_fake_second", 4, "libfake.dylib"}},
+		{"unslid", fakeCacheBase, 0, 0x844, frameWant{"_fake_second", 4, "libfake.dylib"}},
+		{"unslid start", fakeCacheBase, 0, 0x840, frameWant{"_fake_second", 0, "libfake.dylib"}},
+		{"slid", fakeCacheBase, fakeSlide, 0x844, frameWant{"_fake_second", 4, "libfake.dylib"}},
+		{"slid start", fakeCacheBase, fakeSlide, 0x840, frameWant{"_fake_second", 0, "libfake.dylib"}},
+		{"slid outside", fakeCacheBase, fakeSlide, 0x9000, frameWant{"", 0, "dyld_shared_cache"}},
+	} {
+		img := BinaryImage{UUID: types.UUID{4}.String(), Base: fakeCacheBase + tc.slide}
+		f := fakeCache(t, types.UUID{4}, "fake")
+		header := f.Headers[f.UUID]
+		header.SharedRegionStart = tc.start
+		f.Headers[f.UUID] = header
+		s := &panicSymbolicator{Ips: &Ips{Config: &Config{}}, dscs: []*dyld.File{f}}
+		frame := PanicFrame{ImageName: "dyld_shared_cache",
+			ImageOffset: fakeDylibBase + tc.offset + tc.slide}
+		if err := s.symbolicateSharedCacheFrame(&frame, &img); err != nil {
+			t.Fatal(err)
+		}
+		if frame.Slide != tc.slide {
+			t.Errorf("%s: slide = %#x, want %#x", tc.name, frame.Slide, tc.slide)
+		}
+		checkFrames(t, tc.name, []PanicFrame{frame}, []frameWant{tc.want})
+	}
+}
+
+// An image is a whole cache or, from the source SharedCacheLibrary, one dylib.
+func TestPeekUserFrameReadsMatchingCache(t *testing.T) {
+	caches := []*dyld.File{
+		fakeCache(t, types.UUID{5}, "other"), fakeCache(t, types.UUID{4}, "fake")}
+	for name, tc := range map[string]struct {
+		uuid  types.UUID
+		slide uint64
+	}{
+		"slid cache": {types.UUID{4}, fakeSlide},
+		"library":    {fakeDylibUUID(types.UUID{4}), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &panicSymbolicator{dscs: caches, Ips: &Ips{Config: &Config{PeekCount: 3},
+				Payload: IPSPayload{BinaryImages: []BinaryImage{{UUID: tc.uuid.String()}}}}}
+			base := fakeDylibBase + tc.slide
+			frame := PanicFrame{ImageOffset: base + 0x808, Slide: tc.slide}
+			s.peekUserFrame(&frame, nil)
+			checkPeek(t, frame, PanicFrame{PeekAddr: base + 0x804, PeekFrameIdx: 1,
+				PeekSymbols: map[uint64]string{base + 0x840: "_fake_second"}})
+		})
+	}
+}
+
+// symbolServer serves a shared cache, recorded to start at regionStart, whose only
+// dylib has one symbol, at +0x840.
+func symbolServer(t *testing.T, cache types.UUID, regionStart uint64) string {
+	t.Helper()
+	dylib := types.UUID{0xd}.String()
+	unslid := uint64(fakeDylibBase + 0x844)
+	replies := map[string]any{
+		"/v1/_ping":     nil,
+		"/v1/syms/ipsw": nil,
+		"/v1/syms/dsc/" + cache.String(): model.DyldSharedCache{
+			UUID: cache.String(), SharedRegionStart: regionStart},
+		fmt.Sprintf("/v1/syms/dsc/%s/%d", cache, unslid): model.Macho{
+			UUID: dylib, Path: model.Path{Path: "/usr/lib/libfake.dylib"}},
+		fmt.Sprintf("/v1/syms/%s/%d", dylib, unslid): model.Symbol{
+			Name: model.Name{Name: "_fake_second"}, Start: fakeDylibBase + 0x840},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply, ok := replies[r.URL.Path]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(reply); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+func TestSymbolicate210WithDatabaseSharedCache(t *testing.T) {
+	for _, tc := range []struct{ regionStart, slide uint64 }{
+		{fakeCacheBase, 0}, {fakeCacheBase, fakeSlide}, {0, 0}, // an old cache has no start
+	} {
+		thread := Thread{
+			UserFrames:   []PanicFrame{{ImageOffset: 0x1844}},
+			KernelFrames: []PanicFrame{{ImageIndex: 1}, {ImageIndex: 1 << 63}},
+		}
+		i := &Ips{Config: &Config{}, Payload: IPSPayload{
+			PanicString: "panic(cpu 0 caller 0x1): fake\n",
+			BinaryImages: []BinaryImage{{Source: "SharedCache", UUID: types.UUID{4}.String(),
+				Base: fakeCacheBase + tc.slide}},
+			ProcessByPid: map[int]Process{42: {ThreadByID: map[int]Thread{7: thread}}},
+		}}
+		url := symbolServer(t, types.UUID{4}, tc.regionStart)
+		if err := i.Symbolicate210WithDatabase(url); err != nil {
+			t.Fatal(err)
+		}
+		checkFrames(t, fmt.Sprintf("%+v", tc), thread.UserFrames,
+			[]frameWant{{"_fake_second", 4, "libfake.dylib"}})
+		if got := thread.UserFrames[0].Slide; got != tc.slide {
+			t.Errorf("%+v: slide = %#x", tc, got)
+		}
+		for _, frame := range thread.KernelFrames {
+			if frame.ImageOffset != 0 || frame.Symbol != "" {
+				t.Errorf("kernel frame = %+v, want it left raw", frame)
+			}
+		}
 	}
 }

@@ -440,11 +440,13 @@ func (s *panicSymbolicator) addMacho(path string, m *macho.File) (images []int) 
 		if !strings.EqualFold(img.UUID, uuid) {
 			continue
 		}
+		if img.Path == "" {
+			s.unlocated--
+		}
 		img.Path = path
 		img.Name = path
 		img.Slide = img.Base - m.GetBaseAddress()
 		s.addProcessFunctions(img, m)
-		s.unlocated--
 		images = append(images, idx)
 	}
 	return images
@@ -603,9 +605,7 @@ func (s *panicSymbolicator) symbolicateSharedCacheFrame(frame *PanicFrame, img *
 		if !strings.EqualFold(img.UUID, f.UUID.String()) {
 			continue // skip to next DSC
 		}
-		if start := f.Headers[f.UUID].SharedRegionStart; start != img.Base {
-			frame.Slide = img.Base - start
-		}
+		frame.setCacheSlide(f.Headers[f.UUID].SharedRegionStart, img.Base)
 		if err := s.symbolicateDylibFrame(frame, f); err != nil {
 			return err
 		}
@@ -627,9 +627,28 @@ func (s *panicSymbolicator) symbolicateLooseFrame(frame *PanicFrame) {
 	}
 }
 
+// setCacheSlide records how far the frame's shared cache, built to start at start,
+// was moved to be at base. An old cache does not say where it starts, which leaves
+// its slide unknown.
+func (pf *PanicFrame) setCacheSlide(start, base uint64) {
+	if start != 0 && start != base {
+		pf.Slide = base - start
+	}
+}
+
+// unslide returns addr without the slide, and the slide that was removed: zero
+// when it cannot apply to addr.
+func unslide(addr, slide uint64) (unslid, removed uint64) {
+	if addr < slide {
+		return addr, 0
+	}
+	return addr - slide, slide
+}
+
 // symbolicateDylibFrame looks the frame up in the dylib of f that contains it.
 func (s *panicSymbolicator) symbolicateDylibFrame(frame *PanicFrame, f *dyld.File) error {
-	img, err := f.GetImageContainingVMAddr(frame.ImageOffset)
+	addr, slide := unslide(frame.ImageOffset, frame.Slide)
+	img, err := f.GetImageContainingVMAddr(addr)
 	if err != nil {
 		return nil // no dylib contains the frame
 	}
@@ -641,12 +660,12 @@ func (s *panicSymbolicator) symbolicateDylibFrame(frame *PanicFrame, f *dyld.Fil
 	if err != nil {
 		return fmt.Errorf("failed to get macho from image: %w", err)
 	}
-	fn, err := m.GetFunctionForVMAddr(frame.ImageOffset)
+	fn, err := m.GetFunctionForVMAddr(addr)
 	if err != nil {
 		return nil // the frame stays raw
 	}
 	if sym, ok := f.AddressToSymbol.Get(fn.StartAddr); ok {
-		s.setSymbol(frame, sym, fn.StartAddr)
+		s.setSymbol(frame, sym, fn.StartAddr+slide)
 	} else {
 		frame.Symbol = fmt.Sprintf("func_%x", fn.StartAddr)
 	}
@@ -790,26 +809,35 @@ func (s *panicSymbolicator) peekUserFrame(frame *PanicFrame, located map[string]
 	if img == nil {
 		return
 	}
-	slide := cmp.Or(frame.Slide, img.Slide)
-	addr := frame.ImageOffset
-	if addr >= slide {
-		addr -= slide
-	}
+	addr, slide := unslide(frame.ImageOffset, cmp.Or(frame.Slide, img.Slide))
 	// 1) Try using a located MachO on disk (extras/IPSW/symbol server)
 	if m := openLocated(img.Path, located); m != nil && s.peek(frame, m, addr, slide) {
 		return
 	}
 	// 2) Try reading from DSC as a fallback
+	dylib := s.dylibAt(img, addr)
+	if dylib == nil {
+		return
+	}
+	if m, err := dylib.GetMacho(); err == nil {
+		s.peek(frame, m, addr, slide)
+	}
+}
+
+// dylibAt returns the shared cache dylib that contains addr, or nil. The binary
+// image that addr belongs to is either a whole cache or that dylib alone.
+func (s *panicSymbolicator) dylibAt(img *BinaryImage, addr uint64) *dyld.CacheImage {
 	for _, f := range s.dscs {
-		img, err := f.GetImageContainingVMAddr(frame.ImageOffset)
+		dylib, err := f.GetImageContainingVMAddr(addr)
 		if err != nil {
 			continue
 		}
-		if m, err := img.GetMacho(); err == nil {
-			s.peek(frame, m, addr, slide)
+		if strings.EqualFold(img.UUID, f.UUID.String()) ||
+			strings.EqualFold(img.UUID, dylib.UUID.String()) {
+			return dylib
 		}
-		return
 	}
+	return nil
 }
 
 // openLocated opens the Mach-O at path once. It returns nil when there is none.

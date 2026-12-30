@@ -1478,16 +1478,16 @@ func (i *Ips) Symbolicate210WithDatabaseToken(dbURL, token string) (err error) {
 					if err != nil {
 						return fmt.Errorf("failed to get DSC for uuid: %w", err)
 					}
-					if dsc.SharedRegionStart != i.Payload.BinaryImages[frame.ImageIndex].Base {
-						i.Payload.ProcessByPid[pid].ThreadByID[tid].UserFrames[idx].Slide = i.Payload.BinaryImages[frame.ImageIndex].Base - dsc.SharedRegionStart
-					}
+					uf := &thread.UserFrames[idx]
+					uf.setCacheSlide(dsc.SharedRegionStart, i.Payload.BinaryImages[frame.ImageIndex].Base)
 					// lookup symbol in DSC dylib
-					if img, err := db.GetDSCImage(dsc.UUID, i.Payload.ProcessByPid[pid].ThreadByID[tid].UserFrames[idx].ImageOffset); err == nil {
+					addr, slide := unslide(uf.ImageOffset, uf.Slide)
+					if img, err := db.GetDSCImage(dsc.UUID, addr); err == nil {
 						i.Payload.ProcessByPid[pid].ThreadByID[tid].UserFrames[idx].ImageName = filepath.Base(img.GetPath())
-						if sym, err := db.GetSymbol(img.UUID, i.Payload.ProcessByPid[pid].ThreadByID[tid].UserFrames[idx].ImageOffset); err == nil {
+						if sym, err := db.GetSymbol(img.UUID, addr); err == nil {
 							i.Payload.ProcessByPid[pid].ThreadByID[tid].UserFrames[idx].Symbol = demangleSym(i.Config.Demangle, sym.GetName())
-							if i.Payload.ProcessByPid[pid].ThreadByID[tid].UserFrames[idx].ImageOffset-sym.Start != 0 {
-								i.Payload.ProcessByPid[pid].ThreadByID[tid].UserFrames[idx].SymbolLocation = i.Payload.ProcessByPid[pid].ThreadByID[tid].UserFrames[idx].ImageOffset - sym.Start
+							if start := sym.Start + slide; uf.ImageOffset != start {
+								uf.SymbolLocation = uf.ImageOffset - start
 							}
 						} else {
 							i.Payload.ProcessByPid[pid].ThreadByID[tid].UserFrames[idx].Symbol = fmt.Sprintf("func_%x", i.Payload.ProcessByPid[pid].ThreadByID[tid].UserFrames[idx].ImageOffset)
@@ -1530,6 +1530,9 @@ func (i *Ips) Symbolicate210WithDatabaseToken(dbURL, token string) (err error) {
 				}
 			}
 			for idx, frame := range thread.KernelFrames {
+				if frame.ImageIndex >= uint64(len(i.Payload.BinaryImages)) {
+					continue // frame references an image outside the table (corrupt/truncated)
+				}
 				i.Payload.ProcessByPid[pid].ThreadByID[tid].KernelFrames[idx].ImageOffset += i.Payload.BinaryImages[frame.ImageIndex].Base
 				if i.Payload.BinaryImages[frame.ImageIndex].Slide != 0 {
 					i.Payload.ProcessByPid[pid].ThreadByID[tid].KernelFrames[idx].Slide = i.Payload.BinaryImages[frame.ImageIndex].Slide
@@ -1636,7 +1639,7 @@ func (i *Ips) panicString() string {
 		var err error
 		i.Payload.panic210, err = parsePanicString210(i.Payload.PanicString)
 		if err != nil {
-			log.Errorf("failed to parse panic string: %w", err)
+			log.Errorf("failed to parse panic string: %v", err)
 		}
 	}
 	if i.Payload.panic210 == nil { // never deref a nil panic210 below (empty/garbage panic string)

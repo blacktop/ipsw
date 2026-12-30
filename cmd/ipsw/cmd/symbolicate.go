@@ -24,6 +24,7 @@ package cmd
 import (
 	"archive/tar"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -40,6 +41,7 @@ import (
 	"github.com/apex/log"
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/ipsw/internal/commands/dsc"
+	"github.com/blacktop/ipsw/internal/commands/mount"
 	"github.com/blacktop/ipsw/internal/demangle"
 	"github.com/blacktop/ipsw/internal/magic"
 	"github.com/blacktop/ipsw/internal/syms/server"
@@ -219,7 +221,8 @@ var symbolicateCmd = &cobra.Command{
 			defer cleanup()
 			var dscFile *dyld.File
 			if len(args) > 1 { // an IPSW/DSC was supplied: symbolicate stacks against it
-				f, cleanup, err := openDSCArg(filepath.Clean(args[1]), pemDB, sysdiagnoseHardwareModel(files))
+				f, cleanup, err := openDSCArg(
+					filepath.Clean(args[1]), pemDB, sysdiagnoseHardwareModel(files), "")
 				if err != nil {
 					return fmt.Errorf("failed to open %s: %v", filepath.Base(args[1]), err)
 				}
@@ -756,7 +759,7 @@ func renderCrashlog(path string, conf *crashlog.Config, dscFile *dyld.File) stri
 		if err != nil {
 			return fmt.Sprintf("failed to parse %s: %v", filepath.Base(path), err)
 		}
-		if dscFile != nil {
+		if dscFile != nil && isReportCache(dscFile, ms) {
 			ms.Symbolicate(dscFile)
 		}
 		return ms.String()
@@ -808,14 +811,17 @@ func sysdiagnoseHardwareModel(files []string) string {
 
 // openDSCArg opens a supplied dyld_shared_cache file, or an IPSW (extracting its
 // DSC), into a *dyld.File with a cleanup func. device selects the SystemOS
-// image of a universal IPSW; empty leaves the selection to the manifest.
-func openDSCArg(path, pemDB, device string) (*dyld.File, func(), error) {
-	if f, err := dyld.Open(path); err == nil { // a dyld_shared_cache file
+// image of a universal IPSW; empty leaves the selection to the manifest. uuid is
+// that of the cache to prefer in an IPSW that holds several.
+func openDSCArg(path, pemDB, device, uuid string) (*dyld.File, func(), error) {
+	f, dscErr := dyld.Open(path)
+	if dscErr == nil { // a dyld_shared_cache file
 		return f, func() { f.Close() }, nil
 	}
 	ipswInfo, err := info.Parse(path)
 	if err != nil { // not an IPSW either
-		return nil, nil, fmt.Errorf("could not open %s as a dyld_shared_cache or IPSW: %v", path, err)
+		return nil, nil, fmt.Errorf("could not open %s as a dyld_shared_cache (%w) or as an IPSW (%w)",
+			path, dscErr, err)
 	}
 	if _, err := ipswInfo.ForDevice(device); err != nil {
 		if _, err := ipswInfo.SelectDeviceOrSharedSystem(device); err != nil {
@@ -824,19 +830,40 @@ func openDSCArg(path, pemDB, device string) (*dyld.File, func(), error) {
 		log.Warnf("device %s is absent from the IPSW; using its shared SystemOS", device)
 		device = ""
 	}
-	ctx, fs, err := dsc.OpenFromIPSWForDevice(path, pemDB, device, false, true)
+	return openIPSWCache(path, pemDB, device, uuid, dsc.OpenFromIPSWForDevice)
+}
+
+type openIPSWFunc func(
+	path, pemDB, device string, driverKit, all bool,
+) (*mount.Context, []*dyld.File, error)
+
+// openIPSWCache returns the system cache with the given uuid, or else the first one
+// that open finds in the IPSW. It leaves out the DriverKit caches, which sort ahead
+// of the system's on macOS.
+func openIPSWCache(
+	path, pemDB, device, uuid string, open openIPSWFunc,
+) (*dyld.File, func(), error) {
+	ctx, fs, err := open(path, pemDB, device, false, false)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(fs) == 0 {
-		ctx.Unmount()
-		return nil, nil, fmt.Errorf("no dyld_shared_cache found in %s", path)
+		return nil, nil, errors.Join(
+			fmt.Errorf("no dyld_shared_cache found in %s", path), ctx.Unmount())
 	}
-	return fs[0], func() {
+	cache := fs[0]
+	if n := slices.IndexFunc(fs, func(f *dyld.File) bool {
+		return strings.EqualFold(f.UUID.String(), uuid)
+	}); n >= 0 {
+		cache = fs[n]
+	}
+	return cache, func() {
 		for _, f := range fs {
 			f.Close()
 		}
-		ctx.Unmount()
+		if err := ctx.Unmount(); err != nil {
+			log.WithError(err).Warnf("failed to unmount %s", path)
+		}
 	}, nil
 }
 
@@ -848,11 +875,11 @@ func openMicrostackshotDSC(args []string, ms *crashlog.Microstackshot, pemDB str
 	want := microstackshotCacheUUID(ms) // report's "Shared Cache:" UUID, if any
 
 	if len(args) > 1 {
-		f, cleanup, err := openDSCArg(filepath.Clean(args[1]), pemDB, ms.HardwareModel)
+		f, cleanup, err := openDSCArg(filepath.Clean(args[1]), pemDB, ms.HardwareModel, want)
 		if err != nil {
 			return nil, nil, err
 		}
-		if want != "" && !strings.EqualFold(f.UUID.String(), want) {
+		if !isReportCache(f, ms) {
 			log.Warnf("supplied cache %s does not match the report's shared cache %s; symbols may be wrong", f.UUID.String(), want)
 		}
 		return f, cleanup, nil
@@ -896,4 +923,11 @@ func microstackshotCacheUUID(ms *crashlog.Microstackshot) string {
 		return strings.ToUpper(fields[0])
 	}
 	return ""
+}
+
+// isReportCache reports whether f is the shared cache that the report names. It is
+// taken to be when the report names none.
+func isReportCache(f *dyld.File, ms *crashlog.Microstackshot) bool {
+	uuid := microstackshotCacheUUID(ms)
+	return uuid == "" || strings.EqualFold(f.UUID.String(), uuid)
 }

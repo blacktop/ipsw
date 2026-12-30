@@ -296,16 +296,22 @@ func strictDscReferences(name string) (refs []SubcacheEntry, retErr error) {
 	return refs, nil
 }
 
+// getDscPathsInMount fails when it cannot read a place that may hold caches. A
+// macOS system volume has other folders that only root can read.
 func getDscPathsInMount(mountPoint string, driverKit, all bool) ([]string, error) {
 	var matches []string
 
 	mountPoint = utils.MountedFilesystemRoot(mountPoint)
 	root := strings.TrimSuffix(filepath.ToSlash(mountPoint), "/")
-	re := regexp.MustCompile(root + "/" + dscPathRegex(driverKit, all))
+	re := regexp.MustCompile(regexp.QuoteMeta(root) + "/" + dscPathRegex(driverKit, all))
 
 	if err := filepath.Walk(mountPoint, func(path string, info fs.FileInfo, err error) error {
 		if err != nil {
-			utils.Indent(log.Warn, 3)(fmt.Sprintf("failed to walk %s: %v", path, err))
+			err = fmt.Errorf("failed to walk %s: %w", path, err)
+			if mayHoldDscs(strings.TrimPrefix(filepath.ToSlash(path), root)) {
+				return err
+			}
+			utils.Indent(log.Warn, 3)(err.Error())
 			return nil
 		}
 		if info.IsDir() {
@@ -320,6 +326,21 @@ func getDscPathsInMount(mountPoint string, driverKit, all bool) ([]string, error
 	}
 
 	return matches, nil
+}
+
+// mayHoldDscs reports whether path, which is empty for the root of a mount and
+// otherwise starts with a slash, is a folder that CacheUberRegex
+// finds caches in or is above or below one.
+func mayHoldDscs(path string) bool {
+	for _, system := range []string{"", "/System/DriverKit", "/System/x86Support"} {
+		for _, library := range []string{"dyld", "Caches/com.apple.dyld"} {
+			folder := system + "/System/Library/" + library + "/"
+			if strings.HasPrefix(folder, path+"/") || strings.HasPrefix(path, folder) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // DscExtractionPlan returns the DMG extraction steps needed to cover the
@@ -950,19 +971,15 @@ func (e remoteCryptexExtraction) extractMember(zf *zip.File, arches []string) ([
 			retainBacking = true
 			return artifacts, err
 		}
-		// A no-matching-caches result needs no DMG preserved for debugging;
-		// return it unwrapped so the caller can identify it with IsDscNotFound.
-		if IsDscNotFound(err) {
+		// No matching caches, or too many without an architecture to choose by,
+		// needs no DMG preserved for debugging; return it unwrapped so the caller
+		// can identify it with IsDscNotFound.
+		if IsDscNotFound(err) || errors.Is(err, ErrDscSelectionNeeded) {
 			return nil, err
 		}
-		tmpcopy := filepath.Join(os.TempDir(), filepath.Base(dmg))
-		tcerr := utils.Copy(dmg, tmpcopy)
-		exterr := fmt.Errorf("failed to extract 'dyld_shared_cache' from %s: %v", zf.Name, err)
-		if tcerr != nil {
-			return nil, fmt.Errorf("%v: attempted to copy downloaded file: failed to copy '%s' to '%s': %v",
-				dmg, exterr, tmpcopy, tcerr)
-		}
-		return nil, fmt.Errorf("%v (copied downloaded file to '%s')", exterr, tmpcopy)
+		retainBacking = true
+		return nil, fmt.Errorf("failed to extract 'dyld_shared_cache' from %s (kept its DMG at %s): %w",
+			zf.Name, dmg, err)
 	}
 
 	return artifacts, nil
@@ -1002,8 +1019,8 @@ func downloadAndPatchCryptex(zf *zip.File, base string) (string, error) {
 			decor.AverageSpeed(decor.SizeB1024(0), "% .2f", decor.WCSyncWidth),
 		),
 	)
-	// create proxy reader
-	proxyReader, err := bar.ProxyReader(io.LimitReader(rc, total))
+	// The member's checksum is verified only by a read that reaches its end.
+	proxyReader, err := bar.ProxyReader(rc)
 	if err != nil {
 		return "", fmt.Errorf("failed to create progress reader for %s: %w", zf.Name, err)
 	}
@@ -1013,14 +1030,17 @@ func downloadAndPatchCryptex(zf *zip.File, base string) (string, error) {
 		return "", fmt.Errorf("failed to create temp file for %s: %v", zf.Name, err)
 	}
 	defer os.Remove(in.Name())
+	defer func() { _ = in.Close() }() // for failures; success checks its own Close
 
 	log.Infof("Extracting %s from remote OTA", filepath.Base(zf.Name))
 	if _, err := io.Copy(in, proxyReader); err != nil {
-		return "", fmt.Errorf("failed to download %s: %v", zf.Name, err)
+		return "", fmt.Errorf("failed to download %s: %w", zf.Name, err)
 	}
 	// wait for our bar to complete and flush and close remote zip and temp file
 	p.Wait()
-	in.Close()
+	if err := in.Close(); err != nil {
+		return "", fmt.Errorf("failed to close %s: %w", in.Name(), err)
+	}
 
 	out, err := os.CreateTemp("", "cryptex-system.decrypted.*.dmg")
 	if err != nil {

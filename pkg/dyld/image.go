@@ -741,7 +741,7 @@ func (i *CacheImage) Analyze() error {
 	}
 
 	if err := i.ParsePublicSymbols(false); err != nil {
-		log.Errorf("failed to parse exported symbols for %s: %w", i.Name, err)
+		log.Errorf("failed to parse exported symbols for %s: %v", i.Name, err)
 	}
 
 	if err := i.ParseLocalSymbols(false); err != nil {
@@ -808,7 +808,8 @@ func (i *CacheImage) Analyze() error {
 				if img, err := i.cache.GetImageContainingVMAddr(target); err == nil {
 					if err := img.Analyze(); err != nil {
 						// FIXME: return fmt.Errorf("failed parse GOT target %#x: failed to analyze image %s: %w", target, img.Name, err)
-						log.Errorf("failed parse GOT target %#x: failed to analyze image %s: %w", target, img.Name, err)
+						log.Errorf("failed parse GOT target %#x: failed to analyze image %s: %v",
+							target, img.Name, err)
 					}
 					if symName, ok := i.cache.AddressToSymbol.Get(target); ok {
 						i.cache.AddressToSymbol.Set(entry, fmt.Sprintf("%s%s", symbols.PrefixGot, symName))

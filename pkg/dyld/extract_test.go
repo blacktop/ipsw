@@ -13,15 +13,17 @@ import (
 	"testing"
 
 	"github.com/blacktop/go-macho/types"
+	"github.com/blacktop/ipsw/internal/testutil"
 	"github.com/blacktop/ipsw/internal/utils"
 	"github.com/blacktop/ipsw/pkg/info"
+	"github.com/blacktop/ipsw/pkg/ota/ridiff"
 	"github.com/blacktop/ipsw/pkg/plist"
 )
 
 func TestGetDscPathsInMountStrict(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
-	if paths, err := GetDscPathsInMount(missing, false, true); err != nil || len(paths) != 0 {
-		t.Fatalf("legacy discovery changed: paths=%v err=%v", paths, err)
+	if got, err := GetDscPathsInMount(missing, false, true); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing mount: paths=%v err=%v, want %v", got, err, os.ErrNotExist)
 	}
 	if _, err := GetDscPathsInMountStrict(missing, false, true); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("strict discovery suppressed a walk error: %v", err)
@@ -44,8 +46,9 @@ func TestGetDscPathsInMountStrict(t *testing.T) {
 	if got, err := GetDscPathsInMountStrict(root, false, false); err != nil || !slices.Equal(got, []string{main}) {
 		t.Fatalf("strict system selection paths=%v err=%v", got, err)
 	}
-	if got, err := GetDscPathsInMount(root, false, true); err != nil || len(got) != 0 {
-		t.Fatalf("legacy path selection changed: paths=%v err=%v", got, err)
+	got, err = GetDscPathsInMount(root, false, true)
+	if err != nil || !slices.Equal(got, []string{driver}) {
+		t.Fatalf("path selection paths=%v err=%v, want only the DriverKit cache", got, err)
 	}
 	t.Run("symbols resource", func(t *testing.T) {
 		root := t.TempDir()
@@ -245,6 +248,143 @@ func TestGetDscPathsInMountMatchesRosettaAOTCaches(t *testing.T) {
 				t.Fatalf("GetDscPathsInMount(all=%t) = %v, want %v", test.all, got, test.want)
 			}
 		})
+	}
+}
+
+func TestGetDscPathsInMountQuotesRoot(t *testing.T) {
+	for _, name := range []string{"plain", "a+b", "(a)", "a(b", "[a]", "a[", "a.b"} {
+		root := filepath.Join(t.TempDir(), name)
+		want := writeDscFixture(t, root, "System/Library/dyld/dyld_shared_cache_arm64e", "")
+		got, err := GetDscPathsInMount(root, false, false)
+		if err != nil || !slices.Equal(got, []string{want}) {
+			t.Errorf("root %q: paths=%v err=%v, want %s", name, got, err, want)
+		}
+	}
+}
+
+// unreadableFolder makes a folder in root that nobody can read.
+func unreadableFolder(t *testing.T, root, name string) {
+	t.Helper()
+	folder := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Dir(folder), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(folder, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGetDscPathsInMountUnreadableFolder(t *testing.T) {
+	if os.Geteuid() <= 0 {
+		t.Skip("needs a user that folder permissions apply to")
+	}
+	for _, tc := range []struct {
+		folder string
+		want   error // or the cache
+	}{
+		{"System/DriverKit", os.ErrPermission},
+		{"System/Library/Caches", os.ErrPermission},
+		{"System/Library/Caches/com.apple.dyld", os.ErrPermission},
+		{"System/x86Support/System/Library/dyld", os.ErrPermission},
+		{"System/Library/dyld/folder", os.ErrPermission},
+		{"System/Library/dyld.other", nil},
+		{"System/Library/Templates", nil},
+		{"private", nil},
+	} {
+		root := t.TempDir()
+		cache := writeDscFixture(t, root, "System/Library/dyld/dyld_shared_cache_arm64e", "")
+		unreadableFolder(t, root, tc.folder)
+		var want []string
+		if tc.want == nil {
+			want = []string{cache}
+		}
+		got, err := GetDscPathsInMount(root, false, true)
+		if !errors.Is(err, tc.want) || !slices.Equal(got, want) {
+			t.Errorf("%s: paths=%v err=%v, want %v and %v", tc.folder, got, err, want, tc.want)
+		}
+	}
+}
+
+// cryptexMember returns the only member, which holds contents, of a new archive.
+// When corrupt is set, the contents no longer match the member's checksum.
+func cryptexMember(t *testing.T, contents string, corrupt bool) *zip.File {
+	t.Helper()
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	w, err := zw.CreateHeader(&zip.FileHeader{Name: "cryptex-system-arm64e", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(contents)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := archive.Bytes()
+	if corrupt {
+		data[bytes.Index(data, []byte(contents))] ^= 0xff
+	}
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return zr.File[0]
+}
+
+// usePatcher makes patching write image, and returns an empty folder that the
+// temporary files go to and the number of patches made.
+func usePatcher(t *testing.T, image string) (tmp string, patches *int) {
+	t.Helper()
+	tmp, patches = t.TempDir(), new(int)
+	testutil.SetTempDir(t, tmp)
+	t.Cleanup(func() { ridiff.RegisterPatcher(nil) })
+	ridiff.RegisterPatcher(func(_, _, output string, _ uint32) error {
+		*patches++
+		return os.WriteFile(output, []byte(image), 0o600)
+	})
+	return tmp, patches
+}
+
+func openFiles(t *testing.T) int {
+	t.Helper()
+	files, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		t.Skip(err)
+	}
+	return len(files)
+}
+
+func TestDownloadCryptexRejectsCorruptMember(t *testing.T) {
+	tmp, patches := usePatcher(t, "image")
+	open := openFiles(t)
+	dmg, err := downloadAndPatchCryptex(cryptexMember(t, "fake patch", true), "")
+	if !errors.Is(err, zip.ErrChecksum) || dmg != "" || *patches != 0 {
+		t.Errorf("got %q after %d patches, %v; want %v", dmg, *patches, err, zip.ErrChecksum)
+	}
+	if left := treeOf(t, tmp); len(left) != 0 {
+		t.Errorf("left temporary files %v", left)
+	}
+	if got := openFiles(t); got > open {
+		t.Errorf("%d files are open, want %d", got, open)
+	}
+}
+
+func TestRemoteCryptexKeepsDMGOnFailure(t *testing.T) {
+	const image = "not a disk image"
+	tmp, patches := usePatcher(t, image)
+	e := remoteCryptexExtraction{info: testMacOSDscInfo(), destPath: t.TempDir()}
+	_, err := e.extractMember(cryptexMember(t, "fake patch", false), nil)
+	kept := treeOf(t, tmp)
+	if err == nil || *patches != 1 || len(kept) != 1 {
+		t.Fatalf("got %v after %d patches with files %v; want an error and the DMG",
+			err, *patches, kept)
+	}
+	for name, got := range kept {
+		dmg := filepath.Join(tmp, name)
+		if got != image || !strings.Contains(err.Error(), dmg) {
+			t.Errorf("kept %s with %q and error %q; want %q and its path", dmg, got, err, image)
+		}
 	}
 }
 

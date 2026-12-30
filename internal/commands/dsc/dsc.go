@@ -4,6 +4,7 @@ package dsc
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -1050,32 +1051,63 @@ func GetUserAgent(f *dyld.File, sysVer *plist.SystemVersion) (string, error) {
 }
 
 // OpenFromIPSWForDevice opens the caches from the selected product type or board's SystemOS image.
-func OpenFromIPSWForDevice(ipswPath, pemDB, device string, driverKit, all bool) (*mount.Context, []*dyld.File, error) {
+func OpenFromIPSWForDevice(
+	ipswPath, pemDB, device string, driverKit, all bool,
+) (*mount.Context, []*dyld.File, error) {
 	ctx, err := mount.DmgInIPSW(ipswPath, "sys", &mount.Config{PemDB: pemDB, Device: device})
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to mount IPSW: %w", err)
 	}
 
-	dscs, err := dyld.GetDscPathsInMount(ctx.MountPoint, driverKit, all)
+	fs, err := openMountedDSCs(ctx.MountPoint, driverKit, all, dyld.Open,
+		func() error { return releaseMount(ctx) })
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get DSC paths in %s: %v", ctx.MountPoint, err)
+		return nil, nil, err
+	}
+	return ctx, fs, nil
+}
+
+// releaseMount unmounts ctx, unless it was mounted before and is still in use.
+func releaseMount(ctx *mount.Context) error {
+	if ctx.AlreadyMounted {
+		return nil
+	}
+	return ctx.Unmount()
+}
+
+// openMountedDSCs opens the caches under mountPoint. When it fails, it closes
+// those it opened and then unmounts.
+func openMountedDSCs(
+	mountPoint string, driverKit, all bool,
+	open func(string) (*dyld.File, error), unmount func() error,
+) (fs []*dyld.File, err error) {
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, f := range fs {
+			err = errors.Join(err, f.Close())
+		}
+		fs, err = nil, errors.Join(err, unmount())
+	}()
+
+	dscs, err := dyld.GetDscPathsInMount(mountPoint, driverKit, all)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get DSC paths in %s: %w", mountPoint, err)
 	}
 	if len(dscs) == 0 {
-		return nil, nil, fmt.Errorf("no DSCs found in IPSW mount %s", ctx.MountPoint)
+		return nil, fmt.Errorf("no DSCs found in IPSW mount %s", mountPoint)
 	}
-
-	var fs []*dyld.File
 	for _, dsc := range dscs {
 		if len(filepath.Ext(dsc)) == 0 {
-			f, err := dyld.Open(dsc)
+			f, err := open(dsc)
 			if err != nil {
-				return nil, nil, fmt.Errorf("failed to open DSC: %v", err)
+				return fs, fmt.Errorf("failed to open DSC: %w", err)
 			}
 			fs = append(fs, f)
 		}
 	}
-
-	return ctx, fs, nil
+	return fs, nil
 }
 
 func GetTBD(f *dyld.File, dylib string, generic bool) (string, error) {
