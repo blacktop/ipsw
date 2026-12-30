@@ -18,6 +18,7 @@ import (
 	"github.com/blacktop/ipsw/pkg/img4"
 	"github.com/blacktop/ipsw/pkg/info"
 	"github.com/blacktop/ipsw/pkg/plist"
+	"github.com/blacktop/lzss"
 )
 
 func TestExtractWithInfoTargetsOnlyNamedKernelcache(t *testing.T) {
@@ -112,6 +113,68 @@ func TestThinSingleSliceDropsTrailingPadding(t *testing.T) {
 	}
 	if got, err := thinSingleSlice(thin); err != nil || !bytes.Equal(got, thin) {
 		t.Fatalf("thin kernelcache: got %#x bytes, %v; want it unchanged", len(got), err)
+	}
+}
+
+// lzssCache returns a kernelcache that holds comp after a header with the given sizes.
+func lzssCache(t *testing.T, comp []byte, compressed, uncompressed uint32) *CompressedCache {
+	t.Helper()
+	data, err := binary.Append(nil, binary.BigEndian, lzss.Header{
+		CompressionType: lzss.CompressionType, Signature: lzss.Signature,
+		CompressedSize: compressed, UncompressedSize: uncompressed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, comp...)
+	return &CompressedCache{Magic: data[:4], Size: len(data), Data: data}
+}
+
+func TestDecompressDataLZSS(t *testing.T) {
+	plain := bytes.Repeat([]byte("fake kernel "), 100) // 1200 bytes
+	comp := lzss.Compress(plain)
+	size := uint32(len(comp))
+	maxSize := size*144/17 + 18
+	for _, tt := range []struct {
+		name                     string
+		compressed, uncompressed uint32
+		wantErr                  string
+	}{
+		{"exact sizes", size, 1200, ""},
+		{"compressed size over the data after the header", size + 1, 1200,
+			fmt.Sprintf("compressed_size: %d is greater than remaining_size: %d", size+1, size)},
+		{"impossible uncompressed size", size, maxSize + 1,
+			fmt.Sprintf("uncompressed_size: %d is greater than %d", maxSize+1, maxSize)},
+		{"output too short", size, 1201, "expected 1201 bytes, got 1200"},
+		{"output too long", size, 1199, "expected 1199 bytes, got 1200"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DecompressData(lzssCache(t, comp, tt.compressed, tt.uncompressed))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("DecompressData() error = %v, want one containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil || !bytes.Equal(got, plain) {
+				t.Fatalf("DecompressData() = %d bytes, %v; want the %d-byte sample",
+					len(got), err, len(plain))
+			}
+		})
+	}
+}
+
+func TestDecompressDataRejectsShortInput(t *testing.T) {
+	magic := binary.LittleEndian.AppendUint64(nil, uint64(types.Magic64))
+	for size := 4; size < 8; size++ {
+		cc := &CompressedCache{Magic: magic[:4], Size: size, Data: magic[:size]}
+		if _, err := DecompressData(cc); err == nil {
+			t.Errorf("DecompressData() of %d bytes succeeded", size)
+		}
+	}
+	cc := &CompressedCache{Magic: magic[:4], Size: 8, Data: magic}
+	if got, err := DecompressData(cc); err != nil || !bytes.Equal(got, magic) {
+		t.Errorf("DecompressData() of 8 bytes = %x, %v; want it unchanged", got, err)
 	}
 }
 

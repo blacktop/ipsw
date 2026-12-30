@@ -71,7 +71,7 @@ func (e *Entry) Read(p []byte) (n int, err error) {
 }
 
 func (e *Entry) IsCompressed() (*CompressedEntry, bool) {
-	sr := io.NewSectionReader(e.r, 0, 1<<63-1)
+	sr := io.NewSectionReader(e.r, 0, int64(e.Size))
 	var ce CompressedEntry
 	if err := binary.Read(sr, binary.LittleEndian, &ce); err != nil {
 		return nil, false
@@ -87,7 +87,8 @@ func (e *Entry) IsCompressed() (*CompressedEntry, bool) {
 }
 
 func (e *Entry) Decompress() ([]byte, error) {
-	if _, ok := e.IsCompressed(); !ok {
+	ce, ok := e.IsCompressed()
+	if !ok {
 		return nil, errors.New("entry is not compressed")
 	}
 
@@ -96,17 +97,24 @@ func (e *Entry) Decompress() ([]byte, error) {
 		return nil, err
 	}
 
-	var cmp CompressedEntry
-	if err := binary.Read(bytes.NewReader(compressedData), binary.LittleEndian, &cmp); err != nil {
-		return nil, err
+	headerSize := binary.Size(ce)
+	if len(compressedData) < headerSize+4 {
+		return nil, fmt.Errorf("compressed entry is too short: %d bytes", len(compressedData))
 	}
+	compressedData = compressedData[headerSize:]
 
-	compressedData = compressedData[binary.Size(cmp):]
-
-	if !bytes.Contains(compressedData[:4], []byte("bvx2")) {
+	if !bytes.Equal(compressedData[:4], []byte("bvx2")) {
 		return nil, errors.New("invalid lzfse magic")
 	}
-	return lzfse.NewDecoder(compressedData).DecodeBuffer()
+	data, err := lzfse.NewDecoder(compressedData).DecodeBuffer()
+	if err != nil {
+		return nil, err
+	}
+	if ce.OriginalSize > 0 && uint64(len(data)) != uint64(ce.OriginalSize) {
+		return nil, fmt.Errorf("decompressed size mismatch: expected %d bytes, got %d",
+			ce.OriginalSize, len(data))
+	}
+	return data, nil
 }
 
 // Ftab represents a parsed ftab file

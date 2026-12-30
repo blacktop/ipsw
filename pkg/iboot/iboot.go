@@ -66,7 +66,11 @@ func Parse(data []byte) (*IBoot, error) {
 	}
 	// check for lzfse
 	if bytes.Equal(data[:4], lzfseStart) {
-		data = lzfse.DecodeBuffer(data)
+		decomp, err := lzfse.Decode(data)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decompress iboot: %w", err)
+		}
+		data = decomp
 	}
 	r := bytes.NewReader(data)
 
@@ -125,7 +129,10 @@ func Parse(data []byte) (*IBoot, error) {
 		}
 		end := start + rel
 
-		decomp := lzfse.DecodeBuffer(data[start : end+len(lzfseEnd)])
+		decomp, err := lzfse.Decode(data[start : end+len(lzfseEnd)])
+		if err != nil {
+			return nil, fmt.Errorf("failed to decompress iboot blob %d: %w", found, err)
+		}
 
 		strs, err := dumpStrings(bytes.NewReader(decomp), MinStringLength)
 		if err != nil {

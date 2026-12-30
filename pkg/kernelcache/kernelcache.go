@@ -296,35 +296,54 @@ func DecompressData(cc *CompressedCache) ([]byte, error) {
 		return thinSingleSlice(decompressed)
 	} else if bytes.Contains(cc.Magic, []byte("comp")) { // LZSS
 		utils.Indent(log.Debug, 3)("kernelcache is LZSS compressed")
-		buffer := bytes.NewBuffer(cc.Data)
-		lzssHeader := lzss.Header{}
-		// Read entire file header.
-		if err := binary.Read(buffer, binary.BigEndian, &lzssHeader); err != nil {
-			return nil, err
-		}
-
-		msg := fmt.Sprintf("compressed size: %d, uncompressed: %d, checkSum: 0x%x",
-			lzssHeader.CompressedSize,
-			lzssHeader.UncompressedSize,
-			lzssHeader.CheckSum,
-		)
-		utils.Indent(log.Debug, 3)(msg)
-
-		cc.Header = lzssHeader
-
-		if int(lzssHeader.CompressedSize) > cc.Size {
-			return nil, fmt.Errorf("compressed_size: %d is greater than file_size: %d", cc.Size, lzssHeader.CompressedSize)
-		}
-
-		// Read compressed file data.
-		cc.Data = buffer.Next(int(lzssHeader.CompressedSize))
-		dec := lzss.Decompress(cc.Data)
-		return dec[:], nil
-	} else if types.Magic(binary.LittleEndian.Uint64(cc.Data[0:8])) == types.Magic64 { // uncompressed
+		return decompressLZSS(cc)
+	} else if len(cc.Data) >= 8 &&
+		types.Magic(binary.LittleEndian.Uint64(cc.Data[0:8])) == types.Magic64 { // uncompressed
 		return cc.Data, nil
 	}
 
 	return []byte{}, errors.New("unsupported compression (possibly encrypted)")
+}
+
+// decompressLZSS decompresses an LZSS kernelcache. It sets cc.Header to the LZSS
+// header and cc.Data to the compressed data after it.
+func decompressLZSS(cc *CompressedCache) ([]byte, error) {
+	buffer := bytes.NewBuffer(cc.Data)
+	lzssHeader := lzss.Header{}
+	// Read entire file header.
+	if err := binary.Read(buffer, binary.BigEndian, &lzssHeader); err != nil {
+		return nil, fmt.Errorf("failed to read LZSS header: %w", err)
+	}
+
+	msg := fmt.Sprintf("compressed size: %d, uncompressed: %d, checkSum: 0x%x",
+		lzssHeader.CompressedSize,
+		lzssHeader.UncompressedSize,
+		lzssHeader.CheckSum,
+	)
+	utils.Indent(log.Debug, 3)(msg)
+
+	cc.Header = lzssHeader
+
+	if uint64(lzssHeader.CompressedSize) > uint64(buffer.Len()) {
+		return nil, fmt.Errorf("compressed_size: %d is greater than remaining_size: %d",
+			lzssHeader.CompressedSize, buffer.Len())
+	}
+	// 17 bytes of LZSS hold at most eight matches of 18 bytes.
+	maxSize := uint64(lzssHeader.CompressedSize)*144/17 + 18
+	if uint64(lzssHeader.UncompressedSize) > maxSize {
+		return nil, fmt.Errorf("uncompressed_size: %d is greater than %d, "+
+			"the most that compressed_size: %d can hold",
+			lzssHeader.UncompressedSize, maxSize, lzssHeader.CompressedSize)
+	}
+
+	// Read compressed file data.
+	cc.Data = buffer.Next(int(lzssHeader.CompressedSize))
+	dec := lzss.Decompress(cc.Data)
+	if uint64(len(dec)) != uint64(lzssHeader.UncompressedSize) {
+		return nil, fmt.Errorf("decompressed size mismatch: expected %d bytes, got %d",
+			lzssHeader.UncompressedSize, len(dec))
+	}
+	return dec, nil
 }
 
 // Extract extracts and decompresses a kernelcache from ipsw

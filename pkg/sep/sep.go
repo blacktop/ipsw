@@ -29,6 +29,8 @@ const (
 	hdr32Offset                 = 0x408
 	hdr64v1Offset               = 0x1004
 	hdr64v2Offset               = 0x103c
+	lzvnMagic                   = "eGirBwRD"
+	lzvnDataOffset              = 0x10000
 )
 
 type LegionHeader32 struct {
@@ -298,6 +300,32 @@ func (s Sep) String() string {
 	return out.String()
 }
 
+// decompressLZVN returns the decompressed payload of an LZVN SEP firmware image, or
+// data itself when it is not LZVN compressed.
+func decompressLZVN(data []byte) ([]byte, error) {
+	if len(data) < 16 || string(data[8:16]) != lzvnMagic {
+		return data, nil
+	}
+	if len(data) <= lzvnDataOffset {
+		return nil, fmt.Errorf("compressed sep firmware is too short: "+
+			"%d bytes, LZVN data starts at offset %#x", len(data), lzvnDataOffset)
+	}
+	enc := data[lzvnDataOffset:]
+	// The image does not give its output size, and the decoder stops when out is full.
+	// A size that overflows is not positive and ends the loop.
+	for size := 4 * len(enc); size > 0; size *= 2 {
+		out := make([]byte, size)
+		n := int(lzfse.DecodeLZVNBuffer(enc, out))
+		if n == 0 {
+			return nil, fmt.Errorf("failed to decompress %d bytes of LZVN sep firmware", len(enc))
+		}
+		if n < size {
+			return out[:n], nil
+		}
+	}
+	return nil, fmt.Errorf("decompressed sep firmware is too large: input of %d bytes", len(enc))
+}
+
 // Parse parses a SEP firmware image
 func Parse(in string) (*Sep, error) {
 	var s Sep
@@ -308,14 +336,9 @@ func Parse(in string) (*Sep, error) {
 		return nil, err
 	}
 
-	if string(s.data[8:16]) == "eGirBwRD" {
-		out := make([]byte, len(s.data)*4)
-		if n := lzfse.DecodeLZVNBuffer(s.data[0x10000:], out); n == 0 {
-			return nil, fmt.Errorf("failed to decompress")
-		} else {
-			s.data = out[:n]
-			os.WriteFile("decompressed", s.data, 0644)
-		}
+	s.data, err = decompressLZVN(s.data)
+	if err != nil {
+		return nil, err
 	}
 
 	legion := bytes.Index(s.data, []byte(legionStr))

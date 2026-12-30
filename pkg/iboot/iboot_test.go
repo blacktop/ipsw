@@ -1,8 +1,12 @@
 package iboot
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"testing"
+
+	"github.com/blacktop/lzfse-cgo"
 )
 
 func TestParseFindsShiftedMetadata(t *testing.T) {
@@ -82,13 +86,52 @@ func TestParseSkipsStrayLZFSEEndBeforeStart(t *testing.T) {
 	writeCString(data, 0x200, "iBoot")
 	binary.LittleEndian.PutUint64(data[0x300:], 0x180000000)
 
-	copy(data[0x40:], lzfseEnd)   // stray end, before any start
-	copy(data[0x80:], lzfseStart) // start
-	copy(data[0xc0:], lzfseEnd)   // matching end, after the start
+	copy(data[0x40:], lzfseEnd) // stray end, before any start
+	blob, plain := lzfseBlob(t)
+	data = append(data, blob...)
 
-	if _, err := Parse(data); err != nil {
+	got, err := Parse(data)
+	if err != nil {
 		t.Fatalf("Parse() failed: %v", err)
 	}
+	if file := got.Files["iboot_blob00.bin"]; !bytes.Equal(file, plain) {
+		t.Fatalf("got a blob of %d bytes, want the %d-byte sample", len(file), len(plain))
+	}
+}
+
+func TestParseReportsLZFSEErrors(t *testing.T) {
+	blob, _ := lzfseBlob(t)
+	corrupt := bytes.Clone(blob)
+	copy(corrupt[32:64], bytes.Repeat([]byte{0xff}, 32)) // the frequency tables
+
+	image := make([]byte, 0x400)
+	writeCString(image, 0x200, "iBoot")
+	binary.LittleEndian.PutUint64(image[0x300:], 0x180000000)
+
+	for _, tt := range []struct {
+		name string
+		data []byte
+		want error
+	}{
+		{"corrupt image", corrupt, lzfse.ErrCorrupt},
+		{"truncated image", blob[:len(blob)-len(lzfseEnd)], lzfse.ErrTruncated},
+		{"corrupt embedded blob", append(bytes.Clone(image), corrupt...), lzfse.ErrCorrupt},
+	} {
+		if _, err := Parse(tt.data); !errors.Is(err, tt.want) {
+			t.Errorf("%s: Parse() error = %v, want %v", tt.name, err, tt.want)
+		}
+	}
+}
+
+// lzfseBlob returns an LZFSE stream that starts with a bvx2 block, and its output.
+func lzfseBlob(t *testing.T) (blob, plain []byte) {
+	t.Helper()
+	plain = bytes.Repeat([]byte("embedded firmware "), 1000)
+	blob = lzfse.EncodeBuffer(plain)
+	if !bytes.HasPrefix(blob, lzfseStart) {
+		t.Fatalf("sample starts with %q, want %q", blob[:4], lzfseStart)
+	}
+	return blob, plain
 }
 
 func writeCString(data []byte, offset int, value string) {

@@ -129,27 +129,47 @@ func Parse(r io.ReadSeeker) (*IBootIms, error) {
 			return nil, fmt.Errorf("unsupported color space: %v", ibim.ColorSpace)
 		}
 
-		compdata := make([]byte, ibim.CompressedSize)
-		if n, err := r.Read(compdata); err != nil {
-			return nil, fmt.Errorf("failed to read compressed data: %v", err)
-		} else if n != int(ibim.CompressedSize) {
-			return nil, fmt.Errorf("incomplete read: expected %d bytes, got %d", ibim.CompressedSize, n)
+		if err := ibim.readData(r); err != nil {
+			return nil, err
 		}
-
-		expectedSize := int(ibim.Width) * int(ibim.Height)
-		if ibim.ColorSpace == ColorSpaceGrayscale {
-			expectedSize *= 2 // 2 bytes per pixel (gray + alpha)
-		} else {
-			expectedSize *= 4 // 4 bytes per pixel (ARGB)
-		}
-
-		ibim.Data = make([]byte, expectedSize)
-		copy(ibim.Data, lzss.Decompress(compdata))
 
 		ibims.Images = append(ibims.Images, &ibim)
 	}
 
 	return &ibims, nil
+}
+
+// readData reads the compressed pixels that follow the header in r into Data.
+func (i *IBootIm) readData(r io.Reader) error {
+	compdata, err := io.ReadAll(io.LimitReader(r, int64(i.CompressedSize)))
+	if err != nil {
+		return fmt.Errorf("failed to read compressed data: %w", err)
+	}
+	if uint64(len(compdata)) != uint64(i.CompressedSize) {
+		return fmt.Errorf("incomplete read: expected %d bytes, got %d",
+			i.CompressedSize, len(compdata))
+	}
+
+	expectedSize := uint64(i.Width) * uint64(i.Height)
+	if i.ColorSpace == ColorSpaceGrayscale {
+		expectedSize *= 2 // 2 bytes per pixel (gray + alpha)
+	} else {
+		expectedSize *= 4 // 4 bytes per pixel (ARGB)
+	}
+	// 17 bytes of LZSS hold at most eight matches of 18 bytes.
+	if maxSize := uint64(len(compdata))*144/17 + 18; expectedSize > maxSize {
+		return fmt.Errorf("invalid image dimensions: %dx%d needs %d bytes, "+
+			"but %d compressed bytes hold at most %d",
+			i.Width, i.Height, expectedSize, len(compdata), maxSize)
+	}
+
+	data := lzss.Decompress(compdata)
+	if uint64(len(data)) != expectedSize {
+		return fmt.Errorf("decompressed size mismatch: expected %d bytes, got %d",
+			expectedSize, len(data))
+	}
+	i.Data = data
+	return nil
 }
 
 func (ibm *IBootIms) String() string {
