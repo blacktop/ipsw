@@ -84,7 +84,7 @@ func (a *analyzer) walkIOAVStartChain(addr uint64, depth int) (uint64, int, *mac
 	if err != nil {
 		return 0, 0, nil, false
 	}
-	instrs := decodeInstructions(body.Data, body.Function.StartAddr, a.maxInst)
+	instrs := a.decodeInstructions(body.Data, body.Function.StartAddr, a.maxInst)
 	var regs [31]linearExpr
 	for idx := range instrs {
 		inst := &instrs[idx].Inst

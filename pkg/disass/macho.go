@@ -28,14 +28,16 @@ import (
 )
 
 type MachoDisass struct {
-	f         *macho.File
-	cfg       *Config
-	tr        *Triage
-	a2s       map[uint64]string
-	sinfo     map[uint64]uint64
-	swiftstrs map[uint64]string
-	decoder   disassemble.Decoder
-	analysis  *machoAnalysis
+	f   *macho.File
+	cfg *Config
+	tr  *Triage
+	// branchLocs maps a source address in tr.Locations to its target.
+	branchLocs map[uint64]uint64
+	a2s        map[uint64]string
+	sinfo      map[uint64]uint64
+	swiftstrs  map[uint64]string
+	decoder    disassemble.Decoder
+	analysis   *machoAnalysis
 }
 
 func NewMachoDisass(f *macho.File, cfg *Config) *MachoDisass {
@@ -70,28 +72,23 @@ func (d MachoDisass) ReadAddr(addr uint64) (uint64, error) {
 
 // Triage walks a function and analyzes all immediates
 func (d *MachoDisass) Triage() error {
-	var instrValue uint32
 	var prevInstr disassemble.Inst
 	var hasPrev bool
 
+	d.branchLocs = make(map[uint64]uint64)
 	d.tr = &Triage{
 		Addresses: make(map[uint64]uint64),
 		Locations: make(map[uint64][]uint64),
 	}
-	startAddr := d.StartAddr()
-	r := bytes.NewReader(d.Data())
+	data, base := d.Data(), d.StartAddr()
 
 	// extract all immediates
-	for {
-		err := binary.Read(r, binary.LittleEndian, &instrValue)
-
-		if err == io.EOF {
-			break
-		}
+	for off := 0; off+arm64InstrSize <= len(data); off += arm64InstrSize {
+		startAddr := base + uint64(off)
+		instrValue := binary.LittleEndian.Uint32(data[off:])
 
 		var instruction disassemble.Inst
 		if err := d.decoder.DecomposeInto(startAddr, instrValue, &instruction); err != nil {
-			startAddr += uint64(binary.Size(uint32(0)))
 			continue
 		}
 
@@ -113,14 +110,12 @@ func (d *MachoDisass) Triage() error {
 			if !ok {
 				prevInstr = instruction
 				hasPrev = true
-				startAddr += uint64(binary.Size(uint32(0)))
 				continue
 			}
 			adrpImm, ok := operandImmediate(&prevInstr, 1)
 			if !ok {
 				prevInstr = instruction
 				hasPrev = true
-				startAddr += uint64(binary.Size(uint32(0)))
 				continue
 			}
 			if srcRegister, ok := operandRegister(&instruction, 1); ok && adrpRegister == srcRegister {
@@ -140,7 +135,6 @@ func (d *MachoDisass) Triage() error {
 
 		prevInstr = instruction
 		hasPrev = true
-		startAddr += uint64(binary.Size(uint32(0)))
 	}
 	d.tr.indexReferences()
 
@@ -152,6 +146,7 @@ func (d *MachoDisass) Triage() error {
 				d.tr.Function = &fn
 				if d.tr.Function.StartAddr <= imm && imm < d.tr.Function.EndAddr {
 					d.tr.Locations[imm] = append(d.tr.Locations[imm], addr)
+					d.branchLocs[addr] = imm
 					continue
 				}
 			}
@@ -337,12 +332,8 @@ func (d MachoDisass) IsLocation(imm uint64) bool {
 
 // IsBranchLocation returns if given address is branch to a location instruction
 func (d MachoDisass) IsBranchLocation(addr uint64) (bool, uint64) {
-	for loc, addrs := range d.tr.Locations {
-		if slices.Contains(addrs, addr) {
-			return true, loc
-		}
-	}
-	return false, 0
+	loc, ok := d.branchLocs[addr]
+	return ok, loc
 }
 
 // IsData returns if given address is a data variable address referenced in the disassembled function

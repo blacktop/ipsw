@@ -1,9 +1,6 @@
 package iokit
 
 import (
-	"bytes"
-	"encoding/binary"
-	"io"
 	"maps"
 	"strings"
 	"unicode/utf8"
@@ -84,7 +81,7 @@ func (a *analyzer) analyzeExternalMethodUncached(addr uint64, kindHint string) m
 	if err != nil {
 		return methodAnalysis{kind: DispatchUnknown, addr: addr, note: "vtable_unresolved"}
 	}
-	instrs := decodeInstructions(body.Data, body.Function.StartAddr, a.maxInst)
+	instrs := a.decodeInstructions(body.Data, body.Function.StartAddr, a.maxInst)
 	var regs [31]linearExpr
 	regs[0] = linearExpr{valid: true}
 	regs[1] = linearExpr{valid: true, coeff: 1}
@@ -179,7 +176,7 @@ func (a *analyzer) analyzeLegacyExternalMethodUncached(addr uint64) methodAnalys
 	if err != nil {
 		return methodAnalysis{kind: DispatchUnknown, addr: addr, note: "vtable_unresolved"}
 	}
-	instrs := decodeInstructions(body.Data, body.Function.StartAddr, a.maxInst)
+	instrs := a.decodeInstructions(body.Data, body.Function.StartAddr, a.maxInst)
 	var regs [31]linearExpr
 	regs[0] = linearExpr{valid: true}
 	regs[2] = linearExpr{valid: true, coeff: 1}
@@ -554,29 +551,20 @@ func (a *analyzer) switchAnalysisInstructions(data []byte, start uint64, instrs 
 	if a == nil || a.maxSwitchInst <= a.maxInst || len(instrs) < a.maxInst {
 		return instrs
 	}
-	return decodeInstructions(data, start, a.maxSwitchInst)
+	return a.decodeInstructions(data, start, a.maxSwitchInst)
 }
 
-func decodeInstructions(data []byte, start uint64, maxInst int) []decodedInst {
-	var decoder disassemble.Decoder
-	out := make([]decodedInst, 0, len(data)/4)
-	r := bytes.NewReader(data)
-	addr := start
-	for len(out) < maxInst {
-		var raw uint32
-		err := binary.Read(r, binary.LittleEndian, &raw)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			break
-		}
-		var inst disassemble.Inst
-		if err := decoder.DecomposeInto(addr, raw, &inst); err == nil {
-			out = append(out, decodedInst{Inst: inst})
-		}
-		addr += 4
+func (a *analyzer) decodeInstructions(data []byte, start uint64, maxInst int) []decodedInst {
+	if maxInst <= 0 {
+		return nil
 	}
+	out := make([]decodedInst, 0, min(len(data)/4, maxInst))
+	a.decoder.Range(start, data, func(inst *disassemble.Inst, status disassemble.DecodeStatus) bool {
+		if status.OK() {
+			out = append(out, decodedInst{Inst: *inst})
+		}
+		return len(out) < maxInst
+	})
 	return out
 }
 
@@ -1536,7 +1524,7 @@ func (a *analyzer) analyzeSwitchCaseCallee(addr uint64, argRegs [31]bool) switch
 	if err != nil {
 		return switchCaseInfo{}
 	}
-	instrs := decodeInstructions(body.Data, body.Function.StartAddr, a.maxInst)
+	instrs := a.decodeInstructions(body.Data, body.Function.StartAddr, a.maxInst)
 	targetIdx := 0
 	for idx := range instrs {
 		if instrs[idx].Address == addr {

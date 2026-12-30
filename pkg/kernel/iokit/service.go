@@ -253,7 +253,7 @@ func (a *analyzer) userClientsReferencedBy(methodAddr uint64) []string {
 		a.ucRefs[methodAddr] = nil
 		return nil
 	}
-	instrs := decodeInstructions(body.Data, body.Function.StartAddr, a.maxInst)
+	instrs := a.decodeInstructions(body.Data, body.Function.StartAddr, a.maxInst)
 	var regs [31]linearExpr
 	found := make(map[string]struct{})
 	for idx := range instrs {

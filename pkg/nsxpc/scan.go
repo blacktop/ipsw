@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/blacktop/arm64-cgo/disassemble"
 	"github.com/blacktop/go-macho"
 	mtypes "github.com/blacktop/go-macho/types"
 	"github.com/blacktop/go-macho/types/objc"
@@ -214,6 +215,7 @@ func (s *scanner) scanImage(img *dyld.CacheImage) ([]Record, error) {
 	progress(s.stderr, "dsc: scanning %s (%d target refs)\n", img.Name, len(targets))
 
 	mem := dscMemory{f: s.f, classes: meta.classNames, globalClasses: s.classNames, protocols: meta.protocolNames}
+	var decoder disassemble.Decoder
 	var records []Record
 	for _, fn := range sortedFunctions(m.GetFunctions()) {
 		data, err := readDyldFunction(s.f, fn)
@@ -223,6 +225,7 @@ func (s *scanner) scanImage(img *dyld.CacheImage) ([]Record, error) {
 		}
 		if meta.hasNSXPCSelector {
 			records = append(records, scanFunction(functionScan{
+				decoder: &decoder,
 				image:   img.Name,
 				data:    data,
 				start:   fn.StartAddr,
@@ -232,6 +235,7 @@ func (s *scanner) scanImage(img *dyld.CacheImage) ([]Record, error) {
 		}
 		if classNames := meta.initMethods[fn.StartAddr]; len(classNames) > 0 {
 			records = append(records, scanFunction(functionScan{
+				decoder:    &decoder,
 				image:      img.Name,
 				classNames: classNames,
 				data:       data,

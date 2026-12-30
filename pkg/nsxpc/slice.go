@@ -1,10 +1,7 @@
 package nsxpc
 
 import (
-	"bytes"
-	"encoding/binary"
 	"fmt"
-	"io"
 	"strings"
 	"unicode/utf8"
 
@@ -51,6 +48,7 @@ type decodedInst struct {
 }
 
 type functionScan struct {
+	decoder    *disassemble.Decoder
 	image      string
 	classNames []string
 	data       []byte
@@ -61,7 +59,7 @@ type functionScan struct {
 }
 
 func scanFunction(scan functionScan) []Record {
-	instrs := decodeInstructions(scan.data, scan.start)
+	instrs := decodeInstructions(scan.decoder, scan.data, scan.start)
 	var records []Record
 	for idx, inst := range instrs {
 		state := stateBeforeCall(instrs, idx, scan.targets, scan.mem)
@@ -85,26 +83,14 @@ func stateBeforeCall(instrs []decodedInst, callIndex int, targets map[uint64][]t
 	return state
 }
 
-func decodeInstructions(data []byte, start uint64) []decodedInst {
-	var decoder disassemble.Decoder
+func decodeInstructions(decoder *disassemble.Decoder, data []byte, start uint64) []decodedInst {
 	out := make([]decodedInst, 0, len(data)/4)
-	r := bytes.NewReader(data)
-	addr := start
-	for {
-		var raw uint32
-		err := binary.Read(r, binary.LittleEndian, &raw)
-		if err == io.EOF {
-			break
+	decoder.Range(start, data, func(inst *disassemble.Inst, status disassemble.DecodeStatus) bool {
+		if status.OK() {
+			out = append(out, decodedInst{Inst: *inst})
 		}
-		if err != nil {
-			break
-		}
-		var inst disassemble.Inst
-		if err := decoder.DecomposeInto(addr, raw, &inst); err == nil {
-			out = append(out, decodedInst{Inst: inst})
-		}
-		addr += 4
-	}
+		return true
+	})
 	return out
 }
 

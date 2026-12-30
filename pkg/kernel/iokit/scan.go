@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/blacktop/arm64-cgo/disassemble"
 	"github.com/blacktop/go-macho"
 	mtypes "github.com/blacktop/go-macho/types"
 	"github.com/blacktop/ipsw/pkg/kernelcache"
@@ -30,6 +31,7 @@ const (
 )
 
 type analyzer struct {
+	decoder       disassemble.Decoder
 	root          *macho.File
 	scanner       *cpp.Scanner
 	classes       []cpp.Class

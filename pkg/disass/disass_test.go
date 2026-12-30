@@ -2,10 +2,13 @@ package disass
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -453,5 +456,196 @@ func TestMachoDisassContainsReturnsLowestReferenceDeterministically(t *testing.T
 	}
 	if ok, _ := (MachoDisass{}).Contains(0x9000); ok {
 		t.Fatal("Contains on an untriaged disassembler must report false")
+	}
+}
+
+// markupDisass is a stubDisass that asks for the full markup.
+type markupDisass struct{ stubDisass }
+
+func (markupDisass) Quite() bool { return false }
+
+func TestDisassembleMarkupPrintsPreIndexLoadOnce(t *testing.T) {
+	out := Disassemble(markupDisass{stubDisass{
+		data:      encodeWords(0x3c401c20), // ldr b0, [x1, #0x1]!
+		startAddr: 0x1000,
+	}})
+	if got := strings.Count(out, "ldr\t"); got != 1 {
+		t.Fatalf("ldr printed %d times, want 1:\n%s", got, out)
+	}
+}
+
+// TestDisassembleUndecodableWords covers three words that fail to decode, each
+// for another reason. No known word decodes and then has no text form.
+func TestDisassembleUndecodableWords(t *testing.T) {
+	type line struct {
+		Addr   uint64 `json:"addr"`
+		Disass string `json:"disass"`
+	}
+	const ret = uint32(0xd65f03c0)
+	for _, tc := range []struct {
+		word         uint32
+		opcodes      string
+		reason, text string
+	}{
+		{wordUnallocated, "ff ff ff ff", "UNALLOCATED", "probably a jump-table"},
+		{wordUndefined, "a9 8c 85 0c", "UNDEFINED", ""},
+		{wordBadOperands, "6c f4 18 19", "ERROR_OPERANDS", ""},
+	} {
+		t.Run(fmt.Sprintf("%#x", tc.word), func(t *testing.T) {
+			d := stubDisass{data: encodeWords(nop, tc.word, ret), startAddr: 0x1000}
+			reason := fmt.Sprintf("failed to decompose instruction %#x: DECODE_STATUS_%s",
+				tc.word, tc.reason)
+
+			want := fmt.Sprintf("0x00001000:  1f 20 03 d5   nop\n"+
+				"0x00001004:  %s   .long\t%#x ; (%s)\n"+
+				"0x00001008:  c0 03 5f d6   ret\n",
+				tc.opcodes, tc.word, cmp.Or(tc.text, reason))
+			if got := Disassemble(d); got != want {
+				t.Errorf("text listing:\n%s\nwant:\n%s", got, want)
+			}
+
+			d.asJSON = true
+			var got []line
+			if err := json.Unmarshal([]byte(Disassemble(d)), &got); err != nil {
+				t.Fatal(err)
+			}
+			long := fmt.Sprintf(".long\t%#x ; (%s)\n", tc.word, reason)
+			if want := []line{{0x1000, "nop"}, {0x1004, long}, {0x1008, "ret"}}; !slices.Equal(got, want) {
+				t.Errorf("JSON listing = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestParseHelpersASMUsesFallbackRead(t *testing.T) {
+	data := chainedPointerFixture(t, fixupchains.DYLD_CHAINED_PTR_64_OFFSET)
+	var name [16]byte
+	copy(name[:], "__objc_stubs")
+	at := bytes.Index(data, name[:])
+	if at < 0 {
+		t.Fatal("missing section to turn into __stub_helper")
+	}
+	clear(data[at : at+len(name)])
+	copy(data[at:], "__stub_helper")
+	copy(data[0x420:], encodeWords(
+		nop,
+		0x94000003, // bl  +0xc
+		0xd61f0200, // br  x16
+	))
+	f, err := macho.NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	empty := bytes.NewReader(nil)
+	f.Section("__TEXT", "__stub_helper").SetReaders(empty, io.NewSectionReader(empty, 0, 0))
+
+	helpers, err := ParseHelpersASM(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := helpers[chainedTestBase+0x420]; len(helpers) != 1 || got != chainedTestBase+0x430 {
+		t.Fatalf("helpers = %#v", helpers)
+	}
+}
+
+func TestDecodeLoopsIgnoreTrailingBytes(t *testing.T) {
+	const (
+		base    = uint64(0x1000)
+		selfRef = uint32(0x14000000) // b . (a repeated word would add a line and a target)
+	)
+	data := append(encodeWords(nop, selfRef), 0xaa, 0xbb)
+
+	d := stubDisass{data: data, startAddr: base}
+	if out := Disassemble(d); strings.Count(out, "\n") != 2 {
+		t.Errorf("text listing of 2 words = %q", out)
+	}
+	d.asJSON = true
+	var insts []json.RawMessage
+	if err := json.Unmarshal([]byte(Disassemble(d)), &insts); err != nil || len(insts) != 2 {
+		t.Errorf("JSON listing of 2 words has %d entries, error %v", len(insts), err)
+	}
+
+	m := NewMachoDisass(nil, &Config{Data: data, StartAddress: base, Quiet: true})
+	if err := m.Triage(); err != nil {
+		t.Fatal(err)
+	}
+	if want := map[uint64]uint64{base + 4: base + 4}; !maps.Equal(m.tr.Addresses, want) {
+		t.Errorf("triaged addresses = %#v, want %#v", m.tr.Addresses, want)
+	}
+}
+
+func TestParseStubsASMBadWordSeparatesStub(t *testing.T) {
+	stubs, err := ParseStubsASM(encodeWords(
+		0xd0000010, // adrp x16, …
+		0x91002210, // add  x16, x16, #0x8
+		wordUnallocated,
+		0xd61f0200, // br   x16
+	), 0x1000, func(addr uint64) (uint64, error) {
+		return 0, fmt.Errorf("unexpected pointer read at %#x", addr)
+	})
+	if err != nil || len(stubs) != 0 {
+		t.Fatalf("ParseStubsASM() = %#v, %v; want no stubs", stubs, err)
+	}
+}
+
+func TestMachoDisassIsBranchLocationMatchesFullScan(t *testing.T) {
+	d := MachoDisass{tr: &Triage{
+		Addresses: map[uint64]uint64{0x10: 0x40, 0x14: 0x40, 0x18: 0x9000, 0x1c: 0x20, 0x24: 0x40},
+		// 0x24 refers to 0x40 from another function, so it is not listed there
+		Locations: map[uint64][]uint64{0x40: {0x10, 0x14}, 0x20: {0x1c}},
+	}, branchLocs: map[uint64]uint64{0x10: 0x40, 0x14: 0x40, 0x1c: 0x20}}
+	for addr := uint64(0); addr <= 0x44; addr += 4 {
+		var want uint64
+		for loc, addrs := range d.tr.Locations {
+			if slices.Contains(addrs, addr) {
+				want = loc
+			}
+		}
+		if ok, loc := d.IsBranchLocation(addr); ok != (want != 0) || loc != want {
+			t.Errorf("IsBranchLocation(%#x) = %t, %#x; want %#x", addr, ok, loc, want)
+		}
+	}
+}
+
+// TestMachoDisassTriageRecordsLocalBranchLocations triages three branches inside
+// a function and one into the next function.
+func TestMachoDisassTriageRecordsLocalBranchLocations(t *testing.T) {
+	const fn = chainedTestBase + 0x100
+	data := make([]byte, 0x140)
+	header := types.FileHeader{Magic: types.Magic64, CPU: types.CPUArm64}
+	header.Put(data, binary.LittleEndian)
+	copy(data[0x100:], []byte{0x80, 0x02, 0x10, 0}) // functions at +0x100 and +0x110
+	f, err := macho.NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Loads = append(f.Loads,
+		&macho.Segment{Name: "__TEXT", Addr: chainedTestBase, Memsz: 0x140, Filesz: 0x140},
+		&macho.FunctionStarts{Offset: 0x100, Size: 4})
+	f.Sections = append(f.Sections, &types.Section{
+		Seg: "__TEXT", Name: "__text", Addr: fn, Offset: 0x100, Size: 0x40})
+	d := NewMachoDisass(f, &Config{StartAddress: fn, Data: encodeWords(
+		0x14000002, // b +0x8
+		0x14000001, // b +0x4
+		0x17fffffe, // b -0x8
+		0x14000002, // b +0x8, into the next function
+	)})
+	if err := d.Triage(); err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[uint64]uint64)
+	for addr := fn; addr <= fn+0x14; addr += 4 {
+		if ok, loc := d.IsBranchLocation(addr); ok {
+			got[addr] = loc
+		}
+	}
+	want := map[uint64]uint64{fn: fn + 8, fn + 4: fn + 8, fn + 8: fn}
+	if !maps.Equal(got, want) {
+		t.Errorf("branch locations = %#x, want %#x", got, want)
+	}
+	clear(d.tr.Locations) // the lookup must not search the per-target source lists
+	if ok, loc := d.IsBranchLocation(fn + 4); !ok || loc != fn+8 {
+		t.Errorf("IsBranchLocation(%#x) without source lists = %t, %#x", fn+4, ok, loc)
 	}
 }

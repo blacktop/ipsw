@@ -3,6 +3,7 @@ package xref
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"testing"
 
 	"github.com/blacktop/arm64-cgo/disassemble"
@@ -433,6 +434,70 @@ func TestStubPointerSlotsFromInstructionsRejectsRegisterOffsetLoad(t *testing.T)
 	slots := StubPointerSlotsFromInstructions(Decode(data, begin))
 	if len(slots) != 0 {
 		t.Fatalf("expected no slots for register-offset load, got %v", slots)
+	}
+}
+
+// TestScanReferenceBytes looks for ADRP/ADD pairs that refer to target. Index is
+// the position of the ADD in the code, counting words that do not decode.
+func TestScanReferenceBytes(t *testing.T) {
+	const (
+		start  = uint64(0x100000000)
+		target = uint64(0x100080010)
+		bad    = uint32(0xffffffff)
+	)
+	adrp := func(word int) uint32 { return encADRP(16, start+uint64(word)*4, target) }
+	add := encADDImm(16, 16, target&0xfff)
+	crossing := slices.Repeat([]uint32{encNOP()}, 258)
+	crossing[255], crossing[256] = adrp(255), add // a batch ends between the two
+
+	for _, tc := range []struct {
+		name string
+		code []uint32
+		want []int
+	}{
+		{"empty", nil, nil},
+		{"bad word inside a pair", []uint32{bad, adrp(1), bad, add}, []int{3}},
+		{"other instruction inside a pair", []uint32{adrp(0), encNOP(), add}, nil},
+		{"pair across batches", crossing, []int{256}},
+		{"two pairs", []uint32{adrp(0), add, adrp(2), add}, []int{1, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := append(words(tc.code...), 0xaa, 0xbb) // no whole word at the end
+			opts := Options{Targets: NewTargetSet(target), Mode: ModeReferences}
+			var scanner Scanner
+			checkADDReferences(t, scanner.ScanFunction(data, start, opts), start, target, tc.want)
+
+			opts.FirstMatchOnly = true
+			first := tc.want[:min(len(tc.want), 1)]
+			got := scanner.ScanFunction(data, start, opts)
+			checkADDReferences(t, got, start, target, first)
+			if r, ok := scanner.ScanFirstFunction(data, start, opts); ok != (len(got) == 1) ||
+				ok && r != got[0] {
+				t.Errorf("ScanFirstFunction() = %+v, %t; want %+v", r, ok, got)
+			}
+		})
+	}
+}
+
+func checkADDReferences(t *testing.T, got []Result, start, target uint64, want []int) {
+	t.Helper()
+	var indexes []int
+	for _, r := range got {
+		indexes = append(indexes, r.Index)
+		if r.Target != target || r.Address != start+uint64(r.Index)*4 ||
+			r.Inst.Address != r.Address || r.Inst.Operation != disassemble.ARM64_ADD {
+			t.Errorf("bad result %+v", r)
+		}
+	}
+	if !slices.Equal(indexes, want) {
+		t.Errorf("indexes = %v, want %v", indexes, want)
+	}
+}
+
+func TestDecodeSkipsBadWords(t *testing.T) {
+	got := Decode(append(words(encNOP(), 0xffffffff, encNOP()), 0xaa), 0x1000)
+	if len(got) != 2 || got[0].Address != 0x1000 || got[1].Address != 0x1008 {
+		t.Fatalf("Decode() = %+v", got)
 	}
 }
 

@@ -325,13 +325,42 @@ func TestSwitchAnalysisInstructionsUsesSwitchDecodeCap(t *testing.T) {
 		maxInst:       defaultMaxFunctionInstructions,
 		maxSwitchInst: defaultMaxFunctionInstructions + 20,
 	}
-	instrs := decodeInstructions(data, 0x1000, a.maxInst)
+	instrs := a.decodeInstructions(data, 0x1000, a.maxInst)
 	if len(instrs) != defaultMaxFunctionInstructions {
 		t.Fatalf("initial decode length=%d, want %d", len(instrs), defaultMaxFunctionInstructions)
 	}
 	got := a.switchAnalysisInstructions(data, 0x1000, instrs)
 	if len(got) != defaultMaxFunctionInstructions+20 {
 		t.Fatalf("switch decode length=%d, want %d", len(got), defaultMaxFunctionInstructions+20)
+	}
+}
+
+func TestDecodeInstructionsStopsAtMaxInst(t *testing.T) {
+	t.Parallel()
+
+	var data []byte
+	for _, word := range []uint32{0xd503201f, 0xffffffff, 0xd503201f, 0xd503201f} {
+		data = binary.LittleEndian.AppendUint32(data, word)
+	}
+	data = append(data, 0xaa) // not a whole word
+	for _, tt := range []struct {
+		maxInst int
+		want    []uint64
+	}{
+		{-1, nil},
+		{0, nil},
+		{2, []uint64{0x1000, 0x1008}}, // the bad word does not count
+		{9, []uint64{0x1000, 0x1008, 0x100c}},
+	} {
+		got := (&analyzer{}).decodeInstructions(data, 0x1000, tt.maxInst)
+		var addrs []uint64
+		for _, inst := range got {
+			addrs = append(addrs, inst.Address)
+		}
+		assertUint64sEqual(t, addrs, tt.want)
+		if (got == nil) != (tt.maxInst <= 0) || cap(got) > max(tt.maxInst, 0) {
+			t.Errorf("maxInst %d: nil = %t, cap = %d", tt.maxInst, got == nil, cap(got))
+		}
 	}
 }
 

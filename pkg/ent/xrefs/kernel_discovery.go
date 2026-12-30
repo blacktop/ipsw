@@ -266,6 +266,7 @@ func collectCStringConvergence(images []kernelScanImage, stderr io.Writer) cstri
 	virtualCounts := make(map[int]map[uint64]struct{})
 
 	totalKeys := 0
+	var scanner xref.Scanner
 	for _, image := range images {
 		keys := entitlementCStringAddrs(image.m)
 		if len(keys) == 0 {
@@ -282,7 +283,7 @@ func collectCStringConvergence(images []kernelScanImage, stderr io.Writer) cstri
 			if err != nil {
 				continue
 			}
-			instrs := xref.Decode(data, fn.StartAddr)
+			instrs := scanner.Decode(data, fn.StartAddr)
 			refs := xref.ScanInstructions(instrs, xref.Options{
 				Targets: keyTargets,
 				Reader:  mem,

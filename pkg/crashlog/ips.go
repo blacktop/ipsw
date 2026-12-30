@@ -2,9 +2,11 @@ package crashlog
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	_ "embed"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,7 @@ import (
 	"github.com/blacktop/arm64-cgo/disassemble"
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/pkg/swift"
+	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/ipsw/internal/commands/dsc"
 	"github.com/blacktop/ipsw/internal/demangle"
 	"github.com/blacktop/ipsw/internal/syms/server"
@@ -897,11 +900,6 @@ func demangleSym(do bool, in string) string {
 	return in
 }
 
-// peekBytesReader is an interface for reading bytes at a virtual address
-type peekBytesReader interface {
-	ReadAtAddr(p []byte, addr uint64) (n int, err error)
-}
-
 // readPeekBytes reads ARM64 instructions around a frame address for --peek disassembly.
 // count is the total number of instructions to show (centered on frame).
 // funcStart is the function's start address (0 if unknown) - used to avoid reading before the function.
@@ -912,8 +910,14 @@ type peekBytesReader interface {
 //   - even count (e.g. 4): fewer before (1 before, frame, 2 after)
 //
 // If frame is at/near function start, we shift instructions after to compensate.
-func readPeekBytes(m peekBytesReader, frameAddr uint64, count int, funcStart, funcEnd uint64) ([]byte, uint64, int) {
+func readPeekBytes(
+	m *macho.File, frameAddr uint64, count int, funcStart, funcEnd uint64,
+) ([]byte, uint64, int) {
 	const instrSize = 4 // ARM64 instruction size
+
+	if m.CPU != types.CPUArm64 && m.CPU != types.CPUArm6432 {
+		return nil, 0, 0 // the listing decodes only ARM64
+	}
 
 	if count < 1 {
 		count = 1
@@ -965,9 +969,79 @@ func readPeekBytes(m peekBytesReader, frameAddr uint64, count int, funcStart, fu
 	return buf, startAddr, numBefore
 }
 
+// isX86Crash reports whether the CPU type or the thread state flavor names x86.
+func isX86Crash(cpuType, flavor string) bool {
+	return strings.HasPrefix(strings.ToLower(cpuType), "x86") ||
+		strings.HasPrefix(strings.ToLower(flavor), "x86")
+}
+
+// beforePCListing renders the base64 instruction bytes that end at pc. Words that
+// would start below address zero are dropped. It returns "" if none remain.
+func beforePCListing(encoded string, pc uint64) string {
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		log.WithError(err).Errorf("failed to decode BeforePC instruction byte stream")
+		return ""
+	}
+	code := data[len(data)%4:] // the bytes end at PC
+	if words, fit := uint64(len(code)/4), pc/4; words > fit {
+		log.Warnf("dropping %d of %d instruction words: they cannot precede PC %#x",
+			words-fit, words, pc)
+		code = code[(words-fit)*4:]
+	}
+	var out strings.Builder
+	for _, block := range decodeWindow(pc-uint64(len(code)), code).Blocks() {
+		for _, inst := range block {
+			out.WriteString(instructionLine("    ", inst.Address, inst, ""))
+		}
+		out.WriteString("\n")
+	}
+	return out.String()
+}
+
 // symbolLookup is an interface for looking up symbols by address
 type symbolLookup interface {
 	FindAddressSymbols(addr uint64) ([]macho.Symbol, error)
+}
+
+// decodeWindow decodes every whole word of code, the first at addr. A word that
+// does not decode stays as a .long line, so it does not hide its neighbors.
+func decodeWindow(addr uint64, code []byte) disassemble.Instructions {
+	var text [1024]byte
+	var out disassemble.Instructions
+	for ; len(code) >= 4; addr, code = addr+4, code[4:] {
+		word := binary.LittleEndian.Uint32(code)
+		inst, err := disassemble.Decompose(addr, word, &text)
+		if err != nil {
+			inst = &disassemble.Instruction{
+				Address:     addr,
+				Raw:         word,
+				Disassembly: fmt.Sprintf(".long\t%#x", word),
+			}
+		}
+		out = append(out, inst)
+	}
+	return out
+}
+
+// instructionLine prints one instruction of a decoded window. addr is the
+// address to show, and comment is already colored.
+func instructionLine(
+	pad string, addr uint64, inst *disassemble.Instruction, comment string,
+) string {
+	mnemonic := inst.Operation.String()
+	if inst.Operation == 0 { // decodeWindow could not decode the word
+		mnemonic = ".long"
+	}
+	operands := strings.TrimSpace(strings.TrimPrefix(inst.String(), mnemonic))
+	return fmt.Sprintf("%s%s:  %s   %s %s%s\n",
+		pad,
+		colorAddr("%#08x", addr),
+		disassemble.GetOpCodeByteString(inst.Raw),
+		colorImage("%-7s", mnemonic),
+		disass.ColorOperands(operands),
+		comment,
+	)
 }
 
 // extractPeekSymbols extracts symbol names for branch targets in peek bytes.
@@ -979,13 +1053,8 @@ func extractPeekSymbols(peekBytes []byte, peekAddr uint64, slide uint64, lookup 
 		return nil
 	}
 
-	instructions, err := disassemble.GetInstructions(peekAddr, peekBytes)
-	if err != nil {
-		return nil
-	}
-
 	result := make(map[uint64]string)
-	for _, block := range instructions.Blocks() {
+	for _, block := range decodeWindow(peekAddr, peekBytes).Blocks() {
 		for _, instr := range block {
 			// Check for branch instructions (B, BL)
 			if instr.Operation == disassemble.ARM64_BL || instr.Operation == disassemble.ARM64_B {
@@ -1033,18 +1102,13 @@ func formatPeekDisassembly(peekBytes []byte, peekAddr uint64, peekFrameIdx int, 
 		return ""
 	}
 
-	instructions, err := disassemble.GetInstructions(peekAddr, peekBytes)
-	if err != nil {
-		return ""
-	}
-
 	// Detect if this is a kernel frame by checking if peekAddr is in kernel address space.
 	// Kernel addresses are in high memory (0xfffffff0_00000000 and above).
 	isKernelFrame := peekAddr >= 0xfffffff000000000
 
 	var out strings.Builder
 	instrIdx := 0
-	for _, block := range instructions.Blocks() {
+	for _, block := range decodeWindow(peekAddr, peekBytes).Blocks() {
 		for _, instr := range block {
 			// Determine display address
 			displayAddr := instr.Address
@@ -1066,8 +1130,6 @@ func formatPeekDisassembly(peekBytes []byte, peekAddr uint64, peekFrameIdx int, 
 				pad = "      --> "
 			}
 
-			opStr := strings.TrimSpace(strings.TrimPrefix(instr.String(), instr.Operation.String()))
-
 			// Enrich branch instructions (B/BL) with symbol names if available
 			comment := ""
 			if (instr.Operation == disassemble.ARM64_BL || instr.Operation == disassemble.ARM64_B) && len(peekSymbols) > 0 {
@@ -1086,14 +1148,7 @@ func formatPeekDisassembly(peekBytes []byte, peekAddr uint64, peekFrameIdx int, 
 				}
 			}
 
-			out.WriteString(fmt.Sprintf("%s%s:  %s   %s %s%s\n",
-				pad,
-				colorAddr("%#08x", displayAddr),
-				disassemble.GetOpCodeByteString(instr.Raw),
-				colorImage("%-7s", instr.Operation),
-				disass.ColorOperands(opStr),
-				colorField(comment),
-			))
+			out.WriteString(instructionLine(pad, displayAddr, instr, colorField(comment)))
 			instrIdx++
 		}
 	}
@@ -1916,57 +1971,35 @@ func (i *Ips) crashString() string {
 		}
 		if t.Triggered || i.Config.All {
 			out += colorField("Thread") + colorBold(" %d ", t.ID) + colorField(t.ThreadState.Flavor) + "\n" + t.ThreadState.String()
-			if t.Triggered {
-				if len(i.Payload.InstructionByteStream.BeforePC) > 0 {
-					out += colorField("Instructions") + "\n"
-					if b64data, err := base64.StdEncoding.WithPadding(base64.StdPadding).DecodeString(i.Payload.InstructionByteStream.BeforePC); err != nil {
-						log.WithError(err).Errorf("failed to decode BeforePC instruction byte stream")
-					} else {
-						if instructions, err := disassemble.GetInstructions(t.ThreadState.PC.Value-(10*4), b64data); err != nil {
-							log.WithError(err).Errorf("failed to disassemble BeforePC instructions")
-						} else {
-							pad := "    "
-							for _, block := range instructions.Blocks() {
-								for _, i := range block {
-									opStr := strings.TrimSpace(strings.TrimPrefix(i.String(), i.Operation.String()))
-									out += fmt.Sprintf("%s%s:  %s   %s %s\n",
-										pad,
-										colorAddr("%#08x", i.Address),
-										disassemble.GetOpCodeByteString(i.Raw),
-										colorImage("%-7s", i.Operation),
-										disass.ColorOperands(opStr),
-									)
-								}
-								out += "\n"
-							}
-						}
-					}
+			stream := i.Payload.InstructionByteStream
+			if t.Triggered && isX86Crash(i.Payload.CPUType, t.ThreadState.Flavor) {
+				if stream.BeforePC != "" || stream.AtPC != "" {
+					log.Warnf("no instructions shown around PC: cannot disassemble %s code",
+						cmp.Or(i.Payload.CPUType, t.ThreadState.Flavor))
 				}
-				if len(i.Payload.InstructionByteStream.AtPC) > 0 {
-					out = strings.TrimSuffix(out, "\n")
-					if b64data, err := base64.StdEncoding.WithPadding(base64.StdPadding).DecodeString(i.Payload.InstructionByteStream.AtPC); err != nil {
+			} else if t.Triggered {
+				var before string
+				if len(stream.BeforePC) > 0 {
+					out += colorField("Instructions") + "\n"
+					before = beforePCListing(stream.BeforePC, t.ThreadState.PC.Value)
+					out += before
+				}
+				if len(stream.AtPC) > 0 {
+					if before != "" { // drop the blank line between the two streams
+						out = strings.TrimSuffix(out, "\n")
+					}
+					if b64data, err := base64.StdEncoding.DecodeString(stream.AtPC); err != nil {
 						log.WithError(err).Errorf("failed to decode AtPC instruction byte stream")
 					} else {
-						if instructions, err := disassemble.GetInstructions(t.ThreadState.PC.Value, b64data); err != nil {
-							log.WithError(err).Errorf("failed to disassemble AtPC instructions")
-						} else {
-							for idx, block := range instructions.Blocks() {
-								for jdx, i := range block {
-									pad := "    "
-									if idx == 0 && jdx == 0 {
-										pad = colorError("PC=>")
-									}
-									opStr := strings.TrimSpace(strings.TrimPrefix(i.String(), i.Operation.String()))
-									out += fmt.Sprintf("%s%s:  %s   %s %s\n",
-										pad,
-										colorAddr("%#08x", i.Address),
-										disassemble.GetOpCodeByteString(i.Raw),
-										colorImage("%-7s", i.Operation),
-										disass.ColorOperands(opStr),
-									)
+						for idx, block := range decodeWindow(t.ThreadState.PC.Value, b64data).Blocks() {
+							for jdx, i := range block {
+								pad := "    "
+								if idx == 0 && jdx == 0 {
+									pad = colorError("PC=>")
 								}
-								out += "\n"
+								out += instructionLine(pad, i.Address, i, "")
 							}
+							out += "\n"
 						}
 					}
 				}

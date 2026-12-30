@@ -73,9 +73,10 @@ func TestScanFunctionResolvesInterfaceWithProtocol(t *testing.T) {
 	)
 
 	records := scanFunction(functionScan{
-		image: "/System/Library/Frameworks/Foundation.framework/Foundation",
-		data:  data,
-		start: base,
+		decoder: new(disassemble.Decoder),
+		image:   "/System/Library/Frameworks/Foundation.framework/Foundation",
+		data:    data,
+		start:   base,
 		targets: map[uint64][]targetSpec{
 			stub: {{Kind: targetObjCMessage, Selector: selInterfaceWithProtocol}},
 		},
@@ -129,9 +130,10 @@ func TestScanFunctionTracksInterfaceAndClassSetReturns(t *testing.T) {
 	)
 
 	records := scanFunction(functionScan{
-		image: "/System/Library/PrivateFrameworks/Test.framework/Test",
-		data:  data,
-		start: base,
+		decoder: new(disassemble.Decoder),
+		image:   "/System/Library/PrivateFrameworks/Test.framework/Test",
+		data:    data,
+		start:   base,
 		targets: map[uint64][]targetSpec{
 			interfaceStub:  {{Kind: targetObjCMessage, Selector: selInterfaceWithProtocol}},
 			setObjectsStub: {{Kind: targetObjCMessage, Selector: selSetWithObjects}},
@@ -288,6 +290,7 @@ func TestScanFunctionSecureCodingDecode(t *testing.T) {
 	)
 
 	records := scanFunction(functionScan{
+		decoder:    new(disassemble.Decoder),
 		image:      "/System/Library/PrivateFrameworks/Test.framework/Test",
 		classNames: []string{"TestModel"},
 		data:       data,
@@ -336,6 +339,7 @@ func TestScanFunctionTracksObjCOptClassStubReturn(t *testing.T) {
 	)
 
 	records := scanFunction(functionScan{
+		decoder:    new(disassemble.Decoder),
 		image:      "/System/Library/PrivateFrameworks/Test.framework/Test",
 		classNames: []string{"TestModel"},
 		data:       data,
@@ -371,6 +375,7 @@ func TestScanFunctionPreservesClassReturnForUnindexedHelper(t *testing.T) {
 	)
 
 	records := scanFunction(functionScan{
+		decoder:    new(disassemble.Decoder),
 		image:      "/System/Library/PrivateFrameworks/Test.framework/Test",
 		classNames: []string{"TestModel"},
 		data:       data,
@@ -559,4 +564,12 @@ func nsxpcTestInst(addr uint64, op disassemble.Operation, operands ...disassembl
 		inst.Operands[idx] = nsxpcTestOp(operands[idx])
 	}
 	return inst
+}
+
+func TestDecodeInstructionsSkipsBadWords(t *testing.T) {
+	data := append(words(0xd503201f, 0xffffffff, 0xd503201f), 0xaa) // nop, bad word, nop
+	got := decodeInstructions(new(disassemble.Decoder), data, 0x1000)
+	if len(got) != 2 || got[0].Address != 0x1000 || got[1].Address != 0x1008 {
+		t.Fatalf("decodeInstructions() = %+v", got)
+	}
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -316,28 +315,22 @@ func appendComment(base, extra string) string {
 
 func Disassemble(d Disass) string {
 	var sb strings.Builder
-	var instrStr string
-	var instrValue uint32
+	var buf [1024]byte
 	var decoder disassemble.Decoder
 	var prevInstr disassemble.Inst
 	var hasPrev bool
 	var instructions []disassemble.Instruction
 
-	r := bytes.NewReader(d.Data())
-
-	startAddr := d.StartAddr()
-
-	for {
-		err := binary.Read(r, binary.LittleEndian, &instrValue)
-
-		if err == io.EOF {
-			break
-		}
+	data, base := d.Data(), d.StartAddr()
+	for off := 0; off+arm64InstrSize <= len(data); off += arm64InstrSize {
+		startAddr := base + uint64(off)
+		instrValue := binary.LittleEndian.Uint32(data[off:])
 
 		if !d.AsJSON() {
 			var comment string
 			var instruction disassemble.Inst
-			if err := decoder.DecomposeInto(startAddr, instrValue, &instruction); err != nil {
+			text, err := decoder.DecodeText(buf[:0], startAddr, instrValue, &instruction)
+			if err != nil && instruction.Raw == 0 { // the word does not decode
 				var op string
 				var oprs string
 				if instrValue == 0xfeedfacf {
@@ -373,7 +366,7 @@ func Disassemble(d Disass) string {
 					op = ".long"
 					oprs = fmt.Sprintf("%#x", instrValue)
 					comment = " ; (possible unknown Apple instruction)"
-				} else if cstr, err := d.GetCString(startAddr); err == nil {
+				} else if cstr, cstrErr := d.GetCString(startAddr); cstrErr == nil {
 					op = "DCB"
 					if utils.IsASCII(cstr) {
 						if len(cstr) > 200 {
@@ -402,10 +395,10 @@ func Disassemble(d Disass) string {
 					fmt.Fprintf(&sb, "%#08x:  %s   %s\t%s%s\n", uint64(startAddr), disassemble.GetOpCodeByteString(instrValue), op, oprs, comment)
 				}
 
-				goto INCR_ADDR
+				continue
 			}
 
-			if instrStr, err = instruction.Disassemble(); err != nil {
+			if err != nil { // it decodes, but has no text form
 				if d.Color() {
 					fmt.Fprintf(&sb, "%s:  %s   %s %s%s\n",
 						colorAddr("%#08x", uint64(startAddr)),
@@ -417,8 +410,9 @@ func Disassemble(d Disass) string {
 				} else {
 					fmt.Fprintf(&sb, "%#08x:  %s   .long\t%#x ; (%s)\n", uint64(startAddr), disassemble.GetOpCodeByteString(instrValue), instrValue, err.Error())
 				}
-				goto INCR_ADDR
+				continue
 			}
+			instrStr := string(text)
 
 			if !d.Quite() {
 				// check for start of a new function
@@ -613,10 +607,6 @@ func Disassemble(d Disass) string {
 						}
 					}
 				}
-
-				if instruction.Encoding == disassemble.ENC_LDR_B_LDST_IMMPRE {
-					fmt.Fprintf(&sb, "%s\n", instrStr)
-				}
 			}
 
 			if d.Middle() != 0 && d.Middle() == startAddr {
@@ -644,20 +634,15 @@ func Disassemble(d Disass) string {
 			prevInstr = instruction
 			hasPrev = true
 		} else { // output as JSON
-			var instruction disassemble.Inst
-			if err := decoder.DecomposeInto(startAddr, instrValue, &instruction); err != nil { // TODO: it would probably be valuable to add a "comment" field and capture the analysis above for JSON peeps
+			// TODO: it would probably be valuable to add a "comment" field
+			// and capture the analysis above for JSON peeps
+			instruction, err := disassemble.Decompose(startAddr, instrValue, &buf)
+			if err != nil {
 				instructions = append(instructions, invalidInstruction(startAddr, instrValue, err)) // TODO: same with error enhancements above
-				goto INCR_ADDR
+				continue
 			}
-			converted := instruction.ToInstruction()
-			if converted.Disassembly, err = instruction.Disassemble(); err != nil {
-				instructions = append(instructions, invalidInstruction(startAddr, instrValue, err))
-				goto INCR_ADDR
-			}
-			instructions = append(instructions, *converted)
+			instructions = append(instructions, *instruction)
 		}
-	INCR_ADDR:
-		startAddr += uint64(binary.Size(uint32(0)))
 	}
 
 	if d.AsJSON() {
@@ -673,14 +658,15 @@ func Disassemble(d Disass) string {
 				}
 			}
 		}
+		var listing any = instructions
 		if len(funcsJSON) > 0 {
-			if dat, err := json.Marshal(funcsJSON); err == nil {
-				fmt.Fprintf(&sb, "%s\n", string(dat))
-			}
+			listing = funcsJSON
+		}
+		if dat, err := json.Marshal(listing); err != nil {
+			log.WithError(err).Errorf("failed to encode disassembly at %#x as JSON", base)
 		} else {
-			if dat, err := json.Marshal(instructions); err == nil {
-				fmt.Fprintf(&sb, "%s\n", string(dat))
-			}
+			sb.Write(dat)
+			sb.WriteByte('\n')
 		}
 	}
 
@@ -753,7 +739,7 @@ func ParseStubsForMachO(m *macho.File) (map[uint64]uint64, error) {
 }
 
 // arm64InstrSize is the fixed width of an AArch64 instruction in bytes.
-const arm64InstrSize uint64 = 4
+const arm64InstrSize = 4
 
 // pushStubQueue advances the fixed-depth FIFO of recently decoded instructions
 // used by ParseStubsASM: it shifts slot 0 -> 1 -> 2 and inserts inst at slot 0.
@@ -769,27 +755,18 @@ func pushStubQueue(queue *[3]disassemble.Inst, queueValid *[3]bool, inst disasse
 }
 
 func ParseStubsASM(data []byte, begin uint64, readPtr func(uint64) (uint64, error)) (map[uint64]uint64, error) {
-	var instrValue uint32
 	var decoder disassemble.Decoder
 	var queue [3]disassemble.Inst
 	var queueValid [3]bool
 
 	stubs := make(map[uint64]uint64)
 
-	r := bytes.NewReader(data)
-
-	startAddr := begin
-
-	for {
-		err := binary.Read(r, binary.LittleEndian, &instrValue)
-
-		if err == io.EOF {
-			break
-		}
+	for off := 0; off+arm64InstrSize <= len(data); off += arm64InstrSize {
+		startAddr := begin + uint64(off)
+		instrValue := binary.LittleEndian.Uint32(data[off:])
 
 		var instruction disassemble.Inst
 		if err := decoder.DecomposeInto(startAddr, instrValue, &instruction); err != nil {
-			startAddr += arm64InstrSize
 			pushStubQueue(&queue, &queueValid, instruction, false)
 			continue
 		}
@@ -908,14 +885,12 @@ func ParseStubsASM(data []byte, begin uint64, readPtr func(uint64) (uint64, erro
 		// fmt.Printf("%#08x:  %s\t%s\n", instruction.Address, disassemble.GetOpCodeByteString(instrValue), instruction)
 
 		pushStubQueue(&queue, &queueValid, instruction, true)
-		startAddr += arm64InstrSize
 	}
 
 	return stubs, nil
 }
 
 func ParseHelpersASM(m *macho.File) (map[uint64]uint64, error) {
-	var instrValue uint32
 	var decoder disassemble.Decoder
 
 	helpers := make(map[uint64]uint64)
@@ -927,33 +902,25 @@ func ParseHelpersASM(m *macho.File) (map[uint64]uint64, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to get offset for %s.%s section: %v", sec.Seg, sec.Name, err)
 			}
-			dat := make([]byte, sec.Size)
+			dat = make([]byte, sec.Size)
 			if n, err := m.ReadAt(dat, int64(off)); err != nil || n != len(dat) {
 				return nil, fmt.Errorf("failed to get %s.%s section data: %v", sec.Seg, sec.Name, err)
 			}
 		}
 
-		startAddr := sec.Addr
-		stubHelperFnStart := startAddr
+		stubHelperFnStart := sec.Addr
 
-		r := bytes.NewReader(dat)
-
-		for {
-			err := binary.Read(r, binary.LittleEndian, &instrValue)
-
-			if err == io.EOF {
-				break
-			}
+		for off := 0; off+arm64InstrSize <= len(dat); off += arm64InstrSize {
+			startAddr := sec.Addr + uint64(off)
+			instrValue := binary.LittleEndian.Uint32(dat[off:])
 
 			var instruction disassemble.Inst
 			if err := decoder.DecomposeInto(startAddr, instrValue, &instruction); err != nil {
-				startAddr += uint64(binary.Size(uint32(0)))
 				continue
 			}
 
 			if instruction.Encoding == disassemble.ENC_BR_64_BRANCH_REG { // check if branch location is a function
-				startAddr += uint64(binary.Size(uint32(0)))
-				stubHelperFnStart = startAddr
+				stubHelperFnStart = startAddr + arm64InstrSize
 				// fmt.Printf("%#08x:  %s\t%s\n", instruction.Address, disassemble.GetOpCodeByteString(instrValue), instruction)
 				// fmt.Println()
 				continue
@@ -964,7 +931,6 @@ func ParseHelpersASM(m *macho.File) (map[uint64]uint64, error) {
 				}
 			}
 			// fmt.Printf("%#08x:  %s\t%s\n", instruction.Address, disassemble.GetOpCodeByteString(instrValue), instruction)
-			startAddr += uint64(binary.Size(uint32(0)))
 		}
 
 		return helpers, nil

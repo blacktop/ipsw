@@ -176,14 +176,12 @@ func decodeInto(dst []Instruction, data []byte, start uint64, decoder *disassemb
 	if cap(out) < len(data)/4 {
 		out = make([]Instruction, 0, len(data)/4)
 	}
-	for off := 0; off+4 <= len(data); off += 4 {
-		raw := binary.LittleEndian.Uint32(data[off : off+4])
-		addr := start + uint64(off)
-		var inst disassemble.Inst
-		if err := decoder.DecomposeInto(addr, raw, &inst); err == nil {
-			out = append(out, Instruction{Inst: inst})
+	decoder.Range(start, data, func(inst *disassemble.Inst, status disassemble.DecodeStatus) bool {
+		if status.OK() {
+			out = append(out, Instruction{Inst: *inst})
 		}
-	}
+		return true
+	})
 	return out
 }
 
@@ -297,28 +295,32 @@ func (s *Scanner) scanReferenceBytes(data []byte, start uint64, opts Options) []
 		}
 		return []Result{result}
 	}
-	hasPrev := false
+	afterADRP := false
 	var results []Result
-	for off := 0; off+4 <= len(data); off += 4 {
-		raw := binary.LittleEndian.Uint32(data[off : off+4])
-		addr := start + uint64(off)
-		if err := s.decoder.DecomposeInto(addr, raw, &s.current); err != nil {
-			continue
+	s.decoder.Range(start, data, func(inst *disassemble.Inst, status disassemble.DecodeStatus) bool {
+		if !status.OK() {
+			return true // a word that does not decode does not separate a pair
 		}
-		if target, ok := referenceTargetWithPrev(&s.current, &s.previous, hasPrev); ok && opts.Targets.Has(target) {
+		target, ok := referenceTargetWithPrev(inst, &s.previous, afterADRP)
+		if ok && opts.Targets.Has(target) {
 			results = append(results, Result{
-				Address: s.current.Address,
+				Address: inst.Address,
 				Target:  target,
-				Index:   off / 4,
-				Inst:    s.current,
+				Index:   int((inst.Address - start) / 4),
+				Inst:    *inst,
 			})
 		}
-		s.previous = s.current
-		hasPrev = true
-	}
+		afterADRP = inst.Operation == disassemble.ARM64_ADRP
+		if afterADRP {
+			s.previous = *inst
+		}
+		return true
+	})
 	return results
 }
 
+// scanFirstReferenceBytes decodes one word at a time: a batch would decode up to
+// 255 words after an early match, which costs more than the batch saves.
 func (s *Scanner) scanFirstReferenceBytes(data []byte, start uint64, opts Options) (Result, bool) {
 	if len(opts.Targets) == 0 {
 		return Result{}, false

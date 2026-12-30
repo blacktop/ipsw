@@ -1,10 +1,8 @@
 package dyld
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,11 +17,13 @@ import (
 )
 
 type DyldDisass struct {
-	f       *File
-	cfg     *disass.Config
-	tr      *disass.Triage
-	dylibs  []*CacheImage
-	decoder disassemble.Decoder
+	f   *File
+	cfg *disass.Config
+	tr  *disass.Triage
+	// branchLocs maps a source address in tr.Locations to its target.
+	branchLocs map[uint64]uint64
+	dylibs     []*CacheImage
+	decoder    disassemble.Decoder
 	// funcs returns the functions of cfg.Image in address order. The image is
 	// looked up once, on first use.
 	funcs func() ([]types.Function, error)
@@ -109,12 +109,8 @@ func (d DyldDisass) IsLocation(imm uint64) bool {
 
 // IsBranchLocation returns if given address is branch to a location instruction
 func (d DyldDisass) IsBranchLocation(addr uint64) (bool, uint64) {
-	for loc, addrs := range d.tr.Locations {
-		if slices.Contains(addrs, addr) {
-			return true, loc
-		}
-	}
-	return false, 0
+	loc, ok := d.branchLocs[addr]
+	return ok, loc
 }
 
 // IsData returns if given address is a data variable address referenced in the disassembled function
@@ -157,16 +153,15 @@ func operandImmediate(instr *disassemble.Inst, idx int) (uint64, bool) {
 
 // Triage walks a function and analyzes all immediates
 func (d *DyldDisass) Triage() error {
-	var instrValue uint32
 	var prevInstr disassemble.Inst
 	var hasPrev bool
 
+	d.branchLocs = make(map[uint64]uint64)
 	d.tr = &disass.Triage{
 		Addresses: make(map[uint64]uint64),
 		Locations: make(map[uint64][]uint64),
 	}
-	startAddr := d.StartAddr()
-	r := bytes.NewReader(d.Data())
+	data, base := d.Data(), d.StartAddr()
 
 	// instructions, err := disassemble.GetInstructions(d.startAddr(), d.data())
 	// if err != nil {
@@ -182,16 +177,12 @@ func (d *DyldDisass) Triage() error {
 	// fmt.Println("DONE")
 
 	// extract all immediates
-	for {
-		err := binary.Read(r, binary.LittleEndian, &instrValue)
-
-		if err == io.EOF {
-			break
-		}
+	for off := 0; off+4 <= len(data); off += 4 {
+		startAddr := base + uint64(off)
+		instrValue := binary.LittleEndian.Uint32(data[off:])
 
 		var instruction disassemble.Inst
 		if err := d.decoder.DecomposeInto(startAddr, instrValue, &instruction); err != nil {
-			startAddr += uint64(binary.Size(uint32(0)))
 			continue
 		}
 
@@ -279,7 +270,6 @@ func (d *DyldDisass) Triage() error {
 
 		prevInstr = instruction
 		hasPrev = true
-		startAddr += uint64(binary.Size(uint32(0)))
 	}
 
 	if !d.Quite() {
@@ -305,12 +295,12 @@ func (d *DyldDisass) Triage() error {
 			if err != nil {
 				return err
 			}
-			defer m.Close()
 
 			if fn, err := m.GetFunctionForVMAddr(addr); err == nil {
 				d.tr.Function = &fn
 				if d.tr.Function.StartAddr <= imm && imm < d.tr.Function.EndAddr {
 					d.tr.Locations[imm] = append(d.tr.Locations[imm], addr)
+					d.branchLocs[addr] = imm
 					continue
 				}
 			}

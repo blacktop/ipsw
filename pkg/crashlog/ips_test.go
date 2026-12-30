@@ -1,13 +1,21 @@
 package crashlog
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/apex/log"
+	"github.com/apex/log/handlers/memory"
+	"github.com/blacktop/go-macho"
+	"github.com/blacktop/go-macho/types"
 	"github.com/fatih/color"
 )
 
@@ -698,5 +706,208 @@ func TestWatchdog409NegativePIDAndOSFallback(t *testing.T) {
 	// non-offending process still hidden by default (no --all)
 	if strings.Contains(out, "launchd") {
 		t.Errorf("launchd should be hidden by default\n--- output ---\n%s", out)
+	}
+}
+
+func windowBytes(words ...uint32) []byte {
+	var code []byte
+	for _, word := range words {
+		code = binary.LittleEndian.AppendUint32(code, word)
+	}
+	return code
+}
+
+const (
+	wordNop = uint32(0xd503201f)
+	wordBad = uint32(0xffffffff) // does not decode
+	wordBL  = uint32(0x94000004) // bl +0x10
+	wordRet = uint32(0xd65f03c0)
+)
+
+func TestDecodeWindow(t *testing.T) {
+	const addr = uint64(0x1000)
+	for _, tc := range []struct {
+		name string
+		code []byte
+		want []string
+	}{
+		{"empty", nil, nil},
+		{"less than a word", []byte{1, 2, 3}, nil},
+		{"bad word in the middle", windowBytes(wordNop, wordBad, wordRet),
+			[]string{"nop", ".long\t0xffffffff", "ret"}},
+		{"one trailing byte", append(windowBytes(wordNop), 1), []string{"nop"}},
+		{"two trailing bytes", append(windowBytes(wordNop), 1, 2), []string{"nop"}},
+		{"three trailing bytes", append(windowBytes(wordNop), 1, 2, 3), []string{"nop"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := decodeWindow(addr, tc.code)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %d instructions, want %d", len(got), len(tc.want))
+			}
+			for i, inst := range got {
+				if inst.Address != addr+uint64(i)*4 || inst.String() != tc.want[i] ||
+					inst.Raw != binary.LittleEndian.Uint32(tc.code[i*4:]) {
+					t.Errorf("instruction %d = %+v, want %q", i, inst, tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestCrashStringInstructionWindows(t *testing.T) {
+	const pc = uint64(0x100001000)
+	nops := func(n int) []byte { return windowBytes(slices.Repeat([]uint32{wordNop}, n)...) }
+	atPC := append(windowBytes(wordNop, wordBad, wordRet), 0xaa)
+	for _, tc := range []struct {
+		name   string
+		before []byte
+		first  uint64
+	}{
+		{"36 bytes before PC", nops(9), pc - 36},
+		{"42 bytes before PC", append([]byte{0xaa, 0xbb}, nops(10)...), pc - 40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var want strings.Builder
+			for addr := tc.first; addr < pc; addr += 4 {
+				fmt.Fprintf(&want, "    %#x:  1f 20 03 d5   nop     \n", addr)
+			}
+			want.WriteString("PC=>0x100001000:  1f 20 03 d5   nop     \n" +
+				"    0x100001004:  ff ff ff ff   .long   0xffffffff\n" +
+				"    0x100001008:  c0 03 5f d6   ret     \n")
+			listing, _ := crashListing(t, "", "", pc, tc.before, atPC)
+			_, got, _ := strings.Cut(listing, "Instructions\n")
+			if strings.TrimSpace(got) != strings.TrimSpace(want.String()) {
+				t.Errorf("instructions:\n%s\nwant:\n%s", got, want.String())
+			}
+		})
+	}
+}
+
+// crashListing renders a report with one crashed thread and returns what follows
+// its register dump, with the messages it logged.
+func crashListing(
+	t *testing.T, cpu, flavor string, pc uint64, before, at []byte,
+) (string, []*log.Entry) {
+	t.Helper()
+	logger, ok := log.Log.(*log.Logger)
+	if !ok {
+		t.Fatalf("unexpected logger %T", log.Log)
+	}
+	prevColor, prevHandler, entries := color.NoColor, logger.Handler, memory.New()
+	color.NoColor, logger.Handler = true, entries
+	defer func() { color.NoColor, logger.Handler = prevColor, prevHandler }()
+
+	i := &Ips{Config: &Config{}}
+	thread := UserThread{Triggered: true}
+	thread.ThreadState.Flavor = flavor
+	thread.ThreadState.PC.Value = pc
+	i.Payload.CPUType = cpu
+	i.Payload.Threads = []UserThread{thread}
+	i.Payload.InstructionByteStream.BeforePC = base64.StdEncoding.EncodeToString(before)
+	i.Payload.InstructionByteStream.AtPC = base64.StdEncoding.EncodeToString(at)
+	_, dump, ok := strings.Cut(i.crashString(), "esr:")
+	if !ok {
+		t.Fatal("no register dump")
+	}
+	_, listing, _ := strings.Cut(dump, "\n")
+	return strings.TrimSpace(listing), entries.Entries
+}
+
+func TestCrashStringSkipsIntelInstructions(t *testing.T) {
+	intel := []byte{0x48, 0x89, 0xc6, 0x5d, 0xe9, 0x8d, 0xff, 0xff}
+	nops := []byte{0x90, 0x90, 0x90, 0x90} // also decodes as ARM64 adrp
+	for _, tc := range []struct {
+		name, cpu, flavor string
+		code              []byte
+		warnings          int
+	}{
+		{"cpu type only", "X86-64", "", intel, 1},
+		{"flavor only", "", "x86_THREAD_STATE64", intel, 1},
+		{"lowercase cpu type", "x86_64", "", intel, 1},
+		{"words that decode, cpu type", "X86-64", "", nops, 1},
+		{"words that decode, flavor", "", "x86_THREAD_STATE64", nops, 1},
+		{"no streams", "X86-64", "x86_THREAD_STATE64", nil, 0},
+	} {
+		got, logged := crashListing(t, tc.cpu, tc.flavor, 0x1000, tc.code, tc.code)
+		if got != "" {
+			t.Errorf("%s: x86 code disassembled as ARM64:\n%s", tc.name, got)
+		}
+		if len(logged) != tc.warnings {
+			t.Errorf("%s: logged %d messages, want %d", tc.name, len(logged), tc.warnings)
+		}
+	}
+}
+
+func TestCrashStringInstructionWindowEdges(t *testing.T) {
+	nop := windowBytes(wordNop)
+	for _, tc := range []struct {
+		name       string
+		pc         uint64
+		before, at []byte
+		want       []string // the start of each output line
+		warnings   int
+	}{
+		{"PC zero", 0, nop, nop, []string{"Instructions", "PC=>0x00000000:"}, 1},
+		{"more words than precede PC", 4, windowBytes(wordBad, wordNop), nop,
+			[]string{"Instructions", "    0x00000000:  1f 20 03 d5   nop", "PC=>0x00000004:"}, 1},
+		{"only AtPC with a bad word", 0x1000, nil, windowBytes(wordBad, wordNop),
+			[]string{"PC=>0x00001000:", "    0x00001004:"}, 0},
+		{"less than a word before PC", 0x1000, []byte{1, 2}, nop,
+			[]string{"Instructions", "PC=>0x00001000:"}, 0},
+	} {
+		got, logged := crashListing(t, "ARM-64", "", tc.pc, tc.before, tc.at)
+		lines := strings.Split(got, "\n")
+		if !slices.EqualFunc(lines, tc.want, strings.HasPrefix) {
+			t.Errorf("%s: listing:\n%s\nwant lines starting %q", tc.name, got, tc.want)
+		}
+		if len(logged) != tc.warnings {
+			t.Errorf("%s: logged %d messages, want %d", tc.name, len(logged), tc.warnings)
+		}
+	}
+}
+
+type fakeSymbols map[uint64]string
+
+func (s fakeSymbols) FindAddressSymbols(addr uint64) ([]macho.Symbol, error) {
+	if name, ok := s[addr]; ok {
+		return []macho.Symbol{{Name: name}}, nil
+	}
+	return nil, errors.New("no symbol")
+}
+
+func TestPeekDisassemblyKeepsWindowAroundBadWord(t *testing.T) {
+	prev := color.NoColor
+	color.NoColor = true
+	t.Cleanup(func() { color.NoColor = prev })
+
+	const addr = uint64(0x100001000)
+	code := windowBytes(wordNop, wordBad, wordBL)
+	syms := extractPeekSymbols(code, addr, 0, fakeSymbols{addr + 0x18: "_fake_callee"})
+	got := formatPeekDisassembly(code, addr, 2, 0, 0, 0, false, false, syms, false)
+	want := "          0x100001000:  1f 20 03 d5   nop     \n" +
+		"          0x100001004:  ff ff ff ff   .long   0xffffffff\n" +
+		"      --> 0x100001008:  04 00 00 94   bl      0x100001018 ; _fake_callee\n"
+	if got != want {
+		t.Errorf("peek window:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestSymbolicate210PeekSkipsIntelMacho(t *testing.T) {
+	i, extras := panicReport(t)
+	path := filepath.Join(extras, "fake")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.LittleEndian.PutUint32(data[4:], uint32(types.CPUAmd64))
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.Symbolicate210("", nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	frame := i.Payload.ProcessByPid[42].ThreadByID[7].UserFrames[1]
+	if frame.Symbol != "_fake_first" || frame.PeekBytes != nil {
+		t.Errorf("frame = %+v, want _fake_first without instructions", frame)
 	}
 }

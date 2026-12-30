@@ -1,10 +1,6 @@
 package utils
 
 import (
-	"bytes"
-	"encoding/binary"
-	"io"
-
 	"github.com/blacktop/arm64-cgo/disassemble"
 	"github.com/blacktop/go-macho"
 )
@@ -32,7 +28,6 @@ var mteMnemonics = map[disassemble.Operation]bool{
 // HasMTEInstructions scans a Mach-O file for MTE (Memory Tagging Extension) instructions.
 // Returns true and the first address if any MTE instructions are found in the executable sections.
 func HasMTEInstructions(m *macho.File) (bool, uint64) {
-	var instrValue uint32
 	var decoder disassemble.Decoder
 
 	sections := m.GetSectionsForSegment("__TEXT")
@@ -50,27 +45,13 @@ func HasMTEInstructions(m *macho.File) (bool, uint64) {
 			continue
 		}
 
-		r := bytes.NewReader(data)
-		startAddr := sec.Addr
-
-		for {
-			err := binary.Read(r, binary.LittleEndian, &instrValue)
-
-			if err == io.EOF {
-				break
-			}
-
-			var inst disassemble.Inst
-			if err := decoder.DecomposeInto(startAddr, instrValue, &inst); err != nil {
-				startAddr += uint64(binary.Size(uint32(0)))
-				continue
-			}
-
-			if isMTE, found := mteMnemonics[inst.Operation]; found {
-				return isMTE, startAddr
-			}
-
-			startAddr += uint64(binary.Size(uint32(0)))
+		found, at := false, uint64(0)
+		decoder.Range(sec.Addr, data, func(inst *disassemble.Inst, status disassemble.DecodeStatus) bool {
+			found, at = status.OK() && mteMnemonics[inst.Operation], inst.Address
+			return !found
+		})
+		if found {
+			return true, at
 		}
 	}
 
