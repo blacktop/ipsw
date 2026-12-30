@@ -240,3 +240,33 @@ func TestSessionRootPropagatesMountError(t *testing.T) {
 		t.Errorf("unmounted = %v, want nothing (mount failed)", unmounted)
 	}
 }
+
+func TestSessionCloseRetainsFailedMountForRetry(t *testing.T) {
+	want := errors.New("busy")
+	failedOnce := false
+	s := &Session{
+		mounts: map[string]*Context{
+			"sys": {MountPoint: "/mnt/sys"},
+			"fs":  {MountPoint: "/mnt/fs"},
+		},
+		unmount: func(ctx *Context) error {
+			if ctx.MountPoint == "/mnt/sys" && !failedOnce {
+				failedOnce = true
+				return want
+			}
+			return nil
+		},
+	}
+	if err := s.Close(); !errors.Is(err, want) {
+		t.Fatalf("first Close() = %v, want %v", err, want)
+	}
+	if len(s.mounts) != 1 || s.mounts["sys"] == nil {
+		t.Fatalf("remaining mounts = %+v, want only failed sys mount", s.mounts)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("retry Close() = %v, want nil", err)
+	}
+	if len(s.mounts) != 0 {
+		t.Fatalf("remaining mounts after retry = %+v, want empty", s.mounts)
+	}
+}

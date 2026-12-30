@@ -807,10 +807,9 @@ func rescanTarget(existing *model.Ipsw) *model.Ipsw {
 // once via a mount.Session and reused; the remaining OS volumes are mounted once
 // each. Each distinct volume is therefore extracted/decrypted/mounted a single
 // time per scan.
-func scanIPSW(cfg *scanConfig, visit scanVisitor) error {
+func scanIPSW(cfg *scanConfig, visit scanVisitor) (err error) {
 	inf := cfg.Info
 	if cfg.DSC || cfg.FileSystem {
-		var err error
 		if inf == nil {
 			inf, err = info.Parse(cfg.IPSW)
 			if err != nil {
@@ -843,8 +842,8 @@ func scanIPSW(cfg *scanConfig, visit scanVisitor) error {
 
 	session := mount.NewSession(cfg.IPSW, &mount.Config{PemDB: cfg.PemDB, Device: cfg.Device, Info: inf})
 	defer func() {
-		if err := session.Close(); err != nil {
-			log.WithError(err).Debug("failed to unmount IPSW DMGs")
+		if closeErr := session.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("failed to unmount IPSW DMGs: %w", closeErr))
 		}
 	}()
 

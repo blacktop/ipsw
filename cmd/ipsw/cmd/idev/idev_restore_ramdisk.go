@@ -22,6 +22,8 @@ THE SOFTWARE.
 package idev
 
 import (
+	"errors"
+
 	"github.com/spf13/cobra"
 )
 
@@ -37,9 +39,6 @@ var restoreRamdiskCmd = &cobra.Command{
 	SilenceErrors: true,
 	Hidden:        true,
 	RunE: func(cmd *cobra.Command, args []string) error {
-
-		panic("not implemented") // TODO: implement
-
-		return nil
+		return errors.New("not implemented")
 	},
 }

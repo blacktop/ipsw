@@ -128,6 +128,7 @@ func (s *Session) Close() error {
 	defer s.mu.Unlock()
 
 	seen := make(map[string]bool, len(s.mounts))
+	failed := make(map[string]bool)
 	var errs []error
 	for _, ctx := range s.mounts {
 		if ctx.AlreadyMounted || seen[ctx.MountPoint] {
@@ -135,9 +136,14 @@ func (s *Session) Close() error {
 		}
 		seen[ctx.MountPoint] = true
 		if err := s.unmount(ctx); err != nil {
+			failed[ctx.MountPoint] = true
 			errs = append(errs, err)
 		}
 	}
-	s.mounts = make(map[string]*Context)
+	for k, ctx := range s.mounts {
+		if ctx.AlreadyMounted || !failed[ctx.MountPoint] {
+			delete(s.mounts, k)
+		}
+	}
 	return errors.Join(errs...)
 }

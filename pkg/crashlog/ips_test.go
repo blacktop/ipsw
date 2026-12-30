@@ -911,3 +911,19 @@ func TestSymbolicate210PeekSkipsIntelMacho(t *testing.T) {
 		t.Errorf("frame = %+v, want _fake_first without instructions", frame)
 	}
 }
+
+func TestHighBitImageIndexDoesNotPanic(t *testing.T) {
+	i := &Ips{
+		Config:  &Config{},
+		Payload: IPSPayload{BinaryImages: []BinaryImage{{Source: "SharedCache", Slide: 0x1000}}},
+	}
+	frame := PanicFrame{ImageIndex: ^uint64(0), ImageOffset: 0x2000}
+	if i.isDSCFrame(frame) {
+		t.Fatal("isDSCFrame(MaxUint64) = true, want false")
+	}
+	addr, slide, wasSlid := i.panicFrameAddr(frame)
+	if addr != 0x2000 || slide != 0 || wasSlid {
+		t.Fatalf("panicFrameAddr(MaxUint64) = (%#x, %#x, %t), want (0x2000, 0, false)",
+			addr, slide, wasSlid)
+	}
+}

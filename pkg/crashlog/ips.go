@@ -1160,7 +1160,7 @@ func formatPeekDisassembly(peekBytes []byte, peekAddr uint64, peekFrameIdx int, 
 
 // isDSCFrame returns true if the frame is from dyld_shared_cache (Source == "SharedCache" or "SharedCacheLibrary").
 func (i *Ips) isDSCFrame(frame PanicFrame) bool {
-	if int(frame.ImageIndex) < len(i.Payload.BinaryImages) {
+	if frame.ImageIndex < uint64(len(i.Payload.BinaryImages)) {
 		src := i.Payload.BinaryImages[frame.ImageIndex].Source
 		return src == "SharedCache" || src == "SharedCacheLibrary"
 	}
@@ -1184,13 +1184,13 @@ func (i *Ips) panicFrameAddr(frame PanicFrame) (addr, slide uint64, wasSlid bool
 	// Get slide - frame.Slide is set during Symbolicate210 from BinaryImage.Slide
 	if frame.Slide != 0 {
 		slide = frame.Slide
-	} else if int(frame.ImageIndex) < len(i.Payload.BinaryImages) {
+	} else if frame.ImageIndex < uint64(len(i.Payload.BinaryImages)) {
 		slide = i.Payload.BinaryImages[frame.ImageIndex].Slide
 	}
 
 	// Detect frame source type
 	var isKernel, isDSC bool
-	if int(frame.ImageIndex) < len(i.Payload.BinaryImages) {
+	if frame.ImageIndex < uint64(len(i.Payload.BinaryImages)) {
 		src := i.Payload.BinaryImages[frame.ImageIndex].Source
 		switch src {
 		case "Kernel", "KernelCache", "KernelTextExec":
@@ -1506,7 +1506,7 @@ func (i *Ips) Symbolicate210WithDatabaseToken(dbURL, token string) (err error) {
 	for pid, proc := range i.Payload.ProcessByPid {
 		for tid, thread := range proc.ThreadByID {
 			for idx, frame := range thread.UserFrames {
-				if int(frame.ImageIndex) >= len(i.Payload.BinaryImages) {
+				if frame.ImageIndex >= uint64(len(i.Payload.BinaryImages)) {
 					continue // frame references an image outside the table (corrupt/truncated)
 				}
 				i.Payload.ProcessByPid[pid].ThreadByID[tid].UserFrames[idx].ImageOffset += i.Payload.BinaryImages[frame.ImageIndex].Base
