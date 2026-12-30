@@ -980,10 +980,16 @@ func TestSharedStringTableBounds(t *testing.T) {
 // size first.
 func TestSharedStringTableRejectsOversizedWithoutAllocating(t *testing.T) {
 	f, uuid := strtabTestFile(strtabReader())
-	checkRejectedCheaply(t, "extends past the end", func() error {
-		_, err := f.sharedStringTable(uuid, strtabOff, 1<<30)
-		return err
-	})
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := f.sharedStringTable(uuid, strtabOff, 16<<20)
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), "extends past the end") {
+		t.Fatalf("err = %v; want error naming extends past the end", err)
+	}
+	if delta := after.TotalAlloc - before.TotalAlloc; delta > 1<<20 {
+		t.Fatalf("allocated %d bytes rejecting oversized string table", delta)
+	}
 }
 
 // failingReaderAt serves its first ok reads from data and fails every later

@@ -646,11 +646,18 @@ func GetInfo(f *dyld.File) (*Info, error) {
 			continue
 			// return fmt.Errorf("failed to create partial MachO for image %s: %v", img.Name, err)
 		}
+		var version, imgUUID string
+		if sv := m.SourceVersion(); sv != nil {
+			version = sv.Version.String()
+		}
+		if u := m.UUID(); u != nil {
+			imgUUID = u.String()
+		}
 		info.Dylibs = append(info.Dylibs, Dylib{
 			Index:       idx + 1,
 			Name:        img.Name,
-			Version:     m.SourceVersion().Version.String(),
-			UUID:        m.UUID().String(),
+			Version:     version,
+			UUID:        imgUUID,
 			LoadAddress: img.Info.Address,
 		})
 		m.Close()

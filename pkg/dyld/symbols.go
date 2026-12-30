@@ -145,19 +145,23 @@ func (f *File) GetExportTrieSymbols(i *CacheImage) ([]trie.TrieExport, error) {
 			}
 			return syms, nil
 		} else if m.DyldInfo() != nil {
-			eTrieAddr, _ = i.GetVMAddress(uint64(m.DyldInfo().ExportOff))
+			eTrieAddr, err = i.GetVMAddress(uint64(m.DyldInfo().ExportOff))
+			if err != nil {
+				return nil, fmt.Errorf("failed to get VM address of export trie for %s: %w",
+					filepath.Base(i.Name), err)
+			}
 			eTrieSize = uint64(m.DyldInfo().ExportSize)
 		} else {
 			return nil, fmt.Errorf("failed to get export trie data for image %s: %w", filepath.Base(i.Name), ErrNoExportTrieInMachO)
 		}
 	}
 
-	eTrieOffset, err := i.GetOffset(eTrieAddr)
+	uuid, eTrieOffset, err := f.GetOffset(eTrieAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get offset of export trie addr")
 	}
 
-	sr := io.NewSectionReader(i.cache.r[i.cuuid], 0, 1<<63-1)
+	sr := io.NewSectionReader(i.cache.r[uuid], 0, 1<<63-1)
 
 	if _, err := sr.Seek(int64(eTrieOffset), io.SeekStart); err != nil {
 		return nil, fmt.Errorf("failed to seek to export trie offset in cache: %v", err)

@@ -1722,7 +1722,11 @@ func (i *CacheImage) GetExport(symbol string) (*trie.TrieExport, error) {
 		if m.DyldExportsTrie() != nil {
 			return m.GetDyldExport(symbol)
 		} else if m.DyldInfo() != nil {
-			eTrieAddr, _ = i.GetVMAddress(uint64(m.DyldInfo().ExportOff))
+			eTrieAddr, err = i.GetVMAddress(uint64(m.DyldInfo().ExportOff))
+			if err != nil {
+				return nil, fmt.Errorf("failed to get VM address of export trie for %s: %w",
+					filepath.Base(i.Name), err)
+			}
 			eTrieSize = uint64(m.DyldInfo().ExportSize)
 		} else {
 			return nil, fmt.Errorf("failed to get export trie data for image %s: %w", filepath.Base(i.Name), ErrNoExportTrieInMachO)
@@ -1740,9 +1744,10 @@ func (i *CacheImage) GetExport(symbol string) (*trie.TrieExport, error) {
 		return nil, fmt.Errorf("failed to seek to export trie offset in cache: %v", err)
 	}
 
-	exportTrie := make([]byte, eTrieSize)
-	if _, err := io.ReadFull(sr, exportTrie); err != nil {
-		return nil, fmt.Errorf("failed to read export trie data: %v", err)
+	exportTrie, err := readArray[byte](
+		sr, i.cache.ByteOrder, eTrieSize, fmt.Sprintf("export trie size %d", eTrieSize))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read export trie data: %w", err)
 	}
 
 	r := bytes.NewReader(exportTrie)

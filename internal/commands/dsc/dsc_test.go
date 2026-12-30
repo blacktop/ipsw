@@ -48,13 +48,17 @@ func TestCacheFileOrder(t *testing.T) {
 }
 
 func TestGetInfoCodeSignatures(t *testing.T) {
-	f := newTestCache(t)
+	f := newTestCache(t, testImage{name: "/usr/lib/libNoMeta.dylib"})
 	info, err := GetInfo(f)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := info.CodeSignature[f.UUID.String()]; !ok || len(info.CodeSignature) != 1 {
 		t.Fatalf("code signatures = %v; want one for %s", info.CodeSignature, f.UUID)
+	}
+	if len(info.Dylibs) != 1 || info.Dylibs[0].Name != "/usr/lib/libNoMeta.dylib" ||
+		info.Dylibs[0].Version != "" || info.Dylibs[0].UUID == "" {
+		t.Fatalf("dylibs = %+v; want single image with empty Version and UUID set", info.Dylibs)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
