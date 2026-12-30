@@ -283,7 +283,7 @@ func TestOpenDSCFromMountPrefersGenericCache(t *testing.T) {
 		t.Fatalf("opened %q with both variants present", got)
 	}
 	x1 := filepath.Join(root, "System/Library/dyld/dyld_shared_cache_arm64e_x1")
-	if got := preferGenericDSC([]string{x1}); got != x1 {
+	if got := dyld.PreferGenericDSC([]string{x1}); got != x1 {
 		t.Fatalf("lone variant not selected: %q", got)
 	}
 }

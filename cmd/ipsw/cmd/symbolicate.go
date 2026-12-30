@@ -24,6 +24,7 @@ package cmd
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -40,8 +41,7 @@ import (
 	"github.com/MakeNowJust/heredoc/v2"
 	"github.com/apex/log"
 	"github.com/blacktop/go-macho"
-	"github.com/blacktop/ipsw/internal/commands/dsc"
-	"github.com/blacktop/ipsw/internal/commands/mount"
+	"github.com/blacktop/go-macho/types"
 	"github.com/blacktop/ipsw/internal/demangle"
 	"github.com/blacktop/ipsw/internal/magic"
 	"github.com/blacktop/ipsw/internal/syms/server"
@@ -51,6 +51,7 @@ import (
 	"github.com/blacktop/ipsw/pkg/crashlog"
 	"github.com/blacktop/ipsw/pkg/dyld"
 	"github.com/blacktop/ipsw/pkg/info"
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"golang.org/x/term"
@@ -221,7 +222,7 @@ var symbolicateCmd = &cobra.Command{
 			defer cleanup()
 			var dscFile *dyld.File
 			if len(args) > 1 { // an IPSW/DSC was supplied: symbolicate stacks against it
-				f, cleanup, err := openDSCArg(
+				f, cleanup, err := openDSCArg(cmd.Context(),
 					filepath.Clean(args[1]), pemDB, sysdiagnoseHardwareModel(files), "")
 				if err != nil {
 					return fmt.Errorf("failed to open %s: %v", filepath.Base(args[1]), err)
@@ -261,11 +262,8 @@ var symbolicateCmd = &cobra.Command{
 			if err != nil {
 				return fmt.Errorf("failed to parse microstackshot report: %v", err)
 			}
-			if f, cleanup, err := openMicrostackshotDSC(args, ms, pemDB); err == nil {
-				defer cleanup()
-				ms.Symbolicate(f)
-			} else {
-				log.WithError(err).Warn("heaviest-stack symbolication unavailable; showing image+offset (supply an IPSW/DSC, or install matching Xcode DeviceSupport)")
+			if err := symbolicateMicrostackshot(cmd.Context(), args, ms, pemDB); err != nil {
+				return err
 			}
 			fmt.Println(ms)
 		case "298", "409": // JETSAM EVENT / SYSTEM WATCHDOG CRASH (display only, nothing to symbolicate)
@@ -293,6 +291,7 @@ var symbolicateCmd = &cobra.Command{
 			fmt.Println(ss)
 		case "210", "288", "308", "309": // NEW JSON STYLE CRASHLOG (308 = ExcUserFault)
 			ips, err := crashlog.OpenIPS(args[0], &crashlog.Config{
+				Context:       cmd.Context(),
 				All:           all || Verbose,
 				Running:       running,
 				Process:       proc,
@@ -811,9 +810,11 @@ func sysdiagnoseHardwareModel(files []string) string {
 
 // openDSCArg opens a supplied dyld_shared_cache file, or an IPSW (extracting its
 // DSC), into a *dyld.File with a cleanup func. device selects the SystemOS
-// image of a universal IPSW; empty leaves the selection to the manifest. uuid is
-// that of the cache to prefer in an IPSW that holds several.
-func openDSCArg(path, pemDB, device, uuid string) (*dyld.File, func(), error) {
+// image of a universal IPSW; empty leaves the selection to the manifest. cacheUUID
+// is that of the cache to prefer in an IPSW; empty means the main system cache.
+func openDSCArg(
+	ctx context.Context, path, pemDB, device, cacheUUID string,
+) (*dyld.File, func(), error) {
 	f, dscErr := dyld.Open(path)
 	if dscErr == nil { // a dyld_shared_cache file
 		return f, func() { f.Close() }, nil
@@ -830,52 +831,71 @@ func openDSCArg(path, pemDB, device, uuid string) (*dyld.File, func(), error) {
 		log.Warnf("device %s is absent from the IPSW; using its shared SystemOS", device)
 		device = ""
 	}
-	return openIPSWCache(path, pemDB, device, uuid, dsc.OpenFromIPSWForDevice)
+	opts := dyld.OpenLocalOptions{PemDB: pemDB, Device: device}
+	if want, err := uuid.Parse(cacheUUID); err == nil {
+		opts.UUIDs = []types.UUID{types.UUID(want)}
+	} else if cacheUUID != "" {
+		log.WithError(err).Warnf("ignoring the report's shared cache UUID %q", cacheUUID)
+	}
+	return openIPSWCache(ctx, ipswInfo, path, opts, dyld.OpenLocal)
 }
 
-type openIPSWFunc func(
-	path, pemDB, device string, driverKit, all bool,
-) (*mount.Context, []*dyld.File, error)
+type openLocalFunc func(
+	context.Context, *info.Info, string, dyld.OpenLocalOptions,
+) ([]*dyld.File, func() error, error)
 
-// openIPSWCache returns the system cache with the given uuid, or else the first one
-// that open finds in the IPSW. It leaves out the DriverKit caches, which sort ahead
-// of the system's on macOS.
+// openIPSWCache returns the cache that opts selects or, when the IPSW lacks its
+// UUID, the main system cache.
 func openIPSWCache(
-	path, pemDB, device, uuid string, open openIPSWFunc,
+	ctx context.Context, i *info.Info, path string, opts dyld.OpenLocalOptions, open openLocalFunc,
 ) (*dyld.File, func(), error) {
-	ctx, fs, err := open(path, pemDB, device, false, false)
+	files, release, err := open(ctx, i, path, opts)
+	if len(opts.UUIDs) > 0 && errors.Is(err, dyld.ErrNoDscFound) {
+		log.WithError(err).Debug("opening the main system cache instead")
+		opts.UUIDs = nil
+		files, release, err = open(ctx, i, path, opts)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(fs) == 0 {
-		return nil, nil, errors.Join(
-			fmt.Errorf("no dyld_shared_cache found in %s", path), ctx.Unmount())
-	}
-	cache := fs[0]
-	if n := slices.IndexFunc(fs, func(f *dyld.File) bool {
-		return strings.EqualFold(f.UUID.String(), uuid)
-	}); n >= 0 {
-		cache = fs[n]
-	}
-	return cache, func() {
-		for _, f := range fs {
-			f.Close()
-		}
-		if err := ctx.Unmount(); err != nil {
-			log.WithError(err).Warnf("failed to unmount %s", path)
+	return files[0], func() {
+		if err := release(); err != nil {
+			log.WithError(err).Warnf("failed to release the dyld_shared_cache of %s", path)
 		}
 	}, nil
+}
+
+// symbolicateMicrostackshot names the functions of the heaviest stack. Without a
+// cache it warns and leaves image+offset; it fails only when ctx is canceled.
+func symbolicateMicrostackshot(
+	ctx context.Context, args []string, ms *crashlog.Microstackshot, pemDB string,
+) error {
+	f, cleanup, err := openMicrostackshotDSC(ctx, args, ms, pemDB)
+	if err == nil {
+		defer cleanup()
+		ms.Symbolicate(f)
+		return nil
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("failed to open a dyld_shared_cache: %w", err)
+	}
+	log.WithError(err).Warn("heaviest-stack symbolication unavailable; showing image+offset " +
+		"(supply an IPSW/DSC, or install matching Xcode DeviceSupport)")
+	return nil
 }
 
 // openMicrostackshotDSC resolves a dyld_shared_cache for symbolicating a
 // microstackshot's heaviest stack: a supplied DSC or IPSW (args[1]) takes
 // precedence, otherwise it falls back to the matching Xcode DeviceSupport dump.
 // Returns the cache, a cleanup func, and an error when no cache is available.
-func openMicrostackshotDSC(args []string, ms *crashlog.Microstackshot, pemDB string) (*dyld.File, func(), error) {
+func openMicrostackshotDSC(
+	ctx context.Context, args []string, ms *crashlog.Microstackshot, pemDB string,
+) (*dyld.File, func(), error) {
 	want := microstackshotCacheUUID(ms) // report's "Shared Cache:" UUID, if any
 
 	if len(args) > 1 {
-		f, cleanup, err := openDSCArg(filepath.Clean(args[1]), pemDB, ms.HardwareModel, want)
+		f, cleanup, err := openDSCArg(
+			ctx, filepath.Clean(args[1]), pemDB, ms.HardwareModel, want)
 		if err != nil {
 			return nil, nil, err
 		}

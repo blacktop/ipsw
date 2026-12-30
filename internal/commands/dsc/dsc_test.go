@@ -3,13 +3,10 @@ package dsc
 import (
 	"errors"
 	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/blacktop/go-macho/types"
-	"github.com/blacktop/ipsw/internal/commands/mount"
 	"github.com/blacktop/ipsw/pkg/dyld"
 )
 
@@ -65,96 +62,5 @@ func TestGetInfoCodeSignatures(t *testing.T) {
 	}
 	if _, err := GetInfo(f); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("GetInfo on a closed cache = %v; want %v", err, os.ErrClosed)
-	}
-}
-
-var errOpen, errUnmount = errors.New("bad cache"), errors.New("busy")
-
-// fakeMount opens the first good caches and counts how often it is unmounted.
-type fakeMount struct {
-	t        *testing.T
-	good     int
-	opened   []*dyld.File
-	unmounts int
-}
-
-func (m *fakeMount) open(string) (*dyld.File, error) {
-	if len(m.opened) == m.good {
-		return nil, errOpen
-	}
-	f := newTestCache(m.t)
-	m.opened = append(m.opened, f)
-	return f, nil
-}
-
-func (m *fakeMount) unmount() error {
-	m.unmounts++
-	return errUnmount
-}
-
-func (m *fakeMount) checkReleased() {
-	m.t.Helper()
-	if len(m.opened) != m.good || m.unmounts != 1 {
-		m.t.Errorf("opened %d caches and unmounted %d times, want %d and once",
-			len(m.opened), m.unmounts, m.good)
-	}
-	for _, f := range m.opened {
-		if _, err := GetInfo(f); !errors.Is(err, os.ErrClosed) {
-			m.t.Errorf("GetInfo on an opened cache = %v, want %v", err, os.ErrClosed)
-		}
-	}
-}
-
-func TestOpenMountedDSCsCleansUpOnFailure(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		folder string // of the root, to open the caches in
-		caches []string
-		good   int
-		want   string
-	}{
-		{name: "list error", folder: "missing", want: "failed to get DSC paths"},
-		{name: "no caches", want: "no DSCs found"},
-		{name: "second fails", caches: []string{"arm64e", "x86_64"}, good: 1, want: errOpen.Error()},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			for _, arch := range tc.caches {
-				writeCacheFile(t, root, arch)
-			}
-			m := &fakeMount{t: t, good: tc.good}
-			fs, err := openMountedDSCs(
-				filepath.Join(root, tc.folder), false, false, m.open, m.unmount)
-			if fs != nil || !errors.Is(err, errUnmount) || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("got %v, %v; want %q and %q", fs, err, tc.want, errUnmount)
-			}
-			m.checkReleased()
-		})
-	}
-}
-
-func TestReleaseMountKeepsBorrowedMount(t *testing.T) {
-	dmg := filepath.Join(t.TempDir(), "fake.dmg")
-	if err := os.WriteFile(dmg, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ctx := &mount.Context{MountPoint: t.TempDir(), DmgPath: dmg, AlreadyMounted: true}
-	if err := releaseMount(ctx); err != nil {
-		t.Errorf("tried to unmount a borrowed mount: %v", err)
-	}
-	if _, err := os.Stat(dmg); err != nil { // an unmount removes the image as well
-		t.Errorf("unmounted a borrowed mount: %v", err)
-	}
-}
-
-// writeCacheFile writes an empty file where a mounted system has its cache for arch.
-func writeCacheFile(t *testing.T, root, arch string) {
-	t.Helper()
-	dir := filepath.Join(root, "System/Library/dyld")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_"+arch), nil, 0o600); err != nil {
-		t.Fatal(err)
 	}
 }

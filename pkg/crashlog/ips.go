@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"compress/gzip"
+	"context"
 	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
@@ -25,14 +26,15 @@ import (
 	"github.com/blacktop/go-macho"
 	"github.com/blacktop/go-macho/pkg/swift"
 	"github.com/blacktop/go-macho/types"
-	"github.com/blacktop/ipsw/internal/commands/dsc"
 	"github.com/blacktop/ipsw/internal/demangle"
 	"github.com/blacktop/ipsw/internal/syms/server"
 	"github.com/blacktop/ipsw/pkg/disass"
 	"github.com/blacktop/ipsw/pkg/dyld"
+	"github.com/blacktop/ipsw/pkg/info"
 	"github.com/blacktop/ipsw/pkg/signature"
 	"github.com/fatih/color"
 	"github.com/go-viper/mapstructure/v2"
+	"github.com/google/uuid"
 )
 
 // REFERENCES:
@@ -99,6 +101,7 @@ func GetLogTypes() (*LogTypes, error) {
 }
 
 type Config struct {
+	Context       context.Context // Cancels the opening of an IPSW's caches (default Background)
 	All           bool
 	Running       bool
 	Process       string
@@ -1308,21 +1311,12 @@ func (i *Ips) fmtSymbolLocation(loc uint64) string {
 }
 
 // openDSCs opens the dyld_shared_caches used for userspace symbolication. With
-// an IPSW it mounts and opens the IPSW's caches; otherwise it opens the supplied
-// paths (e.g. an Xcode DeviceSupport dump). The returned func releases the
-// caches (and unmounts the IPSW when applicable).
+// an IPSW it opens those of the IPSW's caches that the report names; otherwise it
+// opens the supplied paths (e.g. an Xcode DeviceSupport dump). The returned func
+// releases the caches.
 func (i *Ips) openDSCs(ipswPath string, dscPaths []string, device string) ([]*dyld.File, func(), error) {
 	if ipswPath != "" {
-		ctx, fs, err := dsc.OpenFromIPSWForDevice(ipswPath, i.Config.PemDB, device, false, true)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to open DSC from IPSW: %w", err)
-		}
-		return fs, func() {
-			for _, f := range fs {
-				f.Close()
-			}
-			ctx.Unmount()
-		}, nil
+		return i.openIPSWCaches(ipswPath, device)
 	}
 
 	var fs []*dyld.File
@@ -1341,6 +1335,61 @@ func (i *Ips) openDSCs(ipswPath string, dscPaths []string, device string) ([]*dy
 			f.Close()
 		}
 	}, nil
+}
+
+// openIPSWCaches opens the caches of the IPSW that the report names. Without a
+// match it warns and returns none, which leaves the userspace frames raw.
+func (i *Ips) openIPSWCaches(ipswPath, device string) ([]*dyld.File, func(), error) {
+	ctx := i.Config.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ipswInfo, err := info.Parse(ipswPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to parse IPSW: %w", err)
+	}
+	fs, release, err := dyld.OpenLocal(ctx, ipswInfo, ipswPath, dyld.OpenLocalOptions{
+		PemDB: i.Config.PemDB, Device: device, UUIDs: i.sharedCacheUUIDs(), All: true,
+	})
+	if errors.Is(err, dyld.ErrNoDscFound) {
+		log.WithError(err).Warn(
+			"the IPSW lacks the report's shared cache; its frames are not symbolicated")
+		return nil, func() {}, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to open DSC from IPSW: %w", err)
+	}
+	return fs, func() {
+		if err := release(); err != nil {
+			log.WithError(err).Warn("failed to release the IPSW's shared caches")
+		}
+	}, nil
+}
+
+// sharedCacheUUIDs returns the UUIDs of the whole caches among the binary images.
+func (i *Ips) sharedCacheUUIDs() []types.UUID {
+	var uuids []types.UUID
+	for _, img := range i.Payload.BinaryImages {
+		if img.Source != "SharedCache" {
+			continue
+		}
+		id, err := uuid.Parse(img.UUID)
+		if err != nil {
+			log.WithError(err).Warnf("ignoring shared cache image with UUID %q", img.UUID)
+			continue
+		}
+		uuids = append(uuids, types.UUID(id))
+	}
+	return uuids
+}
+
+// readsSharedCache reports whether symbolication looks anything up in the caches.
+// A binary image that is one dylib of a cache is only read to peek at its code.
+func (i *Ips) readsSharedCache() bool {
+	return i.hasSharedCacheImage() || i.Config.Peek &&
+		slices.ContainsFunc(i.Payload.BinaryImages, func(img BinaryImage) bool {
+			return img.Source == "SharedCacheLibrary"
+		})
 }
 
 // hasSharedCacheImage reports whether any binary image is the shared cache,

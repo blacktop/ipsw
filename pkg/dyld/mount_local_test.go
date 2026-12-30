@@ -325,7 +325,7 @@ func TestExtractLocalCanceled(t *testing.T) {
 			t.Error("asked for a selection")
 			return nil, nil
 		}
-		extract(t, canceled, dscExtractor{picker, noMount}, localMacVolumes(), true)
+		extract(t, canceled, dscExtractor{pick: picker, mount: noMount}, localMacVolumes(), true)
 	})
 	t.Run("before a mount", func(t *testing.T) {
 		mounts := &fakeMounts{}
@@ -340,7 +340,7 @@ func TestExtractLocalCanceled(t *testing.T) {
 			cancel()
 			return nil, nil
 		}
-		extract(t, ctx, dscExtractor{picker, noMount}, localMacVolumes(), true)
+		extract(t, ctx, dscExtractor{pick: picker, mount: noMount}, localMacVolumes(), true)
 	})
 	t.Run("while mounting", func(t *testing.T) {
 		skipWithoutMounts(t)

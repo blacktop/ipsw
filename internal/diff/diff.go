@@ -1171,7 +1171,7 @@ func openDSCFromMount(mountRoot string, isMacOS bool, mode inputMode, side strin
 	// carries only dyld_shared_cache_arm64e_x1), so a selected device resolves
 	// unambiguously. A shared image may carry sibling variants; prefer the
 	// generic cache explicitly rather than by walk order, and say so.
-	chosen := preferGenericDSC(dscs)
+	chosen := dyld.PreferGenericDSC(dscs)
 	if len(dscs) > 1 {
 		utils.Indent(log.Warn, 2)(fmt.Sprintf("multiple dyld_shared_caches in '%s' mount; using %s", side, chosen))
 	}
@@ -1180,20 +1180,6 @@ func openDSCFromMount(mountRoot string, isMacOS bool, mode inputMode, side strin
 		return nil, fmt.Errorf("failed to open DSC: %v", err)
 	}
 	return dsc, nil
-}
-
-// preferGenericDSC picks dyld_shared_cache_arm64e (then arm64) over ISA
-// variants such as arm64e_x1 when a mount carries several caches; otherwise
-// the first candidate.
-func preferGenericDSC(dscs []string) string {
-	for _, name := range []string{"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64"} {
-		for _, p := range dscs {
-			if filepath.Base(p) == name {
-				return p
-			}
-		}
-	}
-	return dscs[0]
 }
 
 func (d *Diff) ensureOTAPayloadFilesystems() error {

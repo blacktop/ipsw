@@ -39,7 +39,8 @@ func TestMicrostackshotDSCUsesHardwareModel(t *testing.T) {
 		}
 		for _, product := range products {
 			ms := &crashlog.Microstackshot{HardwareModel: product}
-			_, cleanup, err := openMicrostackshotDSC([]string{"synthetic-report", archive}, ms, "")
+			_, cleanup, err := openMicrostackshotDSC(
+				t.Context(), []string{"synthetic-report", archive}, ms, "")
 			if cleanup != nil {
 				cleanup()
 			}
@@ -49,7 +50,9 @@ func TestMicrostackshotDSCUsesHardwareModel(t *testing.T) {
 		}
 		// An unmatched report may use a shared image, but must never guess
 		// between different SystemOS variants.
-		_, cleanup, err := openMicrostackshotDSC([]string{"synthetic-report", archive}, &crashlog.Microstackshot{HardwareModel: "Mac99,3"}, "")
+		_, cleanup, err := openMicrostackshotDSC(
+			t.Context(), []string{"synthetic-report", archive},
+			&crashlog.Microstackshot{HardwareModel: "Mac99,3"}, "")
 		if cleanup != nil {
 			cleanup()
 		}

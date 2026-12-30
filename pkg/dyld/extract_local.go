@@ -46,7 +46,9 @@ type dscImage struct {
 }
 
 type dscExtractor struct {
-	pick  dscCandidateSelector
+	plan  func(*info.Info, LocalDscOptions) ([]DscExtractionDMG, error) // nil: localDscPlan
+	pick  dscCandidateSelector                                          // asks the user
+	keep  dscCandidateSelector                                          // if set, replaces pick
 	mount dscMounter
 }
 
@@ -64,14 +66,18 @@ func ExtractLocal(
 func (x dscExtractor) extract(
 	ctx context.Context, i *info.Info, ipsw string, opts LocalDscOptions,
 ) (out []string, err error) {
-	if opts.Folder != "" && !filepath.IsLocal(opts.Folder) {
+	if !filepath.IsLocal(cmp.Or(opts.Folder, ".")) {
 		return nil, fmt.Errorf("output folder %q is not inside %s", opts.Folder, opts.Output)
 	}
 	i, err = i.ForDevice(opts.Device)
 	if err != nil {
 		return nil, err
 	}
-	dmgs, err := localDscPlan(i, opts)
+	plan := x.plan
+	if plan == nil {
+		plan = localDscPlan
+	}
+	dmgs, err := plan(i, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -106,12 +112,24 @@ func (x dscExtractor) extractFrom(
 	return publishDscFiles(ctx, files, opts.Output)
 }
 
-// localDscPlan returns the planned DMGs with their paths in the IPSW.
+// localDscPlan plans every DMG that can hold the requested caches.
 func localDscPlan(i *info.Info, opts LocalDscOptions) ([]DscExtractionDMG, error) {
 	steps, err := DscExtractionPlan(i, opts.Arches, opts.DriverKit)
 	if err != nil {
 		return nil, err
 	}
+	return locateDscDMGs(i, opts, steps)
+}
+
+// systemDscPlan plans the SystemOS image alone.
+func systemDscPlan(i *info.Info, opts LocalDscOptions) ([]DscExtractionDMG, error) {
+	return locateDscDMGs(i, opts, []DscExtractionStep{{Kind: SystemOSDscDMG}})
+}
+
+// locateDscDMGs returns the planned DMGs with their paths in the IPSW.
+func locateDscDMGs(
+	i *info.Info, opts LocalDscOptions, steps []DscExtractionStep,
+) ([]DscExtractionDMG, error) {
 	kinds := make([]string, 0, len(steps))
 	dmgs := make([]DscExtractionDMG, 0, len(steps))
 	for _, step := range steps {
@@ -147,13 +165,16 @@ func (x dscExtractor) selectDscs(
 		return findInImage(images[n], opts)
 	}
 	candidates, err := gatherDscCandidates(i, dmgs, opts.DriverKit, opts.All, find)
-	if err := cmp.Or(err, ctx.Err()); err != nil {
+	if err := cmp.Or(ctx.Err(), x.describeMiss(err)); err != nil {
 		return nil, err
 	}
-	if isMacOS(i) && len(opts.Arches) == 0 {
+	switch {
+	case x.keep != nil:
+		candidates, err = x.keep(candidates)
+	case isMacOS(i) && len(opts.Arches) == 0:
 		candidates, err = x.pick(candidates)
 	}
-	return candidates, cmp.Or(err, ctx.Err())
+	return candidates, cmp.Or(ctx.Err(), err)
 }
 
 // openImages opens every planned image, so that one which cannot be opened is

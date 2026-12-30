@@ -333,9 +333,20 @@ func TestAddMachoCountsEachImageOnce(t *testing.T) {
 // fakeDylibUUID returns the UUID of the only dylib of a fakeCache.
 func fakeDylibUUID(cache types.UUID) types.UUID { return types.UUID{0xd, cache[0]} }
 
-// fakeCache returns a shared cache with one dylib, made by panicMacho, at
-// fakeDylibBase.
+// fakeCache returns the opened fakeCacheData.
 func fakeCache(t *testing.T, uuid types.UUID, prefix string) *dyld.File {
+	t.Helper()
+	f, err := dyld.NewFile(bytes.NewReader(fakeCacheData(t, uuid, prefix)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	return f
+}
+
+// fakeCacheData returns a shared cache with one dylib, made by panicMacho, at
+// fakeDylibBase.
+func fakeCacheData(t *testing.T, uuid types.UUID, prefix string) []byte {
 	t.Helper()
 	const nameOffset, signatureOffset = 0xf00, 0xf80
 	header := dyld.CacheHeader{
@@ -362,13 +373,7 @@ func fakeCache(t *testing.T, uuid types.UUID, prefix string) *dyld.File {
 		}
 	}
 	copy(cache[nameOffset:], "/usr/lib/libfake.dylib")
-	cache = append(cache, panicMacho(t, fakeDylibUUID(uuid), fakeDylibBase, prefix, 0x1000)...)
-	f, err := dyld.NewFile(bytes.NewReader(cache))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = f.Close() })
-	return f
+	return append(cache, panicMacho(t, fakeDylibUUID(uuid), fakeDylibBase, prefix, 0x1000)...)
 }
 
 func TestSymbolicateSharedCacheFrame(t *testing.T) {

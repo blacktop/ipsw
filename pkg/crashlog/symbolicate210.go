@@ -478,9 +478,12 @@ func (s *panicSymbolicator) addProcessFunctions(img *BinaryImage, m *macho.File)
 // openSharedCaches opens the shared caches that userspace frames are looked up
 // in. When none is available, it falls back to the loose dylibs in looseDir.
 func (s *panicSymbolicator) openSharedCaches(dscPaths []string, looseDir string) error {
+	if !s.readsSharedCache() {
+		return nil
+	}
 	dscIPSW := s.ipswPath
-	if s.bareKC {
-		dscIPSW = "" // a bare kernelcache has no DSC; userspace frames stay raw
+	if s.bareKC { // a bare kernelcache has no DSC
+		dscIPSW = ""
 	}
 	dscs, closeDSCs, err := s.openDSCs(dscIPSW, dscPaths, s.device)
 	if err != nil {
