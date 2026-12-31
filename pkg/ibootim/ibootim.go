@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -156,17 +157,14 @@ func (i *IBootIm) readData(r io.Reader) error {
 	} else {
 		expectedSize *= 4 // 4 bytes per pixel (ARGB)
 	}
-	// 17 bytes of LZSS hold at most eight matches of 18 bytes.
-	if maxSize := uint64(len(compdata))*144/17 + 18; expectedSize > maxSize {
-		return fmt.Errorf("invalid image dimensions: %dx%d needs %d bytes, "+
-			"but %d compressed bytes hold at most %d",
-			i.Width, i.Height, expectedSize, len(compdata), maxSize)
+	if expectedSize > uint64(math.MaxInt) {
+		return fmt.Errorf("invalid image dimensions: %dx%d needs %d bytes",
+			i.Width, i.Height, expectedSize)
 	}
 
-	data := lzss.Decompress(compdata)
-	if uint64(len(data)) != expectedSize {
-		return fmt.Errorf("decompressed size mismatch: expected %d bytes, got %d",
-			expectedSize, len(data))
+	data, err := lzss.DecompressSize(compdata, int(expectedSize))
+	if err != nil {
+		return fmt.Errorf("failed to decompress %dx%d image: %w", i.Width, i.Height, err)
 	}
 	i.Data = data
 	return nil

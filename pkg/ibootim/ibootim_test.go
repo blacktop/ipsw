@@ -68,11 +68,13 @@ func TestParseRejectsBadSizes(t *testing.T) {
 		{"1 GiB of missing data", Header{Width: 16, Height: 8, CompressedSize: 1 << 30},
 			"expected 1073741824 bytes, got "},
 		{"impossible dimensions", Header{Width: 65535, Height: 65535, CompressedSize: size},
-			"65535x65535 needs 8589672450 bytes"},
+			"uncompressed size 8589672450 exceeds max"},
 		{"output too short", Header{Width: 16, Height: 9, CompressedSize: size},
-			"expected 288 bytes, got 256"},
+			"got 256 bytes, want 288"},
 		{"output too long", Header{Width: 16, Height: 7, CompressedSize: size},
-			"expected 224 bytes, got 256"},
+			"exceeds expected size 224"},
+		{"truncated stream", Header{Width: 16, Height: 8, CompressedSize: size - 1},
+			"unexpected EOF"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.hdr.ColorSpace = ColorSpaceGrayscale

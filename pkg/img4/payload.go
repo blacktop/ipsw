@@ -449,45 +449,23 @@ func (p *Payload) Decompress() ([]byte, error) {
 
 	switch detectedAlgorithm {
 	case CompressionAlgorithmLZSS:
-		if len(p.Data) < binary.Size(lzss.Header{}) {
-			return nil, fmt.Errorf("data too short to contain valid LZSS header")
+		decompressed, extra, err := lzss.Decode(p.Data)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode LZSS payload: %w", err)
 		}
-		var hdr lzss.Header
-		if err := binary.Read(bytes.NewReader(p.Data[:binary.Size(hdr)]), binary.BigEndian, &hdr); err != nil {
-			return nil, fmt.Errorf("failed to read LZSS header: %v", err)
-		}
-		if hdr.Signature != lzss.Signature || hdr.CompressionType != lzss.CompressionType {
-			return nil, fmt.Errorf("invalid LZSS header magic: %x", string(p.Data[:8]))
-		}
-		if hdr.CompressedSize == 0 {
-			return nil, fmt.Errorf("LZSS header indicates zero compressed size")
-		}
-		if len(p.Data) < int(hdr.CompressedSize)+binary.Size(hdr) {
-			return nil, fmt.Errorf("data too short to contain valid LZSS compressed payload")
-		}
-		// Only decompress the compressed payload part, not any extra data
-		compressedData := p.Data[binary.Size(hdr) : binary.Size(hdr)+int(hdr.CompressedSize)]
-		decompressed := lzss.Decompress(compressedData)
 		if len(decompressed) == 0 {
 			return nil, fmt.Errorf("failed to decompress LZSS payload: got empty result")
 		}
-		// Trim decompressed data to the expected uncompressed size
-		if len(decompressed) > int(hdr.UncompressedSize) {
-			log.Warnf("trimming decompressed LZSS data from %d to expected size %d", len(decompressed), hdr.UncompressedSize)
-			decompressed = decompressed[:hdr.UncompressedSize]
-		} else if len(decompressed) < int(hdr.UncompressedSize) {
-			return nil, fmt.Errorf("decompressed LZSS size (%d) is less than expected size (%d)", len(decompressed), hdr.UncompressedSize)
-		}
 		p.decompressedData = decompressed
-		if len(p.Data) > int(hdr.CompressedSize)+binary.Size(hdr) {
-			// Extract any extra data after the LZSS payload
-			p.extraData = p.Data[int(hdr.CompressedSize)+binary.Size(hdr):]
-			if len(p.extraData) > 0 {
-				log.Debugf("extracted %d bytes of extra data after LZSS payload", len(p.extraData))
-			}
+		if len(extra) > 0 {
+			p.extraData = extra
+			log.Debugf("extracted %d bytes of extra data after LZSS payload", len(p.extraData))
 		}
 		if !hasCompressField {
-			p.detectedCompression = &Compression{Algorithm: detectedAlgorithm, UncompressedSize: len(decompressed)}
+			p.detectedCompression = &Compression{
+				Algorithm:        detectedAlgorithm,
+				UncompressedSize: len(decompressed),
+			}
 		}
 		return decompressed, nil
 	case CompressionAlgorithmLZFSE:

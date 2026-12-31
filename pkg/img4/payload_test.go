@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"encoding/binary"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/blacktop/lzss"
 )
 
 func TestPayloadCreation(t *testing.T) {
@@ -391,6 +396,60 @@ func TestPayloadErrors(t *testing.T) {
 	_, err = ParsePayload([]byte{})
 	if err == nil {
 		t.Error("Expected error for empty data")
+	}
+}
+
+func TestPayloadLZSSDecodeErrors(t *testing.T) {
+	base, err := CreatePayload(&CreatePayloadConfig{
+		Type:        "krnl",
+		Version:     "LZSS Error Test",
+		Data:        bytes.Repeat([]byte("kernel-data-"), 64),
+		Compression: "lzss",
+	})
+	if err != nil {
+		t.Fatalf("CreatePayload: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		mutate  func([]byte) []byte
+		wantErr error
+	}{
+		{
+			name: "checksum_mismatch",
+			mutate: func(b []byte) []byte {
+				b[8] ^= 0xFF
+				return b
+			},
+			wantErr: lzss.ErrChecksumMismatch,
+		},
+		{
+			name: "truncated_payload",
+			mutate: func(b []byte) []byte {
+				compSize := binary.BigEndian.Uint32(b[16:20])
+				binary.BigEndian.PutUint32(b[16:20], compSize-1)
+				return b[:len(b)-1]
+			},
+			wantErr: io.ErrUnexpectedEOF,
+		},
+		{
+			name: "impossible_uncompressed_size",
+			mutate: func(b []byte) []byte {
+				binary.BigEndian.PutUint32(b[12:16], 1<<30)
+				return b
+			},
+			wantErr: io.ErrUnexpectedEOF,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := tc.mutate(append([]byte(nil), base.Data...))
+			p := &Payload{Type: "krnl", Version: "LZSS Error Test", Data: data}
+			if _, err := p.Decompress(); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Decompress() err = %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 }
 

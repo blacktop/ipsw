@@ -9,6 +9,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -328,20 +329,16 @@ func decompressLZSS(cc *CompressedCache) ([]byte, error) {
 		return nil, fmt.Errorf("compressed_size: %d is greater than remaining_size: %d",
 			lzssHeader.CompressedSize, buffer.Len())
 	}
-	// 17 bytes of LZSS hold at most eight matches of 18 bytes.
-	maxSize := uint64(lzssHeader.CompressedSize)*144/17 + 18
-	if uint64(lzssHeader.UncompressedSize) > maxSize {
-		return nil, fmt.Errorf("uncompressed_size: %d is greater than %d, "+
-			"the most that compressed_size: %d can hold",
-			lzssHeader.UncompressedSize, maxSize, lzssHeader.CompressedSize)
+	if uint64(lzssHeader.UncompressedSize) > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("uncompressed_size: %d exceeds platform max",
+			lzssHeader.UncompressedSize)
 	}
 
 	// Read compressed file data.
 	cc.Data = buffer.Next(int(lzssHeader.CompressedSize))
-	dec := lzss.Decompress(cc.Data)
-	if uint64(len(dec)) != uint64(lzssHeader.UncompressedSize) {
-		return nil, fmt.Errorf("decompressed size mismatch: expected %d bytes, got %d",
-			lzssHeader.UncompressedSize, len(dec))
+	dec, err := lzss.DecompressSize(cc.Data, int(lzssHeader.UncompressedSize))
+	if err != nil {
+		return nil, fmt.Errorf("failed to decompress LZSS kernelcache: %w", err)
 	}
 	return dec, nil
 }

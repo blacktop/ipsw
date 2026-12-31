@@ -144,9 +144,10 @@ func TestDecompressDataLZSS(t *testing.T) {
 		{"compressed size over the data after the header", size + 1, 1200,
 			fmt.Sprintf("compressed_size: %d is greater than remaining_size: %d", size+1, size)},
 		{"impossible uncompressed size", size, maxSize + 1,
-			fmt.Sprintf("uncompressed_size: %d is greater than %d", maxSize+1, maxSize)},
-		{"output too short", size, 1201, "expected 1201 bytes, got 1200"},
-		{"output too long", size, 1199, "expected 1199 bytes, got 1200"},
+			fmt.Sprintf("uncompressed size %d exceeds max", maxSize+1)},
+		{"output too short", size, 1201, "got 1200 bytes, want 1201"},
+		{"output too long", size, 1199, "exceeds expected size 1199"},
+		{"truncated stream", size - 1, 1200, "unexpected EOF"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := DecompressData(lzssCache(t, comp, tt.compressed, tt.uncompressed))
