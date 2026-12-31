@@ -1296,11 +1296,11 @@ func TestParsePatchInfoClientExports(t *testing.T) {
 			info := CachePatchInfoV3{
 				TableVersion: tt.version, TableArrayCount: 1, ImageExportsArrayCount: 1,
 				ClientsArrayCount: 1, ClientExportsArrayCount: 2, LocationArrayCount: 1,
-				ExportNamesSize: 5, GotClientsArrayCount: 1, GotClientExportsArrayCount: 1, GotLocationArrayCount: 1}
-			info.TableArrayAddr = c.put([]CacheImagePatchesV2{{ClientsCount: 1}})
-			info.ImageExportsArrayAddr = c.put([]CacheImageExportV2{{DylibOffsetOfImpl: 7}})
-			info.ClientsArrayAddr = c.put(
-				[]CacheImageClientsV2{{ClientDylibIndex: 1, PatchExportsCount: 2}})
+				ExportNamesSize: 5, GotClientsArrayCount: 1, GotClientExportsArrayCount: 1, GotLocationArrayCount: 1,
+				TableArrayAddr:        c.put([]CacheImagePatchesV2{{ClientsCount: 1}}),
+				ImageExportsArrayAddr: c.put([]CacheImageExportV2{{DylibOffsetOfImpl: 7}}),
+				ClientsArrayAddr: c.put(
+					[]CacheImageClientsV2{{ClientDylibIndex: 1, PatchExportsCount: 2}})}
 			export := CachePatchableExportV2{
 				ImageExportIndex: tt.export, PatchLocationsCount: tt.locations}
 			info.ClientExportsArrayAddr = c.put([]CachePatchableExportV2{export, export})
@@ -1626,7 +1626,7 @@ func stubIslandFile(size int, codeSignatureOffset uint64) *File {
 	f.SubCacheInfo = []SubcacheEntry{{UUID: f.UUID}}
 	f.Headers = map[mtypes.UUID]CacheHeader{f.UUID: {CodeSignatureOffset: codeSignatureOffset}}
 	f.MappingsWithSlideInfo = map[mtypes.UUID]cacheMappingsWithSlideInfo{f.UUID: {{
-		CacheMappingAndSlideInfo: CacheMappingAndSlideInfo{Flags: DYLD_CACHE_MAPPING_TEXT_STUBS}}}}
+		Flags: DYLD_CACHE_MAPPING_TEXT_STUBS}}}
 	return f
 }
 
@@ -1723,8 +1723,8 @@ func TestSlideInfoRejectsOversizedTables(t *testing.T) {
 				t.Fatal(err)
 			}
 			f := fileReading(data)
-			mapping := &CacheMappingWithSlideInfo{CacheMappingAndSlideInfo: CacheMappingAndSlideInfo{
-				SlideInfoOffset: 0x40, SlideInfoSize: tt.size}}
+			mapping := &CacheMappingWithSlideInfo{
+				SlideInfoOffset: 0x40, SlideInfoSize: tt.size}
 			checkRejectedCheaply(t, tt.want, func() error {
 				_, err := f.GetRebaseInfoForPages(f.UUID, mapping, 0, 0)
 				return err

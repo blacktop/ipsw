@@ -152,7 +152,7 @@ func TestRenderCrashlogSkipsOtherCache(t *testing.T) {
 	const addr = 0x180001000
 	cache := &dyld.File{UUID: types.UUID{1}, AddressToSymbol: dyld.NewA2STable(1),
 		Images: []*dyld.CacheImage{{Name: "/usr/lib/libfake.dylib",
-			CacheImageTextInfo: dyld.CacheImageTextInfo{LoadAddress: addr}}}}
+			LoadAddress: addr}}}
 	cache.AddressToSymbol.Set(addr+16, "_fake")
 	for name, tc := range map[string]struct {
 		field string

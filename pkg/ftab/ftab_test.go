@@ -27,7 +27,7 @@ func compressedEntry(t *testing.T, plain []byte, originalSize uint32) *Entry {
 }
 
 func entryOf(data []byte) *Entry {
-	return &Entry{EntryHeader: EntryHeader{Size: uint32(len(data))}, r: bytes.NewReader(data)}
+	return &Entry{Size: uint32(len(data)), r: bytes.NewReader(data)}
 }
 
 func TestIsCompressedStopsAtEntrySize(t *testing.T) {

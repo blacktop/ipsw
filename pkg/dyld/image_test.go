@@ -1131,16 +1131,14 @@ func TestLocalNlistBufferRejectsEntriesPastEOF(t *testing.T) {
 func TestGetExportRejectsOversizedWithoutAllocating(t *testing.T) {
 	f := fileReading(make([]byte, 0x40))
 	f.Mappings = map[mtypes.UUID]cacheMappings{
-		f.UUID: {{CacheMappingInfo: CacheMappingInfo{Address: 0x1000, Size: 0x40}}},
+		f.UUID: {{Address: 0x1000, Size: 0x40}},
 	}
 	img := &CacheImage{
-		Name:  "/usr/lib/libSynthetic.dylib",
-		cache: f,
-		cuuid: f.UUID,
-		CacheImageInfoExtra: CacheImageInfoExtra{
-			ExportsTrieAddr: 0x1010,
-			ExportsTrieSize: hugeCount,
-		},
+		Name:            "/usr/lib/libSynthetic.dylib",
+		cache:           f,
+		cuuid:           f.UUID,
+		ExportsTrieAddr: 0x1010,
+		ExportsTrieSize: hugeCount,
 	}
 	checkRejectedCheaply(t, "export trie size 268435456", func() error {
 		_, err := img.GetExport("_sym")

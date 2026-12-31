@@ -89,11 +89,11 @@ func TestAllStructsAndEnumsErrorPropagation(t *testing.T) {
 
 func TestFormatType(t *testing.T) {
 	enum := &dwf.EnumType{
-		CommonType: dwf.CommonType{ByteSize: 4, Name: "fake_state"},
-		EnumName:   "fake_state",
-		Val:        []*dwf.EnumValue{{Name: "STATE_OK", Val: 0}},
+		ByteSize: 4, Name: "fake_state",
+		EnumName: "fake_state",
+		Val:      []*dwf.EnumValue{{Name: "STATE_OK", Val: 0}},
 	}
-	base := &dwf.UintType{BasicType: dwf.BasicType{CommonType: dwf.CommonType{Name: "uint32_t"}}}
+	base := &dwf.UintType{Name: "uint32_t"}
 
 	cases := []struct {
 		name    string
